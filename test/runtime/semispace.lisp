@@ -8,6 +8,27 @@
   (unless value (apply #'error format-control arguments))
   value)
 
+(defun %stale-reference-p (model reference)
+  ;; VALID-REFERENCE-P classifies encodings; it deliberately does not certify
+  ;; that the encoded representation is still allocated.
+  (handler-case
+      (progn (normalize-reference model reference) nil)
+    (error () t)))
+
+(defun %check-cycle-counts (record expected)
+  (dolist (entry expected)
+    (multiple-value-bind (count known-p)
+        (cycle-result-count record (car entry))
+      (%check (and known-p (= count (cdr entry)))
+              "Counter ~S expected ~D, got ~S/~S"
+              (car entry) (cdr entry) count known-p)))
+  (values))
+
+(defun %runtime-rejection-reason (thunk)
+  (handler-case (progn (funcall thunk) nil)
+    (clamsara::runtime-rejection (condition)
+      (clamsara::runtime-rejection-reason condition))))
+
 (defun run-v14-runtime-tests ()
   (let* ((q 16) (extent 1024) (base 4096)
          (roots (clamsara::make-simulator-root-client :provider-capacity 8))
@@ -109,34 +130,80 @@
              (clamsara::simulator-root-location application-roots 0) a)
           (declare (ignore effective))
           (%check (eq status :stored) "Root store returned ~S" status))
+        ;; No heap-generational collector is implemented.  Reject both its
+        ;; public scope and algorithm before result, plan, stop or roots change.
+        (dolist (case '((:minor :unsupported-scope nil)
+                        (:all :unsupported-algorithm :generational)))
+          (destructuring-bind (scope expected algorithm) case
+            (let ((rejected-record (make-cycle-result-record plan)))
+              (%check
+               (eq expected
+                   (%runtime-rejection-reason
+                    (lambda ()
+                      (if algorithm
+                          (collect configuration scope :explicit rejected-record
+                                   :algorithm algorithm)
+                          (collect configuration scope :explicit
+                                   rejected-record)))))
+               "Unsupported generational entry ~S/~S was admitted"
+               scope algorithm)
+              (%check (and (eq :uninitialized
+                               (cycle-result-status rejected-record))
+                           (eq :open (clamsara::%plan-state plan))
+                           (eq :idle
+                               (clamsara::simulator-stop-state coordinator))
+                           (reference-encoding-equal-p
+                            bound a
+                            (root-provider-load
+                             roots application-token
+                             (clamsara::simulator-root-location
+                              application-roots 0))))
+                      "Unsupported generational entry caused effects"))))
         (let ((old-a-address (reference-address bound a))
               (record (make-cycle-result-record plan)))
           (collect configuration :all :explicit record)
           (%check (eq :complete (cycle-result-status record))
                   "Cycle status/reason: ~S/~S"
                   (cycle-result-status record) (cycle-result-reason record))
-          (multiple-value-bind (count known-p)
-              (cycle-result-count record :objects-moved)
-            (%check (and known-p (= count 2))
-                    "Expected exactly two moved objects, got ~S/~S"
-                    count known-p))
-          (multiple-value-bind (count known-p)
-              (cycle-result-count record :objects-dead)
-            (%check (and known-p (= count 1))
-                    "Expected exactly one dead object, got ~S/~S"
-                    count known-p))
-          (%check (not (valid-reference-p bound dead))
+          (%check-cycle-counts
+           record '((:objects-discovered . 2) (:objects-moved . 2)
+                    (:bytes-moved . 64) (:objects-dead . 1)
+                    (:weak-corrections . 0) (:finalizers-enqueued . 0)))
+          (%check (%stale-reference-p bound dead)
                   "Dead source representation was not retired")
-          (let* ((new-a
+          (let* ((first-a
                    (root-provider-load
                     roots application-token
                     (clamsara::simulator-root-location
                      application-roots 0)))
-                 (new-b (read-slot new-a 0)))
-            (%check (/= old-a-address (reference-address bound new-a))
+                 (first-b (read-slot first-a 0)))
+            (%check (/= old-a-address (reference-address bound first-a))
                     "Root was not corrected to the other semispace")
-            (%check (reference-equal bound (read-slot new-b 0) new-a)
-                    "Two-object cycle did not preserve sharing")))))
+            (%check (reference-equal bound (read-slot first-b 0) first-a)
+                    "First cycle did not preserve sharing")
+            (let ((second-record (make-cycle-result-record plan)))
+              (collect configuration :all :explicit second-record)
+              (%check (eq :complete (cycle-result-status second-record))
+                      "Repeat cycle status/reason: ~S/~S"
+                      (cycle-result-status second-record)
+                      (cycle-result-reason second-record))
+              (%check-cycle-counts
+               second-record
+               '((:objects-discovered . 2) (:objects-moved . 2)
+                 (:bytes-moved . 64) (:objects-dead . 0)
+                 (:weak-corrections . 0) (:finalizers-enqueued . 0)))
+              (%check (%stale-reference-p bound first-a)
+                      "First destination representation was not retired")
+              (let* ((second-a
+                       (root-provider-load
+                        roots application-token
+                        (clamsara::simulator-root-location
+                         application-roots 0)))
+                     (second-b (read-slot second-a 0)))
+                (%check (= old-a-address (reference-address bound second-a))
+                        "Repeat cycle did not alternate back to the first space")
+                (%check (reference-equal bound (read-slot second-b 0) second-a)
+                        "Repeat cycle did not preserve sharing")))))))
     (%check (eq :unbound (unbind-mutator configuration context))
             "Mutator did not unbind")
     (format t "~&V14-SEMISPACE-LIFECYCLE-OK~%")

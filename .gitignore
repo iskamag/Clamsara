@@ -10,3 +10,4 @@ agent-board
 bench/gabriel/results/
 __pycache__/
 /.worktrees/
+/.asdf-cache/

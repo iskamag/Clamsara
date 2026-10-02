@@ -182,8 +182,7 @@
 (defgeneric %admit-continuing-cohort-progress
     (coordinator components construction))
 
-;;; Binding order extension.  This is a private implementation marker, not a
-;;; parallel behavioral registry.  Spaces are detected through the normative
+;;; Binding-order protocol. Spaces are detected through the normative
 ;;; SPACE-OBJECT-START-MAP generic and are always delayed through binding.
 (defgeneric component-requires-bound-object-model-p (component))
 (defmethod component-requires-bound-object-model-p ((component component))

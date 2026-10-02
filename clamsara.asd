@@ -2,7 +2,7 @@
 
 (asdf:defsystem :clamsara/protocol
   :version "0.1.0"
-  :description "Exact paper-v14 client declarations; no conformance claim."
+  :description "Portable v15 client declarations; no target conformance claim."
   :depends-on ()
   :serial t
   :components ((:file "src/package")
@@ -79,7 +79,7 @@
 
 (asdf:defsystem :clamsara
   :version "0.1.0"
-  :description "Clamsara: paper-v14 rewrite under validation."
+  :description "Clamsara: sequential hosted v15 collector framework."
   :depends-on (:clamsara/runtime :clamsara/host)
   :in-order-to ((asdf:test-op (asdf:test-op :clamsara/test))))
 

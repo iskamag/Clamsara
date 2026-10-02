@@ -232,6 +232,11 @@ here but a storage bound to it reports :UNRESOLVED-BOUNDS at validation."
 (defclass scalar-bit-storage (metadata-storage range-metadata) ())
 (defclass offered-bit-storage (metadata-storage) ())
 (defclass enumerated-offered-bit-storage (offered-bit-storage range-metadata) ())
+
+(defmethod map-construction-auxiliary-storage :after
+    ((storage metadata-storage) function)
+  (when (storage-enumerator storage) (funcall function (storage-enumerator storage)))
+  (%map-construction-cons-storage (storage-keys storage) function))
 (defclass side-marks (mark-map packed-bit-storage) ())
 (defclass scalar-side-marks (mark-map scalar-bit-storage) ())
 

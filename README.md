@@ -2,11 +2,11 @@ Clamsara (pre-alpha)
 
 This is a composable framework for garbage collectors on Common Lisp. Similar to MMTK, but primarily targeting CL implementations.
 
-The engine is there, and the four reference collection-plan roles of the
-specification (`paper-v14`) are implemented: no-GC, the SemiSpace moving
-baseline, the nonmoving MarkSweep and Immix mark-region plans, and the
-generational composition. Optional profiles from the specification (Evha,
-Claimore, checkpoint persistence, concurrent tracing) are not implemented.
+The sequential hosted engine implements NoGC, the SemiSpace moving baseline,
+MarkSweep, Immix, and a generational composition with MarkSweep mature storage.
+The current specification is [v15](paper-v15/README.md). Optional profiles
+(Evha, Claimore, checkpoint persistence and concurrent tracing), broader mature
+providers and Mezzano target admission still have implementation work remaining.
 
 There is a paper documenting the specification, but it's not yet public.
 
@@ -20,4 +20,17 @@ Load it via asdf
 A benchmark harness over the checked-in Gabriel workloads compares the
 collectors (`bench/gabriel/README.md`).
 
-Hold your expectations low.
+Copying and marking spaces expose public role classes and readers. Metadata
+consumers use the same logical component with packed, scalar or hosted inline
+storage; `make-host-inline-marks` binds real physical header fields during
+ordinary construction.
+
+For isolated worktree testing without native startup files:
+
+```sh
+sbcl --no-sysinit --no-userinit --script tools/test-worktree.lisp clamsara
+```
+
+`CLAMSARA_TEST_DEPENDENCIES` adds colon-separated dependency source trees, for
+example when running `clamsara/workload/test`. Compilation output stays in
+the selected checkout's ignored `.asdf-cache/` directory.

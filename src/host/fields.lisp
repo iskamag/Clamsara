@@ -19,16 +19,13 @@
     (error "Foreign hosted metadata field"))
   field)
 
-(defun %host-field-kind-covered-p (field kind)
+(defun %host-field-kind-covered-p (field index)
   (or (eq :all (host-metadata-field-kinds field))
-      (some (lambda (offered)
-              (= (host-object-kind-description-index kind)
-                 (host-object-kind-description-index offered)))
-            (host-metadata-field-kinds field))))
+      (member index (host-metadata-field-kinds field) :test #'eql)))
 
 (defun %host-field-covers-catalogue-p (model field)
   (loop for index below (host-model-kind-count model)
-        always (%host-field-kind-covered-p field (aref (host-model-kinds model) index))))
+        always (%host-field-kind-covered-p field index)))
 
 (defmethod make-metadata-field-offer
     ((model host-object-model) identity width
@@ -57,7 +54,11 @@
   (let ((field (%make-host-metadata-field
                 :family (host-model-metadata-family model) :identity identity
                 :bit (length (host-model-metadata-fields model))
-                :kinds (copy-list object-kinds))))
+                ;; Keep ordinal coverage, never mutable offered kind fields.
+                :kinds (mapcar (lambda (kind)
+                                 (position kind (host-model-kinds model) :test #'eq
+                                           :end (host-model-kind-count model)))
+                               object-kinds))))
     (unless (%host-field-covers-catalogue-p model field)
       (error "Hosted field must cover every admitted object kind"))
     (setf (host-model-metadata-fields model)
@@ -73,7 +74,7 @@
           (list :read :write :cas) (list :relaxed)
           (loop for index below (host-model-kind-count model)
                 for kind = (aref (host-model-kinds model) index)
-                when (%host-field-kind-covered-p offer kind) collect kind)
+                when (%host-field-kind-covered-p offer index) collect kind)
           nil :clear :preserve))
 
 (defmethod bind-object-model :before ((model host-object-model) layout bindings)
@@ -147,10 +148,6 @@
   (let ((model (configuration-object-model (construction-configuration context))))
     (%host-field model (storage-field marks))
     (setf (slot-value marks 'model) model)))
-
-(defmethod map-construction-auxiliary-storage :after
-    ((marks host-inline-marks) function)
-  (funcall function (storage-enumerator marks)))
 
 (defmethod map-construction-auxiliary-storage :after
     ((model host-object-model) function)

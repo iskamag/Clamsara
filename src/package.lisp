@@ -211,6 +211,7 @@
    #:rebuild-reference
    #:reclaim-space
    #:reference-address
+   #:reference-from-start
    #:reference-encoding-equal-p
    #:reference-equal
    #:refill-mutator

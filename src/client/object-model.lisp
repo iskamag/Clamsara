@@ -12,6 +12,7 @@
 (defgeneric normalize-reference (model reference))
 (defgeneric rebuild-reference (model new-start descriptor))
 (defgeneric reference-address (model start))
+(defgeneric reference-from-start (model space address))
 (defgeneric object-size (model start))
 (defgeneric object-alignment (model start))
 (defgeneric object-kind (model start))

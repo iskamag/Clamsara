@@ -54,6 +54,11 @@
   (unless (valid-reference-p model start) (error "Not a reference"))
   (clamsara::host-reference-address start))
 
+(defvar *reconstruction-count* 0)
+(defmethod reference-from-start ((model non-interning-bound) space address)
+  (incf *reconstruction-count*)
+  (call-next-method))
+
 (defmethod rebuild-reference ((model non-interning-bound) new-start descriptor)
   (call-next-method model (%interned-base model new-start) descriptor))
 
@@ -102,6 +107,25 @@
       (check (eql (reference-address model first) (reference-address model second))
              "Fresh references for one source disagreed on reference-address"))))
 
+(defun run-reference-from-start-presence ()
+  (with-quality-world (world :algorithm :marksweep :object-starts :packed)
+    (let* ((model (world-model world))
+           (space (world-space world))
+           (object (allocate-node world 1))
+           (address (reference-address model object))
+           (starts (space-object-start-map space)))
+      (check (reference-equal model object (reference-from-start model space address))
+             "Exact live start did not reconstruct")
+      (check (null (reference-from-start model space (1+ address)))
+             "Interior address reconstructed a canonical start")
+      (check (null (reference-from-start model nil address))
+             "A different owner reconstructed the start")
+      (unwind-protect
+           (progn (metadata-reset starts address)
+                  (check (null (reference-from-start model space address))
+                         "Absent authoritative start reconstructed from old bytes"))
+        (metadata-set starts address 1)))))
+
 ;;; ------------------------------------------------------------------
 ;;; Trace context: a second claim for the same source is :SEEN, never a fatal.
 
@@ -141,6 +165,8 @@
           (check (and (eq space work-space)
                       (reference-equal model work-start first))
                  "Taken work start is not the committed destination")
+          (check (plusp *reconstruction-count*)
+                 "Trace work bypassed the bound model's reconstruction method")
           (trace-finish-work context cycle work-space work-start))
         (multiple-value-bind (status reason) (finish-trace-context context)
           (check (and (eq :complete status) (null reason))
@@ -331,6 +357,8 @@
                    (- (sb-ext:get-bytes-consed) before))))))))
 
 (defun run-reference-identity-tests ()
+  (setf *reconstruction-count* 0)
+  (run-reference-from-start-presence)
   (run-non-interning-premise)
   (run-trace-context-fresh-reference-dedup)
   (run-shared-source-cycle-completes)

@@ -77,7 +77,7 @@
 
 (defun %trace-work-start (context space address)
   ;; Rebuild the canonical destination reference at the model boundary.
-  (runtime-start-reference
+  (reference-from-start
    (configuration-object-model
     (%cycle-configuration (trace-context-cycle context)))
    space address))

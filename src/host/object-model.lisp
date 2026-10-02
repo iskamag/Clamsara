@@ -1957,7 +1957,7 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
 
 ;;; Runtime publication/retirement seams -------------------------------------
 
-(defun runtime-start-reference (model space address)
+(defmethod reference-from-start ((model host-object-model) space address)
   (%host-bound-model model)
   (let* ((route (%host-route-at-address model address))
          (descriptor
@@ -1966,6 +1966,10 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
     (and descriptor (%host-descriptor-active-p model descriptor)
          (%host-route-start-p route address)
          (%host-base-reference-by-index model descriptor))))
+
+(defun runtime-start-reference (model space address)
+  "Hosted compatibility entry; portable consumers use REFERENCE-FROM-START."
+  (reference-from-start model space address))
 
 (defun runtime-retire-object-representation (model start)
   "Retire one representation after its authoritative start was cleared."

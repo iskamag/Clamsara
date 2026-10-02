@@ -103,6 +103,14 @@
    #:space-marks
    #:component-requires-bound-object-model-p
    #:marksweep-space
+   #:promotion-space
+   #:prepare-promotion-space
+   #:reserve-promotion
+   #:promotion-reclamation-admitted-p
+   #:reclaim-promotion-space
+   #:cancel-promotion-space
+   #:finish-promotion-space
+   #:reserve-copy-destination
    #:make-host-atomics
    #:make-semispace-space
    #:make-semispace-plan

@@ -38,6 +38,12 @@
   ;; Only ownership-relevant fields. Inactive last-cursor/last-index scratch is
   ;; not required to roll back to a previous value after ownership is canceled.
   (etypecase allocator
+    (clamsara::immix-runtime-allocator
+      (list :immix (clamsara::%allocator-cursor allocator)
+            (clamsara::%allocator-limit allocator)
+            (clamsara::%immix-cursor-line allocator)
+            (clamsara::%allocator-last-valid-p allocator)
+            (coerce (clamsara::%immix-allocator-free allocator) 'list)))
     (clamsara::bump-runtime-allocator
       (list :bump (clamsara::%allocator-cursor allocator)
             (clamsara::%allocator-limit allocator)
@@ -296,8 +302,7 @@
     (check (same-allocation-state-p (copy-owner-before-allocators o) (allocation-snapshot w))
            "Allocator ownership/frontier leaked across first-copy fault")
     (check-graph w (copy-owner-before-graph o))
-    ;; Read-only host representation oracle. Retirement is a DEFUN, not a
-    ;; generic seam: never replace it or pretend a method can observe it.
+    ;; Read-only host representation oracle, independent of retirement dispatch.
     (check (= 2 (clamsara::host-model-live-count (world-model w)))
            "Failed copy leaked a live representation")
     (check (not (clamsara::%host-descriptor-active-p
@@ -308,9 +313,18 @@
            "Failed destination remains publicly valid")
     (if (eq mode :minor)
         (progn
-          (check (null (copy-owner-raw-allocators o)) "Minor unexpectedly borrowed raw allocator")
+          (check (= 2 (length (copy-owner-raw-allocators o)))
+                 "Minor did not reserve both source extents")
+          (check (and (not (eq (clamsara::%space-promotion-allocator destination)
+                              (clamsara::%space-allocator destination)))
+                      (every (lambda (allocator)
+                               (eq allocator (clamsara::%space-promotion-allocator destination)))
+                             (copy-owner-raw-allocators o)))
+                 "Minor borrowed the native allocator instead of its reservation owner")
           (check (null (copy-owner-cancelled-allocators o))
-                 "Minor canceled allocator reservation it did not own"))
+                 "Minor canceled allocator reservation it did not own")
+          (check (null (clamsara::%space-promotion-cycle destination))
+                 "Pre-forwarding failure retained its promotion batch"))
         (progn
           (check (= 1 (length (copy-owner-raw-allocators o))) "Missing real copy allocation")
           (check (= 1 (length (copy-owner-cancelled-allocators o))) "Copy allocation not canceled once")
@@ -359,7 +373,12 @@
                  (world-model w) (clamsara::host-reference-descriptor (getf event key)))
                "Post-publication failure retired a retained representation")))
     (if (eq mode :minor)
-        (check (null (copy-owner-raw-allocators o)) "Promotion borrowed raw allocation")
+        (check (and (eq (cycle-of o) (clamsara::%space-promotion-cycle destination))
+                    (= 2 (length (copy-owner-raw-allocators o)))
+                    (every (lambda (allocator)
+                             (eq allocator (clamsara::%space-promotion-allocator destination)))
+                           (copy-owner-raw-allocators o)))
+               "Promotion borrowed a different allocator reservation")
         (progn
           (check (= 2 (length (copy-owner-raw-allocators o))) "Expected two actual copy reservations")
           (check (every (lambda (a) (eq a (clamsara::%space-allocator destination)))
@@ -413,7 +432,7 @@
         (setf (copy-owner-phase o) :expected-copy-failure-owner-retained)))))
 
 (defun run-focused-copy-tests ()
-  ;; 16 small cases: 4 completed graph histories and 12 owned injected failures.
+  ;; 22 small cases: 6 completed graph histories and 16 owned injected failures.
   ;; This is copy-action semantics, NOT full lifecycle/protocol composition.
   (let ((before (length *copy-owners*)))
     (dolist (starts '(:packed :scalar))
@@ -421,8 +440,13 @@
       (run-generational-graph starts)
       (dolist (mode '(:semispace :minor :major))
         (dolist (ordinal '(1 2)) (run-copy-fault mode starts ordinal))))
-    (check (= 16 (- (length *copy-owners*) before)) "Focused matrix incomplete")
-    (format t "~&COPY-ACTION-OBSERVED cases=16 completed=4 failed-cycle-owners-retained=12~%")
+    (let ((clamsara.quality.generational::*generation-mature-kind* :immix)
+          (clamsara.quality.generational::*generation-nursery-kind* :semispace))
+      (dolist (starts '(:packed :scalar))
+        (run-generational-graph starts)
+        (dolist (ordinal '(1 2)) (run-copy-fault :minor starts ordinal))))
+    (check (= 22 (- (length *copy-owners*) before)) "Focused matrix incomplete")
+    (format t "~&COPY-ACTION-OBSERVED cases=22 completed=6 failed-cycle-owners-retained=16~%")
     t))
 
 ;;; Permanent entry checks each newly created group without erasing prior owners.
@@ -430,14 +454,14 @@
   (let ((prior *copy-owners*))
     (run-focused-copy-tests)
     (let ((new (ldiff *copy-owners* prior)))
-      (check (= 16 (length new) (count-if #'copy-owner-world new))
-             "Copy-action group did not produce 16 real worlds")
-      (check (= 4 (count :complete new :key #'copy-owner-phase))
+      (check (= 22 (length new) (count-if #'copy-owner-world new))
+             "Copy-action group did not produce 22 real worlds")
+      (check (= 6 (count :complete new :key #'copy-owner-phase))
              "Copy-action graph configurations did not complete")
-      (check (= 12 (count :expected-copy-failure-owner-retained new
+      (check (= 16 (count :expected-copy-failure-owner-retained new
                           :key #'copy-owner-phase))
-             "Copy-action group did not retain its twelve expected failed worlds")
+             "Copy-action group did not retain its sixteen expected failed worlds")
       (check (zerop (count :unexpected-failure-retained new :key #'copy-owner-phase))
              "Copy-action group retained an unexpected failure")
-      (format t "~&COPY-ACTION-PERMANENT-PASS new-worlds=16 complete-configurations=4 expected-failed-worlds-retained=12~%"))
+      (format t "~&COPY-ACTION-PERMANENT-PASS new-worlds=22 complete-configurations=6 expected-failed-worlds-retained=16~%"))
     t))

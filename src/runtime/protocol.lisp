@@ -52,6 +52,15 @@
 (defgeneric cancel-reclaim-space (space cycle))
 (defgeneric finish-space (space cycle))
 
+;;; Mature providers own reservation geometry and preserve out-of-scope starts.
+(defgeneric prepare-promotion-space (space cycle))
+(defgeneric reserve-promotion (space cycle bytes alignment kind))
+(defgeneric promotion-reclamation-admitted-p (space cycle population-bound))
+(defgeneric reclaim-promotion-space (space cycle))
+(defgeneric cancel-promotion-space (space cycle))
+(defgeneric finish-promotion-space (space cycle))
+(defgeneric reserve-copy-destination (plan source-space cycle start model))
+
 (defclass movement-participant (component) ())
 (defgeneric map-cycle-movements (cycle function))
 (defgeneric map-cycle-deaths (cycle function))

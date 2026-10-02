@@ -25,9 +25,6 @@
    (mature-source-starts :initform nil :accessor %gen-mature-source-starts)
    (promotion-addresses :initform nil :accessor %gen-promotion-addresses)
    (promotion-present :initform nil :accessor %gen-promotion-present)
-   (scratch-starts :initform nil :accessor %gen-scratch-starts)
-   (scratch-limits :initform nil :accessor %gen-scratch-limits)
-    (scratch-count :initform 0 :accessor %gen-scratch-count)
     (mature-object-count :initform 0 :accessor %gen-mature-object-count)
     ;; Nursery objects that reserved a promotion destination this minor.  The
     ;; mature free candidate is built after promotion, so its worst-case
@@ -42,7 +39,6 @@
    (barrier-descriptions :initform nil :accessor %gen-barrier-descriptions)
    ;; Fixed construction-time enumeration callbacks use these dynamic slots.
    (enumeration-cycle :initform nil :accessor %gen-enumeration-cycle)
-   (enumeration-mode :initform nil :accessor %gen-enumeration-mode)
    (nursery-callback :initform nil :accessor %gen-nursery-callback)
    (mature-callback :initform nil :accessor %gen-mature-callback)
    ;; Fixed minor-scan callback; built once so the per-cycle card scan does not
@@ -104,13 +100,11 @@ rather than clearing the range (collectors.tex, MarkSweep mark epoch)."
 
 (defmethod component-resources ((plan generational-plan))
   (let* ((trace-capacity (%plan-trace-capacity plan))
-         (descriptor-capacity
-           (%marksweep-descriptor-capacity (%gen-mature plan)))
          (card-cells (if (%gen-card-granularity plan)
                          (ceiling (%space-extent (%gen-mature plan))
                                   (%gen-card-granularity plan))
                          nil))
-         (entries (+ (* 2 trace-capacity) (* 2 descriptor-capacity))))
+         (entries (* 2 trace-capacity)))
     (append
      (call-next-method)
      (list (make-resource-contribution
@@ -145,15 +139,12 @@ rather than clearing the range (collectors.tex, MarkSweep mark epoch)."
   (values))
 
 (defun %gen-entry-count (plan)
-  (+ (* 2 (%plan-trace-capacity plan))
-     (* 2 (%marksweep-descriptor-capacity (%gen-mature plan)))))
+  (* 2 (%plan-trace-capacity plan)))
 
 (defmethod initialize-component :after
     ((plan generational-plan) construction)
   (let ((expected (%gen-entry-count plan))
-        (trace-capacity (%plan-trace-capacity plan))
-        (descriptor-capacity
-          (%marksweep-descriptor-capacity (%gen-mature plan))))
+        (trace-capacity (%plan-trace-capacity plan)))
     (multiple-value-bind (storage present-p physical entries auxiliary)
         (construction-resource construction (%gen-state-resource-id plan))
       (unless (and present-p (typep storage 'simple-vector)
@@ -167,15 +158,11 @@ rather than clearing the range (collectors.tex, MarkSweep mark epoch)."
                                       :displaced-index-offset offset)
                      (incf offset count))))
           (setf (%gen-promotion-addresses plan) (view trace-capacity)
-                (%gen-promotion-present plan) (view trace-capacity)
-                (%gen-scratch-starts plan) (view descriptor-capacity)
-                (%gen-scratch-limits plan) (view descriptor-capacity)))
+                (%gen-promotion-present plan) (view trace-capacity)))
         (unless (= offset expected)
           (%runtime-reject :resource-capacity-mismatch)))
       (fill (%gen-promotion-addresses plan) 0)
       (fill (%gen-promotion-present plan) 0)
-      (fill (%gen-scratch-starts plan) 0)
-      (fill (%gen-scratch-limits plan) 0)
       (setf (%gen-nursery-callback plan)
             (lambda (key value)
               (declare (ignore value))
@@ -183,7 +170,7 @@ rather than clearing the range (collectors.tex, MarkSweep mark epoch)."
             (%gen-mature-callback plan)
             (lambda (key value)
               (declare (ignore value))
-              (%gen-visit-mature-start plan key))
+              (%gen-snapshot-mature-start plan key))
             (%gen-card-scan-callback plan)
             (lambda (identity location)
               (let* ((model (%space-model (%gen-mature plan)))
@@ -194,8 +181,6 @@ rather than clearing the range (collectors.tex, MarkSweep mark epoch)."
                            identity location)))))
       (dolist (object (list (%gen-promotion-addresses plan)
                             (%gen-promotion-present plan)
-                            (%gen-scratch-starts plan)
-                            (%gen-scratch-limits plan)
                             (%gen-nursery-callback plan)
                             (%gen-mature-callback plan)
                             (%gen-card-scan-callback plan)))
@@ -245,7 +230,7 @@ rather than clearing the range (collectors.tex, MarkSweep mark epoch)."
          (q (%plan-packing-quantum plan)))
     (unless (and (typep from 'copying-space)
                  (typep to 'copying-space)
-                 (typep mature 'marksweep-space)
+                 (typep mature 'promotion-space)
                  (= (%space-extent from) (%space-extent to))
                  (= (%space-packing-quantum from) q)
                  (= (%space-packing-quantum to) q)
@@ -262,7 +247,7 @@ rather than clearing the range (collectors.tex, MarkSweep mark epoch)."
           movement-participants)
   (unless (and (typep nursery-from 'copying-space)
                (typep nursery-to 'copying-space)
-               (typep mature 'marksweep-space)
+               (typep mature 'promotion-space)
                (= (%space-extent nursery-from) (%space-extent nursery-to))
                (= (%space-packing-quantum nursery-from) packing-quantum)
                (= (%space-packing-quantum nursery-to) packing-quantum)
@@ -378,26 +363,16 @@ rather than clearing the range (collectors.tex, MarkSweep mark epoch)."
   (member scope '(:minor :all) :test #'eq))
 
 (defun %gen-active-nursery (plan)
-  (find :allocation
-        (list (%gen-nursery-from plan) (%gen-nursery-to plan))
-        :key #'%copying-role :test #'eq))
+  (let ((from (%gen-nursery-from plan)) (to (%gen-nursery-to plan)))
+    (cond ((eq (%copying-role from) :allocation) from)
+          ((eq (%copying-role to) :allocation) to)
+          (t (%runtime-reject :fatal-invariant)))))
 
 (defun %gen-reserve-cell-index (plan source address)
   (let ((index (floor (- address (%space-base source))
                       (%space-packing-quantum source))))
     (and (<= 0 index) (< index (length (%gen-promotion-addresses plan)))
          index)))
-
-(defun %gen-scratch-allocate (plan bytes alignment)
-  (dotimes (index (%gen-scratch-count plan) (values nil nil))
-    (let* ((old (aref (%gen-scratch-starts plan) index))
-           (start (%align-up old alignment))
-           (end (+ start bytes)))
-      (when (and (= start old)
-                 (>= end start)
-                 (<= end (aref (%gen-scratch-limits plan) index)))
-        (setf (aref (%gen-scratch-starts plan) index) end)
-        (return (values start t))))))
 
 (defun %gen-reserve-nursery-start (plan address)
   (when (%gen-reservation-failure plan) (return-from %gen-reserve-nursery-start))
@@ -413,7 +388,9 @@ rather than clearing the range (collectors.tex, MarkSweep mark epoch)."
       (setf (%gen-reservation-failure plan) :fatal-invariant)
       (return-from %gen-reserve-nursery-start))
     (multiple-value-bind (destination success-p)
-        (%gen-scratch-allocate plan charged (%space-packing-quantum source))
+        (reserve-promotion (%gen-mature plan) (%gen-enumeration-cycle plan)
+                           charged (%space-packing-quantum source)
+                           (object-kind model start))
       (unless success-p
         (setf (%gen-reservation-failure plan) :capacity-exhausted)
         (return-from %gen-reserve-nursery-start))
@@ -437,8 +414,7 @@ rather than clearing the range (collectors.tex, MarkSweep mark epoch)."
   (fill (%gen-mature-source-starts plan) nil)
   (setf (%gen-mature-object-count plan) 0
         (%gen-reservation-failure plan) nil
-        (%gen-enumeration-cycle plan) cycle
-        (%gen-enumeration-mode plan) :snapshot)
+        (%gen-enumeration-cycle plan) cycle)
   (let ((mature (%gen-mature plan)))
     (metadata-map-present (%space-object-start-map mature)
                           (%space-range mature)
@@ -447,41 +423,33 @@ rather than clearing the range (collectors.tex, MarkSweep mark epoch)."
       (values :failed (%gen-reservation-failure plan))
       (values :complete nil)))
 
-(defun %gen-copy-active-free-list (plan)
-  (let* ((allocator (%space-allocator (%gen-mature plan)))
-         (count (%free-count allocator)))
-    (when (> count (length (%gen-scratch-starts plan)))
-      (return-from %gen-copy-active-free-list nil))
-    (setf (%gen-scratch-count plan) count)
-    (dotimes (index count)
-      (setf (aref (%gen-scratch-starts plan) index)
-            (aref (%free-starts allocator) index)
-            (aref (%gen-scratch-limits plan) index)
-            (aref (%free-limits allocator) index)))
-    t))
-
 (defun %gen-reserve-promotions (plan cycle)
   (fill (%gen-promotion-addresses plan) 0)
   (fill (%gen-promotion-present plan) 0)
   (setf (%gen-reservation-failure plan) nil
         (%gen-promotion-count plan) 0
         (%gen-enumeration-cycle plan) cycle)
-  (unless (%gen-copy-active-free-list plan)
-    (return-from %gen-reserve-promotions (values :failed :capacity-exhausted)))
+  (multiple-value-bind (status reason)
+      (prepare-promotion-space (%gen-mature plan) cycle)
+    (unless (eq status :complete)
+      (cancel-promotion-space (%gen-mature plan) cycle)
+      (return-from %gen-reserve-promotions (values status reason))))
   (let ((source (%gen-active-nursery plan))
         (mature (%gen-mature plan)))
     (metadata-map-present (%space-object-start-map source) (%space-range source)
                           (%gen-nursery-callback plan))
     (when (%gen-reservation-failure plan)
+      (cancel-promotion-space mature cycle)
       (return-from %gen-reserve-promotions
         (values :failed (%gen-reservation-failure plan))))
     ;; A minor's mature free candidate is built AFTER promotion, so its starts
     ;; are the mature snapshot plus every promoted destination.  Each live start
     ;; can open at most one free interval, so bound the descriptor demand by
     ;; mature PLUS promoted starts, not the mature count alone.
-    (when (> (1+ (+ (%gen-mature-object-count plan)
-                    (%gen-promotion-count plan)))
-             (%marksweep-descriptor-capacity mature))
+    (unless (promotion-reclamation-admitted-p
+             mature cycle (+ (%gen-mature-object-count plan)
+                             (%gen-promotion-count plan)))
+      (cancel-promotion-space mature cycle)
       (return-from %gen-reserve-promotions
         (values :failed :capacity-exhausted))))
   (values :complete nil))
@@ -505,11 +473,16 @@ rather than clearing the range (collectors.tex, MarkSweep mark epoch)."
   (if (eq (%cycle-scope cycle) :all)
       ;; Mature reclamation still needs its worst-case free-interval reserve.
       ;; A major adds no promoted mature objects, unlike the minor path below.
-      (if (> (1+ (%gen-mature-object-count plan))
-             (%marksweep-descriptor-capacity (%gen-mature plan)))
-          (values :failed :capacity-exhausted)
-          (values :complete nil))
+      (if (promotion-reclamation-admitted-p
+           (%gen-mature plan) cycle (%gen-mature-object-count plan))
+          (values :complete nil)
+          (values :failed :capacity-exhausted))
       (%gen-reserve-promotions plan cycle)))
+
+(defmethod %cancel-plan-preflight ((plan generational-plan) cycle)
+  (when (eq (%cycle-scope cycle) :minor)
+    (cancel-promotion-space (%gen-mature plan) cycle))
+  (values))
 
 ;;; ------------------------------------------------------------------
 ;;; Promotion and scope.
@@ -520,12 +493,6 @@ rather than clearing the range (collectors.tex, MarkSweep mark epoch)."
     (unless (and cell (eql 1 (aref (%gen-promotion-present plan) cell)))
       (%runtime-reject :fatal-invariant))
     (aref (%gen-promotion-addresses plan) cell)))
-
-(defmethod %space-in-cycle-scope-p
-    ((space generational-nursery-space) cycle start)
-  (declare (ignore start))
-  (and (member (%cycle-scope cycle) '(:minor :all) :test #'eq)
-       (eq (%copying-role space) :allocation)))
 
 (defun %reserve-promotion-copy-destination (space cycle start model)
   (let* ((plan (%cycle-plan cycle))
@@ -540,50 +507,20 @@ rather than clearing the range (collectors.tex, MarkSweep mark epoch)."
                  (<= (+ address bytes) (%space-limit destination)))
       (return-from %reserve-promotion-copy-destination
         (values nil nil nil nil :fatal-invariant)))
-    ;; Plan preflight already reserved this Q-charged, aligned address in its
-    ;; scratch layout.  No ALLOCATE-RAW ran here: the common action must neither
+    ;; The mature provider reserved this Q-charged, aligned address before
+    ;; forwarding. No ALLOCATE-RAW runs here: the common action must neither
     ;; commit nor cancel the mature allocator's unrelated native reservation.
     (values destination address bytes nil nil)))
 
-(defmethod trace-object ((space generational-nursery-space)
-                         (context sequential-trace-context) start)
-  (when (eq (%cycle-scope (trace-context-cycle context)) :all)
-    ;; Use the ordinary SemiSpace claim/copy/forwarding protocol on majors.
-    ;; Mature tracing and reclamation still participate in the same cycle.
-    (return-from trace-object (call-next-method)))
-  (%trace-copy-object space context start #'%reserve-promotion-copy-destination))
+(defmethod reserve-copy-destination
+    ((plan generational-plan) (space copying-space) cycle start model)
+  (if (and (eq (%cycle-scope cycle) :minor)
+           (eq space (%gen-active-nursery plan)))
+      (%reserve-promotion-copy-destination space cycle start model)
+      (call-next-method)))
 
 ;;; ------------------------------------------------------------------
 ;;; Mature remembered sources and conditional closure.
-
-(defun %gen-visit-mature-start (plan address)
-  (case (%gen-enumeration-mode plan)
-    (:snapshot (%gen-snapshot-mature-start plan address))
-    (otherwise
-     (let* ((cycle (%gen-enumeration-cycle plan))
-            (mature (%gen-mature plan))
-            (model (%space-model mature))
-            (start (reference-from-start model mature address)))
-       (ecase (%gen-enumeration-mode plan)
-         (:strong
-          (map-reference-locations model start
-                                   (%cycle-strong-callback cycle)))
-         (:free
-          (let* ((bytes (object-size model start))
-                 (end (+ address
-                         (%align-up bytes
-                                    (%space-packing-quantum mature)))))
-            (unless (and (>= address (%marksweep-reclaim-cursor mature))
-                         (> end address) (<= end (%space-limit mature)))
-              (trace-fail (%cycle-trace cycle) :fatal-invariant)
-              (return-from %gen-visit-mature-start))
-            (unless (%marksweep-add-free
-                     mature (%marksweep-reclaim-free-start mature) address)
-              (trace-fail (%cycle-trace cycle) :capacity-exhausted)
-              (return-from %gen-visit-mature-start))
-            (setf (%marksweep-reclaim-cursor mature) end
-                  (%marksweep-reclaim-free-start mature) end)))))))
-  (values))
 
 (defun %gen-scan-card-strong-source (plan start)
   ;; Paper rule (collectors.tex): a set card scans the allocated predecessor
@@ -610,8 +547,7 @@ rather than clearing the range (collectors.tex, MarkSweep mark epoch)."
 (defmethod %trace-plan-additional-roots ((plan generational-plan) cycle)
   (when (and (eq (%cycle-scope cycle) :minor)
              (not (%gen-cards-empty-p plan)))
-    (setf (%gen-enumeration-cycle plan) cycle
-          (%gen-enumeration-mode plan) :strong)
+    (setf (%gen-enumeration-cycle plan) cycle)
     (if (%gen-card-active-p plan)
         (let* ((mature (%gen-mature plan))
                (highest (%gen-highest-set-card plan))
@@ -655,49 +591,37 @@ rather than clearing the range (collectors.tex, MarkSweep mark epoch)."
 ;;; ------------------------------------------------------------------
 ;;; Reclamation and closed publication.
 
-(defun %gen-build-mature-free-candidate (plan cycle)
-  (let ((mature (%gen-mature plan)))
-    (%marksweep-reset-free-candidate mature cycle)
-    (setf (%gen-enumeration-cycle plan) cycle
-          (%gen-enumeration-mode plan) :free)
-    (metadata-map-present (%space-object-start-map mature)
-                          (%space-range mature)
-                          (%gen-mature-callback plan))
-    (unless (%trace-failed-reason (%cycle-trace cycle))
-      (unless (%marksweep-close-free-candidate mature)
-        (trace-fail (%cycle-trace cycle) :capacity-exhausted)))
-    (if (%trace-failed-reason (%cycle-trace cycle))
-        (values :failed (%trace-failed-reason (%cycle-trace cycle)))
-        (values :ready nil))))
-
 (defun %gen-cancel-ready (plan cycle spaces participants)
   (dotimes (index participants)
     (cancel-movement-participant
      (nth index (%plan-movement-participants plan)) cycle))
-  (dolist (space spaces)
-    (cancel-reclaim-space space cycle))
+  (dotimes (index spaces)
+    (cancel-reclaim-space (nth index (%plan-spaces plan)) cycle))
+  (when (eq (%cycle-scope cycle) :minor)
+    (cancel-promotion-space (%gen-mature plan) cycle))
   (values))
 
 (defmethod %prepare-plan-reclamation ((plan generational-plan) cycle)
-  (let ((ready-spaces nil)
+  (let ((ready-spaces 0)
         (ready-participants 0))
-    (dolist (space (list (%gen-nursery-from plan) (%gen-nursery-to plan)))
+    (dolist (space (%plan-spaces plan))
+      (when (eq space (%gen-mature plan)) (return))
       (multiple-value-bind (status reason) (reclaim-space space cycle)
         (unless (eq status :ready)
           (%gen-cancel-ready plan cycle ready-spaces ready-participants)
           (return-from %prepare-plan-reclamation
             (values :failed (or reason :preflight-failed))))
-        (push space ready-spaces)))
+        (incf ready-spaces)))
     (let ((mature (%gen-mature plan)))
       (multiple-value-bind (status reason)
           (if (eq (%cycle-scope cycle) :all)
               (reclaim-space mature cycle)
-              (%gen-build-mature-free-candidate plan cycle))
+              (reclaim-promotion-space mature cycle))
         (unless (eq status :ready)
           (%gen-cancel-ready plan cycle ready-spaces ready-participants)
           (return-from %prepare-plan-reclamation
             (values :failed (or reason :preflight-failed))))
-        (push mature ready-spaces)))
+        (incf ready-spaces)))
     (dolist (participant (%plan-movement-participants plan))
       (multiple-value-bind (status reason)
           (prepare-movement-participant participant cycle)
@@ -721,7 +645,7 @@ rather than clearing the range (collectors.tex, MarkSweep mark epoch)."
   (finish-space (%gen-nursery-to plan) cycle)
   (if (eq (%cycle-scope cycle) :all)
       (finish-space (%gen-mature plan) cycle)
-      (%marksweep-publish-free-candidate (%gen-mature plan)))
+      (finish-promotion-space (%gen-mature plan) cycle))
   (if (%gen-card-active-p plan)
       ;; A minor's scan is the complete rescan for every card it read, so the
       ;; cards clear now.  A major leaves corrected mature slots pointing into

@@ -56,6 +56,10 @@
   (%cycle-scope cycle))
 
 (defgeneric %prepare-cycle-spaces (plan cycle))
+(defgeneric %cancel-plan-preflight (plan cycle))
+(defmethod %cancel-plan-preflight ((plan sequential-runtime-plan) cycle)
+  (declare (ignore plan cycle))
+  (values))
 (defmethod %prepare-cycle-spaces ((plan sequential-runtime-plan) cycle)
   (dolist (space (%plan-spaces plan))
     (prepare-space space cycle))
@@ -457,6 +461,7 @@
                 (%plan-state plan) :retained)
           (values :retained reason))
         (progn
+          (%cancel-plan-preflight plan cycle)
           (when (%cycle-stop-token cycle)
             (unless (%release-cycle-stop cycle :released)
               (setf (%plan-retained-cycle plan) cycle

@@ -42,6 +42,42 @@
    (model :initform nil :accessor %space-model)
    (allocator :initform nil :accessor %space-allocator)))
 
+(defclass promotion-space (runtime-space)
+  ((promotion-allocator :initform nil :accessor %space-promotion-allocator)
+   (promotion-cycle :initform nil :accessor %space-promotion-cycle)))
+
+(defmethod validate-component :after ((space promotion-space) configuration)
+  (declare (ignore configuration))
+  ;; Construction is allowed to inspect dispatch. Runtime uses only the bound
+  ;; behaviors; inheriting a role name without its operations is not admission.
+  (dolist (operation (list #'prepare-promotion-space #'reclaim-promotion-space
+                           #'cancel-promotion-space #'finish-promotion-space))
+    (unless (compute-applicable-methods operation (list space nil))
+      (%runtime-reject :invalid-generational-spaces)))
+  (unless (and (compute-applicable-methods #'reserve-promotion
+                                          (list space nil 1 1 nil))
+               (compute-applicable-methods #'promotion-reclamation-admitted-p
+                                          (list space nil 0)))
+    (%runtime-reject :invalid-generational-spaces))
+  (values))
+
+(defmethod reserve-promotion ((space promotion-space) cycle bytes alignment kind)
+  (unless (and (eq cycle (%space-promotion-cycle space))
+               (%space-promotion-allocator space)
+               (typep bytes '(integer 1 *))
+               (%positive-power-of-two-p alignment)
+               (<= alignment (%space-packing-quantum space)))
+    (%runtime-reject :fatal-invariant))
+  (allocate-raw (%space-promotion-allocator space) bytes alignment kind))
+
+(defmethod cancel-promotion-space ((space promotion-space) cycle)
+  (unless (or (null (%space-promotion-cycle space))
+              (eq cycle (%space-promotion-cycle space)))
+    (%runtime-reject :fatal-invariant))
+  (cancel-reclaim-space space cycle)
+  (setf (%space-promotion-cycle space) nil)
+  (values))
+
 (defmethod space-object-start-map ((space runtime-space))
   (%space-object-start-map space))
 
@@ -353,9 +389,17 @@
                                              :preflight-failed)))
                  start)))))))))
 
+(defmethod reserve-copy-destination
+    ((plan sequential-runtime-plan) source-space cycle start model)
+  (declare (ignore plan))
+  (%reserve-semispace-copy-destination source-space cycle start model))
+
+(defun %reserve-configured-copy-destination (space cycle start model)
+  (reserve-copy-destination (%cycle-plan cycle) space cycle start model))
+
 (defmethod trace-object ((space copying-space)
                          (context sequential-trace-context) start)
-  (%trace-copy-object space context start #'%reserve-semispace-copy-destination))
+  (%trace-copy-object space context start #'%reserve-configured-copy-destination))
 
 (defmethod object-live-p ((space copying-space) cycle reference)
   (declare (ignore cycle))
@@ -517,7 +561,7 @@
 ;;; ------------------------------------------------------------------
 ;;; MarkSweep.
 
-(defclass marksweep-space (marking-space)
+(defclass marksweep-space (marking-space promotion-space)
   ((descriptor-capacity :initarg :descriptor-capacity
                         :reader %marksweep-descriptor-capacity)
    (free-resource-id :initform (gensym "MARKSWEEP-FREE-")
@@ -529,6 +573,7 @@
    (candidate-count :initform 0 :accessor %marksweep-candidate-count)
    (candidate-ready-p :initform nil :accessor %marksweep-candidate-ready-p)
    (reclaim-cycle :initform nil :accessor %marksweep-reclaim-cycle)
+   (preserve-all-p :initform nil :accessor %marksweep-preserve-all-p)
    (reclaim-cursor :initform 0 :accessor %marksweep-reclaim-cursor)
    (reclaim-free-start :initform 0 :accessor %marksweep-reclaim-free-start)
    (reclaim-callback :initform nil :accessor %marksweep-reclaim-callback)))
@@ -573,6 +618,10 @@
             (%space-allocator space) allocator)
       (%register-resource-auxiliary context (%space-state-resource-id space)
                                     allocator))
+    (setf (%space-promotion-allocator space)
+          (make-instance 'free-list-runtime-allocator :space space))
+    (%register-resource-auxiliary context (%space-state-resource-id space)
+                                  (%space-promotion-allocator space))
     (setf (%marksweep-reclaim-callback space)
           (lambda (key value)
             (declare (ignore value))
@@ -659,7 +708,8 @@
     (unless (and (>= address (%marksweep-reclaim-cursor space))
                  (> end address) (<= end (%space-limit space)))
       (%runtime-reject :fatal-invariant))
-    (if (marks-active-p (%space-marks space) address)
+    (if (or (%marksweep-preserve-all-p space)
+            (marks-active-p (%space-marks space) address))
         (progn
           (unless (%marksweep-add-free space
                                        (%marksweep-reclaim-free-start space)
@@ -670,20 +720,57 @@
           (%runtime-reject :capacity-exhausted)))
     (setf (%marksweep-reclaim-cursor space) end)))
 
-(defmethod reclaim-space ((space marksweep-space) cycle)
+(defun %marksweep-build-free-candidate (space cycle preserve-all-p)
   (%marksweep-reset-free-candidate space cycle)
+  (setf (%marksweep-preserve-all-p space) preserve-all-p)
   (handler-case
       (progn
         (metadata-map-present (%space-object-start-map space)
                               (%space-range space)
                               (%marksweep-reclaim-callback space))
         (unless (%marksweep-close-free-candidate space)
-          (return-from reclaim-space
+          (return-from %marksweep-build-free-candidate
             (values :retained :capacity-exhausted)))
         (values :ready nil))
     (error ()
       (setf (%marksweep-candidate-ready-p space) nil)
       (values :retained :preflight-failed))))
+
+(defmethod reclaim-space ((space marksweep-space) cycle)
+  (%marksweep-build-free-candidate space cycle nil))
+
+(defmethod prepare-promotion-space ((space marksweep-space) cycle)
+  (let ((active (%space-allocator space))
+        (shadow (%space-promotion-allocator space)))
+    (setf (%free-starts shadow) (%marksweep-candidate-starts space)
+          (%free-limits shadow) (%marksweep-candidate-limits space)
+          (%free-count shadow) (%free-count active)
+          (%allocator-last-valid-p shadow) nil)
+    (dotimes (index (%free-count active))
+      (setf (aref (%free-starts shadow) index)
+            (aref (%free-starts active) index)
+            (aref (%free-limits shadow) index)
+            (aref (%free-limits active) index)))
+    (setf (%space-promotion-cycle space) cycle))
+  (values :complete nil))
+
+(defmethod promotion-reclamation-admitted-p
+    ((space marksweep-space) cycle population-bound)
+  (declare (ignore cycle))
+  (and (typep population-bound '(integer 0 *))
+       (<= (1+ population-bound) (%marksweep-descriptor-capacity space))))
+
+(defmethod reclaim-promotion-space ((space marksweep-space) cycle)
+  (unless (eq cycle (%space-promotion-cycle space))
+    (%runtime-reject :fatal-invariant))
+  (%marksweep-build-free-candidate space cycle t))
+
+(defmethod finish-promotion-space ((space marksweep-space) cycle)
+  (unless (eq cycle (%space-promotion-cycle space))
+    (%runtime-reject :fatal-invariant))
+  (%marksweep-publish-free-candidate space)
+  (setf (%space-promotion-cycle space) nil)
+  (values))
 
 (defmethod cancel-reclaim-space ((space marksweep-space) cycle)
   (declare (ignore cycle))

@@ -18,7 +18,7 @@
 ;;;; in the first run that fits, and a run whose lines are exhausted is skipped.
 (in-package #:clamsara)
 
-(defclass immix-space (marking-space)
+(defclass immix-space (marking-space promotion-space)
   ((line-size :initarg :line-size :reader %immix-line-size)
    (block-size :initarg :block-size :reader %immix-block-size)
    (line-resource-id :initform (gensym "IMMIX-LINES-")
@@ -29,6 +29,7 @@
    ;; The cycle whose candidate reclamation is being built, so a death row can be
    ;; staged without threading the cycle through the metadata traversal.
    (current-cycle :initform nil :accessor %immix-current-cycle)
+   (preserve-all-p :initform nil :accessor %immix-preserve-all-p)
    (occupy-callback :initform nil :accessor %immix-occupy-callback)
    (judge-callback :initform nil :accessor %immix-judge-callback)))
 
@@ -89,6 +90,10 @@
             (%space-allocator space) allocator)
       (%register-resource-auxiliary context (%space-state-resource-id space)
                                     allocator))
+    (setf (%space-promotion-allocator space)
+          (make-instance 'immix-runtime-allocator :space space))
+    (%register-resource-auxiliary context (%space-state-resource-id space)
+                                  (%space-promotion-allocator space))
     (setf (%immix-occupy-callback space)
           (lambda (key value)
             (declare (ignore value))
@@ -164,7 +169,8 @@ reserved extent."
   (let* ((model (%space-model space))
          (start (reference-from-start model space key))
          (free (%immix-candidate-free-lines space)))
-    (when (marks-active-p (%space-marks space) key)
+    (when (or (%immix-preserve-all-p space)
+              (marks-active-p (%space-marks space) key))
       (multiple-value-bind (first last) (%immix-object-lines space model start)
         (loop for index from first to last do (setf (bit free index) 0))))
     (values)))
@@ -198,8 +204,9 @@ reserved extent."
 ;;; ------------------------------------------------------------------
 ;;; Reclamation: build the complete candidate free-line map.
 
-(defmethod reclaim-space ((space immix-space) cycle)
+(defun %immix-build-free-candidate (space cycle preserve-all-p)
   (setf (%immix-current-cycle space) cycle
+        (%immix-preserve-all-p space) preserve-all-p
         (%immix-candidate-ready-p space) nil)
   (handler-case
       (progn
@@ -207,13 +214,42 @@ reserved extent."
         (fill (%immix-candidate-free-lines space) 1)
         (metadata-map-present (%space-object-start-map space) (%space-range space)
                               (%immix-occupy-callback space))
-        (metadata-map-present (%space-object-start-map space) (%space-range space)
-                              (%immix-judge-callback space))
+        (unless preserve-all-p
+          (metadata-map-present (%space-object-start-map space) (%space-range space)
+                                (%immix-judge-callback space)))
         (setf (%immix-candidate-ready-p space) t)
         (values :ready nil))
     (error ()
       (setf (%immix-candidate-ready-p space) nil)
       (values :retained :preflight-failed))))
+
+(defmethod reclaim-space ((space immix-space) cycle)
+  (%immix-build-free-candidate space cycle nil))
+
+(defmethod prepare-promotion-space ((space immix-space) cycle)
+  (let ((active (%space-allocator space))
+        (shadow (%space-promotion-allocator space)))
+    ;; Copy both the byte and run-scan positions. The active bitmap can still
+    ;; name lines containing recent allocations; the cursor owns that prefix.
+    (replace (%immix-candidate-free-lines space) (%immix-free-lines space))
+    (setf (%immix-allocator-free shadow) (%immix-candidate-free-lines space)
+          (%allocator-cursor shadow) (%allocator-cursor active)
+          (%allocator-limit shadow) (%allocator-limit active)
+          (%immix-cursor-line shadow) (%immix-cursor-line active)
+          (%allocator-last-valid-p shadow) nil
+          (%space-promotion-cycle space) cycle))
+  (values :complete nil))
+
+(defmethod promotion-reclamation-admitted-p
+    ((space immix-space) cycle population-bound)
+  (declare (ignore space cycle))
+  ;; Line-map capacity is independent of population; it was bound at construction.
+  (typep population-bound '(integer 0 *)))
+
+(defmethod reclaim-promotion-space ((space immix-space) cycle)
+  (unless (eq cycle (%space-promotion-cycle space))
+    (%runtime-reject :fatal-invariant))
+  (%immix-build-free-candidate space cycle t))
 
 (defmethod cancel-reclaim-space ((space immix-space) cycle)
   (declare (ignore cycle))
@@ -232,6 +268,11 @@ reserved extent."
         (metadata-reset (%space-object-start-map space)
                         (reference-address (%space-model space) start))
         (retire-object-representation (%space-model space) start))))
+  (%immix-publish-free-candidate space))
+
+(defun %immix-publish-free-candidate (space)
+  (unless (%immix-candidate-ready-p space)
+    (%runtime-reject :fatal-invariant))
   ;; The candidate free map becomes authoritative; the previous map is recycled
   ;; as next cycle's candidate.
   (rotatef (%immix-free-lines space) (%immix-candidate-free-lines space))
@@ -242,6 +283,13 @@ reserved extent."
           (%immix-cursor-line allocator) 0
           (%allocator-last-valid-p allocator) nil))
   (setf (%immix-candidate-ready-p space) nil)
+  (values))
+
+(defmethod finish-promotion-space ((space immix-space) cycle)
+  (unless (eq cycle (%space-promotion-cycle space))
+    (%runtime-reject :fatal-invariant))
+  (%immix-publish-free-candidate space)
+  (setf (%space-promotion-cycle space) nil)
   (values))
 
 ;;; ------------------------------------------------------------------

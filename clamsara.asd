@@ -407,6 +407,10 @@
                                            :run-generational-quality-tests-with-cards)
                           (uiop:symbol-call :clamsara.quality.generational
                                            :run-generational-history-tests)
+                          (uiop:symbol-call :clamsara.quality.generational
+                                           :run-generational-immix-mature-tests)
+                          (uiop:symbol-call :clamsara.quality.generational
+                                           :run-generational-promotion-allocation-test)
                           (uiop:symbol-call :clamsara.quality.reference-variants
                                            :run-row-generational-acceptance)
                           (uiop:symbol-call :clamsara.quality.copy-action

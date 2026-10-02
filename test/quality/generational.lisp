@@ -8,8 +8,12 @@
                 #:make-generational-plan)
   (:export #:run-generational-quality-tests #:run-generational-history-tests
            #:run-generational-quality-tests-with-cards
+           #:run-generational-immix-mature-tests
            #:run-minor-capacity-allocation-recovery))
 (in-package #:clamsara.quality.generational)
+
+(defvar *generation-mature-kind* :marksweep)
+(defvar *generation-nursery-kind* :generational)
 
 (defstruct (generation-world
              (:include quality-world)
@@ -19,7 +23,7 @@
 
 (defun make-generation-world (&key (object-starts :packed)
                                   (nursery-extent 512) (mature-extent 2048)
-                                  (root-count 8) card-granularity
+                                  (root-count 8) (stop-capacity 128) card-granularity
                                   movement-participants)
   (let* ((base 4096) (quantum 16)
          (total (+ (* 2 nursery-extent) mature-extent))
@@ -27,7 +31,7 @@
          (roots (make-simulator-root-client :provider-capacity 8))
          (provider (make-simulator-root-provider root-count))
          (token (register-root-provider roots :generation-quality root-count provider))
-         (coordinator (make-simulator-coordinator roots :stop-capacity 128 :await-bound 16))
+         (coordinator (make-simulator-coordinator roots :stop-capacity stop-capacity :await-bound 16))
          (address-space (make-simulator-address-space
                          :base base :byte-extent total :alignment quantum
                          :page-size 16 :coordinator coordinator))
@@ -69,18 +73,31 @@
              (ecase object-starts
                (:packed (make-object-start-marks :domain domain))
                (:scalar (make-scalar-object-start-marks :domain domain)))))
-      (let* ((from (make-generational-nursery-space
+      (let* ((nursery-constructor
+               (ecase *generation-nursery-kind*
+                 (:generational #'make-generational-nursery-space)
+                 (:semispace #'make-semispace-space)))
+             (from (funcall nursery-constructor
                     :name :quality-nursery-from :object-start-map (starts domain-0)
                     :forwarding (make-side-forwarding :domain domain-0)
                     :extent nursery-extent :packing-quantum quantum :role :allocation))
-             (to (make-generational-nursery-space
+             (to (funcall nursery-constructor
                   :name :quality-nursery-to :object-start-map (starts domain-1)
                   :forwarding (make-side-forwarding :domain domain-1)
                   :extent nursery-extent :packing-quantum quantum :role :reserve))
-             (mature (make-generational-mature-space
-                      :name :quality-mature :object-start-map (starts domain-m)
-                      :extent mature-extent :packing-quantum quantum
-                      :descriptor-capacity (1+ capacity)))
+             (mature
+               (ecase *generation-mature-kind*
+                 (:marksweep
+                  (make-generational-mature-space
+                   :name :quality-mature :object-start-map (starts domain-m)
+                   :extent mature-extent :packing-quantum quantum
+                   :descriptor-capacity (1+ capacity)))
+                 (:immix
+                  (make-immix-space
+                   :name :quality-mature :object-start-map (starts domain-m)
+                   :marks (make-epoch-marks :domain domain-m)
+                   :extent mature-extent :packing-quantum quantum
+                   :line-size 32 :block-size 128))))
              (plan (make-generational-plan
                     :nursery-from from :nursery-to to :mature mature
                     :root-client roots :coordinator coordinator :diagnostics diagnostics
@@ -447,6 +464,66 @@ Only requested old objects are allocated before the setup minor."
     (run-conditional-matrix starts)
     (run-reversed-ephemeron-chain starts))
   (format t "~&QUALITY-GENERATIONAL-PASS~%")
+  t)
+
+(defun run-generational-immix-mature-tests ()
+  ;; The same independent graph/card/conditional histories bind a distinct
+  ;; mature reclamation geometry and ordinary SemiSpace nursery role.
+  (let ((*generation-mature-kind* :immix)
+        (*generation-nursery-kind* :semispace))
+    (run-generational-quality-tests)
+    (run-generational-quality-tests-with-cards)
+    (run-generational-history-tests))
+  (format t "~&QUALITY-GENERATIONAL-IMMIX-MATURE-PASS~%")
+  t)
+
+(defun run-generational-promotion-allocation-test ()
+  #+sbcl
+  (dolist (kind '(:marksweep :immix))
+    (let* ((*generation-mature-kind* kind)
+           (*generation-nursery-kind* :semispace)
+           ;; Stop identities are deliberately not reused. Reserve the whole
+           ;; experiment before entry, including warmup and final cleanup.
+           (world (make-generation-world :stop-capacity 10000))
+           (context (world-context world))
+           (configuration (world-configuration world))
+           (roots (world-roots world))
+           (token (world-root-token world))
+           (location (clamsara.quality.support::%root-location world 0))
+           (record (make-cycle-result-record (world-plan world))))
+      (unwind-protect
+           (flet ((one-round ()
+                    (multiple-value-bind (leaf status reason)
+                        (allocate-object context :generation-leaf 32 16
+                                         (generation-leaf-kind world))
+                      (unless (eq status :allocated)
+                        (error "Promotion probe allocation failed: ~S/~S" status reason))
+                      (multiple-value-bind (value stored)
+                          (root-provider-store roots context token location leaf)
+                        (declare (ignore value))
+                        (unless (eq stored :stored) (error "Probe root store failed")))
+                      (collect configuration :minor :explicit record)
+                      (unless (and (eq :complete (cycle-result-status record))
+                                   (= 1 (cycle-result-count record :objects-moved)))
+                        (error "Probe minor did not promote its live object"))
+                      (multiple-value-bind (value stored)
+                          (root-provider-store roots context token location nil)
+                        (declare (ignore value))
+                        (unless (eq stored :stored) (error "Probe root clear failed")))
+                      (collect configuration :all :explicit record)
+                      (unless (and (eq :complete (cycle-result-status record))
+                                   (= 1 (cycle-result-count record :objects-dead)))
+                        (error "Probe major did not reclaim its dead object")))))
+             (dotimes (i 2048) (one-round))
+             (sb-ext:gc :full t)
+             (sb-sys:without-gcing
+               (dotimes (i 2048) (one-round))
+               (let ((before (sb-ext:get-bytes-consed)))
+                 (dotimes (i 256) (one-round))
+                 (let ((bytes (- (sb-ext:get-bytes-consed) before)))
+                   (check (zerop bytes) "~S promotion/reclamation allocated ~D bytes" kind bytes)))))
+        (close-quality-world world))))
+  (format t "~&QUALITY-GENERATIONAL-PROMOTION-ALLOCATION-PASS~%")
   t)
 
 ;;; Card-indexed remembered set: the same complete history run with exact card

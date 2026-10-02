@@ -19,6 +19,8 @@
   ((client :initarg :client :reader %simulator-layout-client)
    (solution :initarg :solution :reader %simulator-layout-solution)
    (ranges :initarg :ranges :reader simulator-layout-ranges)
+   (address-range-count :initarg :address-range-count
+                        :reader %simulator-address-range-count)
    (ownership-reserve :initarg :ownership-reserve :reader %simulator-ownership-reserve)
    (next-ownership :initform 0 :accessor %simulator-next-ownership)
    (active-p :initform t :accessor %simulator-layout-active-p)))
@@ -118,9 +120,25 @@
                           :base (%placement-solution-base placement)
                           :limit (%placement-solution-exclusive-limit placement)) ranges))))
          (%layout-ordered-solutions solution))
-    (let* ((reserve (make-array (%simulator-ownership-capacity client)))
+    (let* ((address-range-count
+             (count-if (lambda (range)
+                         (< (%simulator-layout-range-base range)
+                            (%simulator-layout-range-limit range))) ranges))
+           (ordered-ranges
+             (sort (coerce ranges 'simple-vector)
+                   (lambda (left right)
+                     (let ((left-live (< (%simulator-layout-range-base left)
+                                         (%simulator-layout-range-limit left)))
+                           (right-live (< (%simulator-layout-range-base right)
+                                          (%simulator-layout-range-limit right))))
+                       (if (eq left-live right-live)
+                           (< (%simulator-layout-range-base left)
+                              (%simulator-layout-range-base right))
+                           left-live)))))
+           (reserve (make-array (%simulator-ownership-capacity client)))
            (layout (make-instance 'simulator-installed-layout :client client :solution solution
-                     :ranges (coerce (nreverse ranges) 'simple-vector) :ownership-reserve reserve))
+                     :ranges ordered-ranges :address-range-count address-range-count
+                     :ownership-reserve reserve))
            (release (%make-simulator-layout-release :client client :layout layout)))
       (dotimes (i (length reserve))
         (setf (aref reserve i) (%make-simulator-ownership-capability :layout layout)))
@@ -140,13 +158,19 @@
   (values))
 (defun %simulator-layout-owner-at-address (layout address)
   (when (%simulator-layout-active-p layout)
-    (let ((ranges (simulator-layout-ranges layout)))
-      (dotimes (i (length ranges))
-        (let ((range (aref ranges i)))
-          (when (<= (%simulator-layout-range-base range) address
-                    (1- (%simulator-layout-range-limit range)))
-            (return-from %simulator-layout-owner-at-address
-              (%simulator-layout-range-space range))))))))
+    ;; Search the authoritative route vector, sorted once at installation.
+    ;; Ownership updates change SPACE/MAP in place, so no second index can go
+    ;; stale. Empty ranges and gaps are outside every owner's domain.
+    (let* ((ranges (simulator-layout-ranges layout))
+           (low 0) (high (%simulator-address-range-count layout)))
+      (loop while (< low high)
+            for middle = (+ low (floor (- high low) 2))
+            for range = (aref ranges middle)
+            do (cond ((< address (%simulator-layout-range-base range))
+                      (setf high middle))
+                     ((>= address (%simulator-layout-range-limit range))
+                      (setf low (1+ middle)))
+                     (t (return (%simulator-layout-range-space range))))))))
 (defmethod space-of-reference ((layout simulator-installed-layout) start-reference)
   (%simulator-layout-owner-at-address layout (simulator-reference-address start-reference)))
 

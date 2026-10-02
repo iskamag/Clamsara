@@ -605,12 +605,57 @@
         (release-all-resources construction))))
   t)
 
+(defun test-address-routing-boundaries-and-empty-ranges ()
+  (let* ((client (clamsara::make-simulator-address-space :byte-extent 4096))
+         (candidate (make-reference-layout client))
+         (owners (vector (make-instance 'component) (make-instance 'component)))
+         (specs '((4096 4160 0) (4200 4200 0) (4160 4224 1)
+                  (4300 4300 1)))
+         (solutions
+           (coerce
+            (loop for (base limit owner) in (reverse specs)
+                  collect (clamsara::%make-placement-solution
+                           :description (clamsara::%make-placement-description
+                                         :owner (aref owners owner))
+                           :base base :exclusive-limit limit
+                           :object-start-map (make-instance 'acceptance-map
+                                                           :base base :limit limit
+                                                           :granularity 16)))
+            'vector)))
+    (setf (slot-value candidate 'clamsara::ordered-solutions) solutions)
+    (multiple-value-bind (layout release) (install-managed-layout client candidate)
+      (unwind-protect
+           (progn
+             (loop for (address owner) in '((4096 0) (4159 0) (4160 1)
+                                           (4200 1) (4223 1))
+                   do (check (eq (aref owners owner)
+                                 (clamsara::%simulator-layout-owner-at-address
+                                  layout address))
+                             "Routing failed at ~D" address))
+             (dolist (address '(4095 4224 4299 4300 8192))
+               (check (null (clamsara::%simulator-layout-owner-at-address
+                             layout address))
+                      "Gap or exclusive limit ~D acquired an owner" address))
+             ;; Same route object must remain authoritative after an owner change.
+             (setf (clamsara::%simulator-layout-range-space
+                    (aref (clamsara::simulator-layout-ranges layout) 1))
+                   (aref owners 0))
+             (check (eq (aref owners 0)
+                        (clamsara::%simulator-layout-owner-at-address layout 4200))
+                    "Address lookup retained a stale owner"))
+        (release-managed-layout client release))
+      (check (null (clamsara::%simulator-layout-owner-at-address layout 4096))
+             "Released layout still resolves an owner")))
+  t)
+
 (defun call-test (name function failures)
   (handler-case (progn (funcall function) failures)
     (error (condition) (acons name condition failures))))
 (defun run-resources-layout-acceptance ()
   (let ((failures nil))
-    (setf failures (call-test :acquisition-failure
+    (setf failures (call-test :address-routing
+                              #'test-address-routing-boundaries-and-empty-ranges failures)
+          failures (call-test :acquisition-failure
                               #'test-acquisition-failure-publishes-nothing failures)
           failures (call-test :manifest-closure
                               #'test-manifest-is-closed-deduplicated-and-charged failures)

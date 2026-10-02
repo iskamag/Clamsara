@@ -5,7 +5,10 @@
               (uiop:pathname-parent-directory-pathname *load-truename*)))
        (dependencies (uiop:getenv "CLAMSARA_TEST_DEPENDENCIES"))
        (registry `(:source-registry (:directory ,root)
-                    ,@(when dependencies `((:tree ,dependencies)))
+                    ,@(when dependencies
+                        (loop for path in (uiop:split-string dependencies
+                                                            :separator '(#\:))
+                              unless (zerop (length path)) collect `(:tree ,path)))
                     :inherit-configuration)))
   ;; The construction contract launches another --script process. It must
   ;; resolve this checkout too, rather than the native local-project index.

@@ -470,6 +470,9 @@
 (defclass marking-space (runtime-space)
   ((marks :initarg :marks :reader %space-marks)))
 
+(defgeneric space-marks (space))
+(defmethod space-marks ((space marking-space)) (%space-marks space))
+
 (defmethod component-dependencies ((space marking-space))
   (append (call-next-method) (list (%space-marks space))))
 

@@ -159,6 +159,7 @@
 (defun make-quality-world (&key
                              (algorithm :semispace)
                              (object-starts :packed)
+                             (mark-storage :packed)
                              (base 4096)
                              (extent 2048)
                              (packing-quantum 16)
@@ -277,7 +278,10 @@ ALGORITHM is :SEMISPACE or :MARKSWEEP.  OBJECT-STARTS is :PACKED or :SCALAR."
               (let ((marksweep
                       (make-marksweep-space
                        :name :quality-marksweep :object-start-map map-0
-                       :marks (make-side-marks :domain control-domain-0)
+                       :marks (ecase mark-storage
+                                (:packed (make-side-marks :domain control-domain-0))
+                                (:inline (make-host-inline-marks
+                                          :domain control-domain-0 :model model)))
                        :extent extent :packing-quantum packing-quantum
                        :descriptor-capacity object-capacity)))
                 (setf space marksweep)

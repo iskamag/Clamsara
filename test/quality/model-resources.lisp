@@ -1175,6 +1175,7 @@
                 (clamsara::host-model-descriptor-kinds model)
                 (clamsara::host-model-descriptor-generations model)
                 (clamsara::host-model-descriptor-counts model)
+                (clamsara::host-model-header-bits model)
                 (clamsara::host-model-base-references model)
                 (clamsara::host-model-variants model)
                 (clamsara::host-model-variant-code-keys model)

@@ -73,6 +73,7 @@
   :depends-on (:clamsara/host-base)
   :serial t
   :components ((:file "src/host/object-model")
+               (:file "src/host/fields")
                (:file "src/host/atomics")
                (:file "src/host/auxiliary")))
 
@@ -139,6 +140,7 @@
                              (asdf:test-op :clamsara/construction/test)
                              (asdf:test-op :clamsara/host/test)
                              (asdf:test-op :clamsara/host/atomics/test)
+                             (asdf:test-op :clamsara/host/fields/test)
                              (asdf:test-op :clamsara/runtime/test)
                              (asdf:test-op :clamsara/runtime/lifecycle/test)
                              (asdf:test-op :clamsara/runtime/participants/test)
@@ -285,6 +287,14 @@
   :version "0.1.0"
   :depends-on (:clamsara)
   :components ((:file "test/quality/support")))
+
+(asdf:defsystem :clamsara/host/fields/test
+  :depends-on (:clamsara/quality/support)
+  :components ((:file "test/host/fields"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (unless (uiop:symbol-call :clamsara.host.fields.test :run-host-field-tests)
+               (error "Hosted field tests failed"))))
 
 (asdf:defsystem :clamsara/quality/stateful/test
   :version "0.1.0"

@@ -26,6 +26,16 @@
    #:make-simulator-clients
    #:make-simulator-diagnostics
    #:make-host-object-model
+   #:make-host-inline-marks
+   #:host-inline-marks
+   #:runtime-space
+   #:copying-space
+   #:copying-partner
+   #:copying-role
+   #:marking-space
+   #:space-marks
+   #:component-requires-bound-object-model-p
+   #:marksweep-space
    #:make-host-atomics
    #:make-semispace-space
    #:make-semispace-plan

@@ -140,6 +140,13 @@ actual admitted element count; no per-object layout vector is made."
                            :reader host-model-descriptor-generations)
    (descriptor-counts :initarg :descriptor-counts :initform nil
                       :reader host-model-descriptor-counts)
+   ;; The hosted ABI's private header is separate from user payload bytes.
+   ;; One byte per possible start supplies eight independent physical bits.
+   (header-bits :initarg :header-bits :initform nil :reader host-model-header-bits)
+   (metadata-family :initarg :metadata-family :initform (gensym "HOST-FIELDS-")
+                    :reader host-model-metadata-family)
+   (metadata-fields :initarg :metadata-fields :initform nil
+                    :accessor host-model-metadata-fields)
    (base-references :initarg :base-references :initform nil
                     :reader host-model-base-references)
    (live-count :initform 0 :accessor host-model-live-count)
@@ -669,6 +676,8 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
              (descriptor-kinds (make-array total-cells :initial-element nil))
              (generations (make-array total-cells :initial-element 0))
              (counts (make-array total-cells :initial-element 0))
+             (header-bits (make-array total-cells :element-type '(unsigned-byte 8)
+                                     :initial-element 0))
              (base-references (make-array total-cells))
              (variants (make-array (host-model-variant-capacity model)))
              (code-capacity (floor (host-model-variant-capacity model) total-cells))
@@ -702,6 +711,9 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
                  :descriptor-kinds descriptor-kinds
                  :descriptor-generations generations
                  :descriptor-counts counts :base-references base-references
+                 :header-bits header-bits
+                 :metadata-family (host-model-metadata-family model)
+                 :metadata-fields (copy-list (host-model-metadata-fields model))
                  :variants variants
                  :variant-code-keys code-keys
                  :variant-code-rows code-rows
@@ -1206,7 +1218,8 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
           (error "Hosted object generation exhausted"))
         ;; All failure checks precede these bounded non-failing writes.
         (%host-clear-object-planes model route address size)
-        (setf (aref (host-model-alignments model) descriptor-index) alignment
+        (setf (aref (host-model-header-bits model) descriptor-index) 0
+              (aref (host-model-alignments model) descriptor-index) alignment
               (aref (host-model-descriptor-kinds model) descriptor-index)
               kind-description
               (aref (host-model-descriptor-counts model) descriptor-index)
@@ -1248,6 +1261,9 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
       (unless (and (= source-size destination-size)
                    (eq source-kind destination-kind))
         (error "Copy source and destination representations disagree"))
+      ;; Offered physical bits declare :CLEAR on representation copying.
+      ;; Logical metadata transfer, when admitted, establishes them afterwards.
+      (setf (aref (host-model-header-bits model) destination-descriptor) 0)
       (let* ((source-start (%host-descriptor-start model source-descriptor))
              (destination-start
                (%host-descriptor-start model destination-descriptor))
@@ -1870,6 +1886,7 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
                  (eq (aref (host-model-descriptor-kinds model) descriptor)
                      (host-staged-object-kind stage)))
       (error "Staged install representation mismatch"))
+    (setf (aref (host-model-header-bits model) descriptor) 0)
     (let* ((start (%host-descriptor-start model descriptor))
            (byte-start (%host-arena-byte-index-at-address model start))
            (word-start (%host-arena-word-index-at-address model start))
@@ -1988,6 +2005,7 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
     ;; Handles retain the old generation and therefore become stale.  Stable
     ;; pointer encodings remain immutable address forms, as native pointers do.
     (setf (aref (host-model-sizes model) descriptor) 0
+          (aref (host-model-header-bits model) descriptor) 0
           (aref (host-model-alignments model) descriptor) 0
           (aref (host-model-descriptor-kinds model) descriptor) nil
           (aref (host-model-descriptor-counts model) descriptor) 0)
@@ -2075,6 +2093,7 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
     (register (host-model-descriptor-kinds model))
     (register (host-model-descriptor-generations model))
     (register (host-model-descriptor-counts model))
+    (register (host-model-header-bits model))
     (register-vector (host-model-base-references model) t)
     (register-vector (host-model-variants model) t)
     (register (host-model-variant-code-keys model))

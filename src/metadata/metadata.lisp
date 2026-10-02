@@ -11,7 +11,11 @@
 (define-condition metadata-error (error)
   ((metadata :initarg :metadata :initform nil :reader metadata-error-metadata)
    (key :initarg :key :initform nil :reader metadata-error-key)
-   (fact :initarg :fact :initform nil :reader metadata-error-fact)))
+   (fact :initarg :fact :initform nil :reader metadata-error-fact))
+  (:report (lambda (condition stream)
+             (format stream "~A~@[ at key ~S~]: ~S"
+                     (type-of condition) (metadata-error-key condition)
+                     (metadata-error-fact condition)))))
 
 (define-condition metadata-invalid (metadata-error) ())
 (define-condition metadata-key-error (metadata-error) ())

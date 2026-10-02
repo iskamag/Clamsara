@@ -1533,15 +1533,21 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
          (kind (aref (host-model-descriptor-kinds model) descriptor)))
     (loop for description across
           (host-object-kind-description-weak-descriptions kind)
-          do (let ((identity
-                     (host-weak-location-description-identity description)))
-               (%host-call-with-borrowed-object-location
-                model descriptor identity :weak
-                (host-weak-location-description-offset description)
-                (lambda (location)
+          do (let* ((identity
+                      (host-weak-location-description-identity description))
+                    (location
+                      (%host-borrow-location
+                       model descriptor
+                       (aref (host-model-descriptor-generations model) descriptor)
+                       (%host-object-word-index
+                        model descriptor
+                        (host-weak-location-description-offset description))
+                       identity :weak)))
+               (unwind-protect
                   (funcall function identity location
                            (host-weak-location-description-cleared-value
-                            description)))))))
+                            description))
+                 (%host-release-location location)))))
   (values))
 
 (defmethod map-ephemeron-descriptors
@@ -1794,7 +1800,16 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
   (let* ((kind (host-staged-object-kind stage))
          (layout (host-object-kind-description-strong-layout kind))
          (size (host-staged-object-size stage)))
-    (if (typep layout 'host-indexed-layout)
+    (flet ((scan (identity offset)
+             (let ((location
+                     (%host-borrow-location
+                      model (host-staged-object-descriptor-index stage)
+                      (host-staged-object-descriptor-generation stage)
+                      (floor offset 8) identity :strong stage
+                      (host-staged-object-generation stage))))
+               (unwind-protect (funcall function identity location)
+                 (%host-release-location location)))))
+     (if (typep layout 'host-indexed-layout)
         (let* ((base-offset (host-indexed-layout-base-offset layout))
                (stride (host-indexed-layout-element-word-bytes layout))
                (count (floor (- size base-offset) stride))
@@ -1804,16 +1819,10 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
           (dotimes (index count)
             (let ((identity
                     (funcall identity-function (+ identity-base index))))
-              (%host-call-with-staged-location
-               model stage identity :strong (+ base-offset (* index stride))
-               (lambda (location) (funcall function identity location))))))
+              (scan identity (+ base-offset (* index stride))))))
         (loop for slot across layout
               do (let ((identity (host-slot-description-identity slot)))
-                   (%host-call-with-staged-location
-                    model stage identity :strong
-                    (host-slot-description-offset slot)
-                    (lambda (location)
-                      (funcall function identity location)))))))
+                   (scan identity (host-slot-description-offset slot)))))))
   (values))
 
 (defmethod map-staged-weak-descriptors
@@ -1824,15 +1833,20 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
   (loop for description across
         (host-object-kind-description-weak-descriptions
          (host-staged-object-kind stage))
-        do (let ((identity
-                   (host-weak-location-description-identity description)))
-             (%host-call-with-staged-location
-              model stage identity :weak
-              (host-weak-location-description-offset description)
-              (lambda (location)
+        do (let* ((identity
+                    (host-weak-location-description-identity description))
+                  (location
+                    (%host-borrow-location
+                     model (host-staged-object-descriptor-index stage)
+                     (host-staged-object-descriptor-generation stage)
+                     (floor (host-weak-location-description-offset description) 8)
+                     identity :weak stage
+                     (host-staged-object-generation stage))))
+             (unwind-protect
                 (funcall function identity location
                          (host-weak-location-description-cleared-value
-                          description))))))
+                          description))
+               (%host-release-location location))))
   (values))
 
 (defmethod map-staged-ephemeron-descriptors

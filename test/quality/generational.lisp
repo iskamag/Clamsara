@@ -484,7 +484,7 @@ Only requested old objects are allocated before the setup minor."
            (*generation-nursery-kind* :semispace)
            ;; Stop identities are deliberately not reused. Reserve the whole
            ;; experiment before entry, including warmup and final cleanup.
-           (world (make-generation-world :stop-capacity 10000))
+           (world (make-generation-world :stop-capacity 14000))
            (context (world-context world))
            (configuration (world-configuration world))
            (roots (world-roots world))
@@ -516,10 +516,18 @@ Only requested old objects are allocated before the setup minor."
                         (error "Probe major did not reclaim its dead object")))))
              (dotimes (i 2048) (one-round))
              (sb-ext:gc :full t)
+             ;; GET-BYTES-CONSED includes other threads. Finish SBCL's post-GC
+             ;; finalizer-table rehash before measuring this collector loop.
+             ;; This synchronizes that work; it does not subtract allocations
+             ;; or retry a failed measurement.
+             (sb-kernel:run-pending-finalizers)
              (sb-sys:without-gcing
                (dotimes (i 2048) (one-round))
                (let ((before (sb-ext:get-bytes-consed)))
-                 (dotimes (i 256) (one-round))
+                 ;; SBCL charges small allocations when their region closes.
+                 ;; A full region of minimal objects must fit in this interval,
+                 ;; so a per-round cell cannot hide behind a zero coarse delta.
+                 (dotimes (i 2048) (one-round))
                  (let ((bytes (- (sb-ext:get-bytes-consed) before)))
                    (check (zerop bytes) "~S promotion/reclamation allocated ~D bytes" kind bytes)))))
         (close-quality-world world))))

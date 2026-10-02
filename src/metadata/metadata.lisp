@@ -222,6 +222,7 @@ here but a storage bound to it reports :UNRESOLVED-BOUNDS at validation."
    (granularity :initarg :granularity :initform nil :reader storage-granularity)
    (storage-vector :initarg :vector :initform nil :accessor storage-vector)
    (capacity :initform 0 :accessor storage-capacity)
+   (full-range :initform nil :accessor storage-full-range)
    (storage-token :initform nil :accessor storage-token)
    (enumerator :initarg :enumerator :initform nil :reader storage-enumerator)
    (keys :initarg :keys :initform nil :reader storage-keys)
@@ -236,7 +237,8 @@ here but a storage bound to it reports :UNRESOLVED-BOUNDS at validation."
 (defmethod map-construction-auxiliary-storage :after
     ((storage metadata-storage) function)
   (when (storage-enumerator storage) (funcall function (storage-enumerator storage)))
-  (%map-construction-cons-storage (storage-keys storage) function))
+  (%map-construction-cons-storage (storage-keys storage) function)
+  (when (storage-full-range storage) (funcall function (storage-full-range storage))))
 (defclass side-marks (mark-map packed-bit-storage) ())
 (defclass scalar-side-marks (mark-map scalar-bit-storage) ())
 
@@ -347,6 +349,13 @@ here but a storage bound to it reports :UNRESOLVED-BOUNDS at validation."
   (unless (%install-geometry storage) (setf (storage-capacity storage) 0) (return-from %provision-storage storage))
   (let ((n (%storage-cell-count storage)))
     (setf (storage-capacity storage) n)
+    ;; Geometry can resolve during construction. Runtime keeps this one owned
+    ;; half-open range rather than allocating a new pair at every mark epoch.
+    (unless (and (storage-full-range storage)
+                 (= (car (storage-full-range storage)) (storage-base storage))
+                 (= (cdr (storage-full-range storage)) (storage-limit storage)))
+      (setf (storage-full-range storage)
+            (cons (storage-base storage) (storage-limit storage))))
     (when (and (%storage-requires-resource-p storage) (storage-vector storage)
                (or (not (arrayp (storage-vector storage))) (< (array-total-size (storage-vector storage)) n)))
       (error 'metadata-capacity-error :metadata storage :fact :insufficient-resource-handle))
@@ -368,10 +377,18 @@ here but a storage bound to it reports :UNRESOLVED-BOUNDS at validation."
 (defun %ensure-writable (m)
   (when (and (metadata-traversal-active-p m) (not *metadata-internal-write*))
     (error 'metadata-operation-error :metadata m :fact :callback-mutation-forbidden)) m)
-(defun %begin-traversal (objects)
-  (dolist (m objects) (when (metadata-traversal-active-p m) (error 'metadata-operation-error :metadata m :fact :nested-traversal)))
-  (dolist (m objects) (setf (metadata-traversal-active-p m) t)))
-(defun %end-traversal (objects) (dolist (m objects) (setf (metadata-traversal-active-p m) nil)))
+(defun %begin-traversal (left &optional right)
+  ;; Check every input before changing either guard. Pair operations must not
+  ;; leave LEFT busy when RIGHT rejects an overlapping traversal.
+  (when (metadata-traversal-active-p left)
+    (error 'metadata-operation-error :metadata left :fact :nested-traversal))
+  (when (and right (metadata-traversal-active-p right))
+    (error 'metadata-operation-error :metadata right :fact :nested-traversal))
+  (setf (metadata-traversal-active-p left) t)
+  (when right (setf (metadata-traversal-active-p right) t)))
+(defun %end-traversal (left &optional right)
+  (setf (metadata-traversal-active-p left) nil)
+  (when right (setf (metadata-traversal-active-p right) nil)))
 
 (defun %address-index (storage key)
   (unless (and (integerp key)
@@ -597,7 +614,7 @@ runs BODY zero times."
   ;; Bounds are validated before the traversal begins, so an invalid range
   ;; signals without invoking the callback or mutating state.
   (let ((generation (metadata-generation m)) (accumulator initial-value))
-    (%begin-traversal (list m))
+    (%begin-traversal m)
     (unwind-protect
          (progn
            (%do-range-cells (index key m range)
@@ -605,13 +622,13 @@ runs BODY zero times."
              (setf accumulator (funcall function (metadata-ref m key) accumulator))
              (%assert-unchanged m generation))
            accumulator)
-      (%end-traversal (list m)))))
+      (%end-traversal m))))
 
 (defmethod metadata-map-present ((m range-metadata) range function)
   (%ensure-initialized m)
   (unless (functionp function) (error 'metadata-invalid :metadata m :fact :map-function))
   (let ((generation (metadata-generation m)))
-    (%begin-traversal (list m))
+    (%begin-traversal m)
     (unwind-protect
          (progn
            (%do-range-cells (index key m range)
@@ -621,10 +638,10 @@ runs BODY zero times."
                  (funcall function key value)
                  (%assert-unchanged m generation))))
            m)
-      (%end-traversal (list m)))))
+      (%end-traversal m))))
 
 (defun %full-range (m)
-  (cons (storage-base m) (storage-limit m)))
+  (storage-full-range m))
 
 (defun %dense-domain-compatible-p (source destination)
   (multiple-value-bind (sb sl sg) (metadata-bounds source)
@@ -653,7 +670,7 @@ runs BODY zero times."
         (limit (storage-limit source))
         (sg (storage-granularity source))
         (dg (storage-granularity destination)))
-    (%begin-traversal (list source destination))
+    (%begin-traversal source destination)
     (unwind-protect
          (loop for address from base below limit by sg
                for destination-key = (+ (storage-base destination) (* (floor (- address (storage-base destination)) dg) dg))
@@ -663,7 +680,7 @@ runs BODY zero times."
                   (%ensure-logical-value destination destination-key nv)
                   (let ((*metadata-internal-write* t)) (metadata-set destination destination-key nv))
                   (setf dgen (metadata-generation destination)))
-      (%end-traversal (list source destination)))
+      (%end-traversal source destination))
     destination))
 
 ;;; -------------------------------------------------------------------------

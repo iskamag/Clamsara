@@ -951,6 +951,3 @@ source bytes.  Reader/compiler work is setup, not collection evidence."
             until (eq form :eof)
             do (workload-eval environment form))))
   t)
-
-(export '(workload-maclina-client setup-workload-maclina workload-eval
-          workload-load *workload-environment*))

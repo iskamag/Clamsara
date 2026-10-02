@@ -329,15 +329,3 @@ object."
     (error 'workload-capability-error :operation 'workload-ensure-reference
            :reason (list :not-managed-reference value)))
   value)
-
-(export '(workload-error workload-capability-error workload-allocation-error
-          workload-kind make-workload-kind workload-environment
-          make-workload-environment close-workload-environment
-          workload-configuration workload-model workload-barrier
-          workload-root-client workload-root-provider workload-root-token
-          workload-kind-element-type
-          workload-root-locations workload-execution workload-allocation-domain workload-context
-          workload-kinds workload-word-bytes workload-array-header-bytes
-          workload-stack-size workload-maclina-client workload-maclina-environment
-          workload-read-slot workload-write-slot workload-temporary-root-load
-          workload-temporary-root-clear workload-reference-p workload-allocate))

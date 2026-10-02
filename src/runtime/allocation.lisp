@@ -116,7 +116,7 @@
             (when start-set-p
               (metadata-reset (%space-object-start-map space) address))
             (when reference
-              (runtime-retire-object-representation model reference))
+              (retire-object-representation model reference))
             (%cancel-raw-allocation allocator)
             (error condition)))))))
 

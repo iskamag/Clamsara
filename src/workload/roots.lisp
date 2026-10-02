@@ -414,12 +414,3 @@ census uses separate bounded control scratch and never changes descriptors."
   (dotimes (index (workload-provider-capacity provider))
     (funcall function (workload-provider-location provider index)))
   (values))
-
-(export '(workload-root-set make-workload-root-set workload-root-load
-          workload-root-place workload-root-clear
-          workload-root-location workload-root-provider
-          make-workload-root-provider workload-provider-location
-          workload-provider-bind-maclina workload-provider-bind-vm
-          workload-provider-locations workload-provider-capacity
-          workload-provider-temporary-capacity
-          workload-provider-temporary-locations))

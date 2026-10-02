@@ -190,13 +190,81 @@
            "rejected same-cell transfer changed source"))
   t)
 
+(defun test-projection-nested-guard-does-not-pin-other-input ()
+  (let ((source (initialize-side 'side-marks))
+        (destination (initialize-side 'side-marks)))
+    (metadata-fold destination (cons 4096 4112)
+                   (lambda (value accumulator)
+                     (declare (ignore value))
+                     (check (metadata-condition-p
+                             (lambda () (metadata-project source destination #'logior))
+                             'clamsara::metadata-operation-error)
+                            "Projection entered a traversed destination")
+                     ;; Rejecting the second input cannot pin the first input.
+                     (metadata-set source 4096 1)
+                     accumulator) nil)
+    (metadata-set destination 4096 1))
+  t)
+
+(defun test-projection-invalid-result-keeps-only-earlier-updates ()
+  (let ((source (initialize-side 'side-marks))
+        (destination (initialize-side 'side-marks))
+        (calls 0))
+    (check (metadata-condition-p
+            (lambda ()
+              (metadata-project source destination
+                                (lambda (sv dv)
+                                  (declare (ignore sv dv))
+                                  (incf calls)
+                                  (if (= calls 1) 1 2)))))
+           "Invalid projection result reported completion")
+    (check (and (= calls 2) (= 1 (metadata-ref destination 4096))
+                (= 0 (metadata-ref destination 4112)))
+           "Projection failure violated scalar-update boundary")
+    ;; The failed traversal releases both guards.
+    (metadata-set source 4096 1)
+    (metadata-set destination 4112 1))
+  t)
+
+(defun test-traversal-and-retirement-do-not-allocate ()
+  #+sbcl
+  (let* ((source (initialize-side 'side-marks))
+         (destination (initialize-side 'side-marks))
+         (range (cons 4096 4160))
+         (owned-range (clamsara::%full-range source)))
+    (flet ((one-round ()
+             (metadata-set source 4096 1)
+             (metadata-fold source range #'+ 0)
+             (metadata-map-present source range #'values)
+             (metadata-project source destination #'logior)
+             (marks-retire source)
+             (marks-retire destination)))
+      (dotimes (i 2048) (one-round))
+      (sb-ext:gc :full t)
+      (sb-sys:without-gcing
+        (dotimes (i 2048) (one-round))
+        (let ((before (sb-ext:get-bytes-consed)))
+          (dotimes (i 256) (one-round))
+          (check (zerop (- (sb-ext:get-bytes-consed) before))
+                 "Metadata traversal/retirement allocated ~D warm bytes"
+                 (- (sb-ext:get-bytes-consed) before))))
+      (check (eq owned-range (clamsara::%full-range source))
+             "Mark retirement replaced its preprovided range")))
+  t)
+
 (defun call-test (name function failures)
   (handler-case (progn (funcall function) failures)
     (error (condition) (acons name condition failures))))
 
 (defun run-metadata-safety-acceptance ()
   (let ((failures nil))
-    (setf failures (call-test :two-side-representations
+    (setf failures (call-test :nested-projection-guard
+                              #'test-projection-nested-guard-does-not-pin-other-input failures)
+          failures (call-test :partial-projection-failure
+                              #'test-projection-invalid-result-keeps-only-earlier-updates failures)
+          failures (call-test :bounded-traversal-storage
+                              #'test-traversal-and-retirement-do-not-allocate failures)
+          failures (call-test :two-side-representations
                               #'test-two-side-representations failures)
           failures (call-test :empty-limit-range
                               #'test-empty-range-at-exact-limit failures)

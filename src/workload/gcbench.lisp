@@ -58,6 +58,3 @@ function does not claim acceptance."
       (list :status :ok :source (namestring pathname) :provenance provenance
             :depth depth :value value :elapsed-seconds elapsed
             :final-collection-status final-status))))
-
-(export '(*boehm-gcbench-default-depth*
-          run-unmodified-boehm-gcbench))

@@ -2,6 +2,73 @@
 (defpackage #:clamsara
   (:use #:cl)
   (:export
+   ;; Optional workload APIs share this package, including on reload.
+   #:workload-error
+   #:workload-capability-error
+   #:workload-allocation-error
+   #:workload-kind
+   #:make-workload-kind
+   #:workload-environment
+   #:make-workload-environment
+   #:close-workload-environment
+   #:workload-configuration
+   #:workload-model
+   #:workload-barrier
+   #:workload-root-client
+   #:workload-root-provider
+   #:workload-root-token
+   #:workload-kind-element-type
+   #:workload-root-locations
+   #:workload-execution
+   #:workload-allocation-domain
+   #:workload-context
+   #:workload-kinds
+   #:workload-word-bytes
+   #:workload-array-header-bytes
+   #:workload-stack-size
+   #:workload-maclina-client
+   #:workload-maclina-environment
+   #:workload-read-slot
+   #:workload-write-slot
+   #:workload-temporary-root-load
+   #:workload-temporary-root-clear
+   #:workload-reference-p
+   #:workload-allocate
+   #:workload-root-set
+   #:make-workload-root-set
+   #:workload-root-load
+   #:workload-root-place
+   #:workload-root-clear
+   #:workload-root-location
+   #:make-workload-root-provider
+   #:workload-provider-location
+   #:workload-provider-bind-maclina
+   #:workload-provider-bind-vm
+   #:workload-provider-locations
+   #:workload-provider-capacity
+   #:workload-provider-temporary-capacity
+   #:workload-provider-temporary-locations
+   #:workload-runtime
+   #:make-workload-runtime
+   #:close-workload-runtime
+   #:run-workload-smoke
+   #:workload-runtime-environment
+   #:workload-runtime-configuration
+   #:workload-runtime-context
+   #:workload-runtime-plan
+   #:workload-runtime-roots
+   #:workload-runtime-model
+   #:workload-runtime-coordinator
+   #:workload-runtime-address-space
+   #:setup-workload-maclina
+   #:workload-eval
+   #:workload-load
+   #:*workload-environment*
+   #:*boehm-gcbench-default-depth*
+   #:run-unmodified-boehm-gcbench
+   #:*canonical-gabriel-workloads*
+   #:run-canonical-gabriel
+   #:run-canonical-gabriel-tests
    #:make-metadata-domain
    #:metadata-domain
    #:scalar-side-marks
@@ -204,6 +271,9 @@
    #:metadata-value-valid-p
    #:monotonic-clock
    #:movement-participant
+   #:make-source-directory-participant
+   #:map-participant-directory
+   #:participant-directory-count
    #:normalize-reference
    #:object-alignment
    #:object-kind
@@ -222,6 +292,7 @@
    #:reclaim-space
    #:reference-address
    #:reference-from-start
+   #:retire-object-representation
    #:reference-encoding-equal-p
    #:reference-equal
    #:refill-mutator

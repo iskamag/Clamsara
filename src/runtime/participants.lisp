@@ -195,6 +195,3 @@ collector path."
              (aref (%participant-values participant) index)
              (aref (%participant-dead-p participant) index)))
   (values))
-
-(export '(make-source-directory-participant map-participant-directory
-          participant-directory-count))

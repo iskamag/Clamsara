@@ -37,6 +37,7 @@
     (rebuild-reference (model new-start descriptor))
     (reference-address (model start))
     (reference-from-start (model space address))
+    (retire-object-representation (model start))
     (object-size (model start))
     (object-alignment (model start))
     (object-kind (model start))

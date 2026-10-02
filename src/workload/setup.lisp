@@ -323,10 +323,3 @@ and retry. The discharge collection may move live objects on rejection."
                (list :status :complete :payload :managed-cons-pair
                      :objects-moved moved))))
       (close-workload-runtime runtime))))
-
-(export '(workload-runtime make-workload-runtime close-workload-runtime
-          run-workload-smoke
-          workload-runtime-environment workload-runtime-configuration
-          workload-runtime-context workload-runtime-plan
-          workload-runtime-roots workload-runtime-model workload-runtime-coordinator
-          workload-runtime-address-space))

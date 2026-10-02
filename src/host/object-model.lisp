@@ -1988,7 +1988,7 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
   "Hosted compatibility entry; portable consumers use REFERENCE-FROM-START."
   (reference-from-start model space address))
 
-(defun runtime-retire-object-representation (model start)
+(defmethod retire-object-representation ((model host-object-model) start)
   "Retire one representation after its authoritative start was cleared."
   (%host-bound-model model)
   (unless (and (valid-reference-p model start)
@@ -2011,6 +2011,10 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
           (aref (host-model-descriptor-counts model) descriptor) 0)
     (decf (host-model-live-count model))
     (values)))
+
+(defun runtime-retire-object-representation (model start)
+  "Hosted compatibility entry; model bindings implement the portable generic."
+  (retire-object-representation model start))
 
 (defun host-retire-object (model start)
   ;; Compatibility name retained for existing host tests/runtime adapters.

@@ -91,6 +91,3 @@ The function signals on any source or workload failure."
     (format stream "~&Gabriel canonical suite: ~D files completed; no skips.~%"
             (length results))
     results))
-
-(export '(*canonical-gabriel-workloads* run-canonical-gabriel
-          run-canonical-gabriel-tests))

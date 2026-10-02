@@ -403,7 +403,7 @@ rather than clearing the range (collectors.tex, MarkSweep mark epoch)."
   (when (%gen-reservation-failure plan) (return-from %gen-reserve-nursery-start))
   (let* ((source (%gen-active-nursery plan))
          (model (%space-model source))
-         (start (runtime-start-reference model source address))
+         (start (reference-from-start model source address))
          (bytes (object-size model start))
          (alignment (object-alignment model start))
          (charged (%align-up bytes (%space-packing-quantum source)))
@@ -429,7 +429,7 @@ rather than clearing the range (collectors.tex, MarkSweep mark epoch)."
       (return-from %gen-snapshot-mature-start))
     (let ((mature (%gen-mature plan)))
       (setf (aref (%gen-mature-source-starts plan) index)
-            (runtime-start-reference (%space-model mature) mature address))
+            (reference-from-start (%space-model mature) mature address))
       (incf (%gen-mature-object-count plan))))
   (values))
 
@@ -563,7 +563,7 @@ rather than clearing the range (collectors.tex, MarkSweep mark epoch)."
      (let* ((cycle (%gen-enumeration-cycle plan))
             (mature (%gen-mature plan))
             (model (%space-model mature))
-            (start (runtime-start-reference model mature address)))
+            (start (reference-from-start model mature address)))
        (ecase (%gen-enumeration-mode plan)
          (:strong
           (map-reference-locations model start

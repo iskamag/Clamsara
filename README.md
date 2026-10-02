@@ -4,7 +4,8 @@ This is a composable framework for garbage collectors on Common Lisp. Similar to
 
 The sequential hosted engine implements NoGC, the SemiSpace moving baseline,
 MarkSweep, Immix, and a generational composition with MarkSweep mature storage.
-The current specification is [v15](paper-v15/README.md). Optional profiles
+The current specification is [v16](paper-v16/README.md), with
+[v15](paper-v15/README.md) retained as the preceding version. Optional profiles
 (Evha, Claimore, checkpoint persistence and concurrent tracing), broader mature
 providers and Mezzano target admission still have implementation work remaining.
 
@@ -24,6 +25,10 @@ Copying and marking spaces expose public role classes and readers. Metadata
 consumers use the same logical component with packed, scalar or hosted inline
 storage; `make-host-inline-marks` binds real physical header fields during
 ordinary construction.
+
+Address reconstruction and representation retirement dispatch through the bound
+object model. Metadata traversal and mark retirement reuse construction-owned
+state; their warmed hosted allocation checks run in the acceptance suite.
 
 For isolated worktree testing without native startup files:
 

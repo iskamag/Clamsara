@@ -162,7 +162,7 @@ reserved extent."
 
 (defun %immix-occupy-start (space key)
   (let* ((model (%space-model space))
-         (start (runtime-start-reference model space key))
+         (start (reference-from-start model space key))
          (free (%immix-candidate-free-lines space)))
     (when (marks-active-p (%space-marks space) key)
       (multiple-value-bind (first last) (%immix-object-lines space model start)
@@ -177,7 +177,7 @@ reserved extent."
 
 (defun %immix-judge-start (space key)
   (let* ((model (%space-model space))
-         (start (runtime-start-reference model space key)))
+         (start (reference-from-start model space key)))
     ;; Only a confirmed dead object whose whole reserved extent lies in lines no
     ;; live object touched may be reclaimed, and then only if every line it
     ;; spans is free (a dead object sharing a live line is retained as floating
@@ -231,7 +231,7 @@ reserved extent."
       (let ((start (aref (%cycle-death-starts cycle) index)))
         (metadata-reset (%space-object-start-map space)
                         (reference-address (%space-model space) start))
-        (runtime-retire-object-representation (%space-model space) start))))
+        (retire-object-representation (%space-model space) start))))
   ;; The candidate free map becomes authoritative; the previous map is recycled
   ;; as next cycle's candidate.
   (rotatef (%immix-free-lines space) (%immix-candidate-free-lines space))

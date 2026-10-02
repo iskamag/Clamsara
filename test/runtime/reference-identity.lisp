@@ -57,7 +57,13 @@
 (defvar *reconstruction-count* 0)
 (defmethod reference-from-start ((model non-interning-bound) space address)
   (incf *reconstruction-count*)
-  (call-next-method))
+  (let ((base (call-next-method)))
+    (and base (%fresh-base model base))))
+
+(defmethod retire-object-representation ((model non-interning-bound) start)
+  ;; Retirement deliberately follows authoritative-start clearing, so it must
+  ;; use the staged encoding rather than normalize an already retired source.
+  (call-next-method model (%interned-base model start)))
 
 (defmethod rebuild-reference ((model non-interning-bound) new-start descriptor)
   (call-next-method model (%interned-base model new-start) descriptor))
@@ -167,6 +173,8 @@
                  "Taken work start is not the committed destination")
           (check (plusp *reconstruction-count*)
                  "Trace work bypassed the bound model's reconstruction method")
+          (check (not (eql work-start (%interned-base model work-start)))
+                 "Trace work silently interned the model's fresh reconstruction")
           (trace-finish-work context cycle work-space work-start))
         (multiple-value-bind (status reason) (finish-trace-context context)
           (check (and (eq :complete status) (null reason))
@@ -356,9 +364,38 @@
                    "Trace staging consed ~D bytes over 64 warm rounds"
                    (- (sb-ext:get-bytes-consed) before))))))))
 
+(defun run-public-object-model-path ()
+  ;; Poison compatibility entry points: a successful complete moving cycle,
+  ;; source retirement and configuration shutdown must use the actual protocol.
+  (let ((reconstruct (symbol-function 'clamsara::runtime-start-reference))
+        (retire (symbol-function 'clamsara::runtime-retire-object-representation)))
+    (unwind-protect
+         (progn
+           (setf (symbol-function 'clamsara::runtime-start-reference)
+                 (lambda (&rest arguments)
+                   (declare (ignore arguments))
+                   (error "Runtime called hosted reconstruction compatibility entry"))
+                 (symbol-function 'clamsara::runtime-retire-object-representation)
+                 (lambda (&rest arguments)
+                   (declare (ignore arguments))
+                   (error "Runtime called hosted retirement compatibility entry")))
+           (dolist (algorithm '(:semispace :marksweep))
+             (with-quality-world (world :algorithm algorithm
+                                        :configure-model #'non-interning-configure)
+               (let ((object (allocate-node world 1)))
+                 (set-world-root world 0 object)
+                 (check (eq :complete (cycle-result-status (collect-world world)))
+                        "Protocol-only collection did not complete")
+                 (set-world-root world 0 nil)
+                 (check (eq :complete (cycle-result-status (collect-world world)))
+                        "Protocol-only source retirement did not complete")))))
+      (setf (symbol-function 'clamsara::runtime-start-reference) reconstruct
+            (symbol-function 'clamsara::runtime-retire-object-representation) retire))))
+
 (defun run-reference-identity-tests ()
   (setf *reconstruction-count* 0)
   (run-reference-from-start-presence)
+  (run-public-object-model-path)
   (run-non-interning-premise)
   (run-trace-context-fresh-reference-dedup)
   (run-shared-source-cycle-completes)

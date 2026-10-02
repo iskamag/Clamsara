@@ -346,7 +346,7 @@
                          (metadata-reset (%space-object-start-map destination)
                                          address))
                        (when new
-                         (runtime-retire-object-representation model new))
+                         (retire-object-representation model new))
                        (when owned-allocator
                          (%cancel-raw-allocation owned-allocator))
                        (trace-abandon-object context claim reservation
@@ -376,7 +376,7 @@
     (when (>= index (length (%cycle-retirement-starts cycle)))
       (trace-fail (%cycle-trace cycle) :capacity-exhausted)
       (return-from %stage-semispace-retirement (values)))
-    (let ((start (runtime-start-reference model space address)))
+    (let ((start (reference-from-start model space address)))
       (setf (aref (%cycle-retirement-starts cycle) index) start)
       (incf (%cycle-retirement-count cycle))
       (unless (object-live-p space cycle start)
@@ -414,7 +414,7 @@
       ;; The retirement batch belongs to the sole source role staged above.
       ;; Do not normalize or ask the public model for an address after the
       ;; authoritative start range has been cleared.
-      (runtime-retire-object-representation
+      (retire-object-representation
        (%space-model space) (aref (%cycle-retirement-starts cycle) index)))
     (metadata-reset-range (%space-forwarding space) (%space-range space))
     (let ((allocator (%space-allocator space)))
@@ -653,7 +653,7 @@
          (model (%space-model space))
          ;; Canonical start encodings in the reference host are rebuilt by
          ;; normalizing an allocated base obtained from the map binding.
-         (start (runtime-start-reference model space address))
+         (start (reference-from-start model space address))
          (bytes (object-size model start))
          (end (+ address (%align-up bytes (%space-packing-quantum space)))))
     (unless (and (>= address (%marksweep-reclaim-cursor space))
@@ -701,7 +701,7 @@
       (let ((start (aref (%cycle-death-starts cycle) index)))
         (metadata-reset (%space-object-start-map space)
                         (reference-address (%space-model space) start))
-        (runtime-retire-object-representation (%space-model space) start))))
+        (retire-object-representation (%space-model space) start))))
   (%marksweep-publish-free-candidate space)
   (values))
 

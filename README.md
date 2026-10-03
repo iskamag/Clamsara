@@ -30,6 +30,9 @@ ordinary construction.
 Address reconstruction and representation retirement dispatch through the bound
 object model. Metadata traversal and mark retirement reuse construction-owned
 state; their warmed hosted allocation checks run in the acceptance suite.
+Packed ordinal marks also support finite owner-defined cell keys, with ordinary
+construction, traversal, projection and explicit-key transfer. Address-bound
+queries reject for that provider.
 
 For isolated worktree testing without native startup files:
 
@@ -38,8 +41,8 @@ sbcl --no-sysinit --no-userinit --script tools/test-worktree.lisp clamsara
 ```
 
 The SBCL allocation diagnostic recompiles into a separate cache, verifies its
-profiler with an allocating control, and measures warmed minor/major rounds
-with all three mature providers:
+profiler with an allocating control, and measures warmed ordinal traversal and
+minor/major rounds with all three mature providers:
 
 ```sh
 sbcl --no-sysinit --no-userinit --script tools/collector-allocation-probe.lisp

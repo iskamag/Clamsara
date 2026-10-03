@@ -12,7 +12,8 @@
    `(:output-translations
      (t (,(merge-pathnames ".asdf-cache/allocation-probe/" root) :implementation))
      :ignore-inherited-configuration))
-  (asdf:load-system :clamsara/quality/generational/test :force :all))
+  (asdf:load-system :clamsara/quality/generational/test :force :all)
+  (asdf:load-system :clamsara/metadata/ordinal/test :force t))
 
 (defvar *allocation-probe-positive-control* nil)
 (defun allocation-probe-positive-control ()
@@ -65,3 +66,25 @@
                  (error "~S collector allocated ~S instrumented bytes" kind bytes))
                (format t "~&ALLOCATION-PROBE ~S bytes=~D rounds=256~%" kind bytes))))
       (clamsara.quality.support:close-quality-world world))))
+
+(let* ((source (clamsara.metadata.ordinal.test::initialized-ordinals 7 16))
+       (destination (clamsara.metadata.ordinal.test::initialized-ordinals 7 16))
+       (range (clamsara::%full-range source)))
+  (flet ((one-round ()
+           (clamsara:metadata-set-bit source 8)
+           (clamsara:metadata-transfer source 8 destination 9)
+           (clamsara:metadata-fold source range #'+ 0)
+           (clamsara:metadata-map-present source range #'values)
+           (clamsara:metadata-project source destination #'logior)
+           (clamsara:marks-retire source)
+           (clamsara:marks-retire destination)))
+    (dotimes (i 2048) (one-round))
+    (sb-ext:gc :full t)
+    (sb-kernel:run-pending-finalizers)
+    (sb-sys:without-gcing
+      (dotimes (i 2048) (one-round))
+      (let ((bytes (sb-aprof:aprof-run
+                    (lambda () (dotimes (i 256) (one-round))) :stream nil)))
+        (unless (eql bytes 0)
+          (error "Ordinal metadata allocated ~S instrumented bytes" bytes))
+        (format t "~&ALLOCATION-PROBE :ORDINAL-METADATA bytes=~D rounds=256~%" bytes)))))

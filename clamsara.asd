@@ -143,6 +143,7 @@
                              (asdf:test-op :clamsara/host/fields/test)
                              (asdf:test-op :clamsara/runtime/test)
                              (asdf:test-op :clamsara/runtime/lifecycle/test)
+                             (asdf:test-op :clamsara/metadata/ordinal/test)
                              (asdf:test-op :clamsara/runtime/participants/test)
                              (asdf:test-op :clamsara/runtime/reference-identity/test)
                              (asdf:test-op :clamsara/acceptance/test)
@@ -242,6 +243,17 @@
                       :clamsara.runtime.reference-identity.test
                       :run-reference-identity-tests)
                (error "Reference-identity tests failed"))))
+
+(asdf:defsystem :clamsara/metadata/ordinal/test
+  :version "0.1.0"
+  :description "Ordinal key coverage, ordinary construction, transfer and lifetime."
+  :depends-on (:clamsara/runtime/lifecycle/test)
+  :components ((:file "test/metadata/ordinal"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (unless (uiop:symbol-call :clamsara.metadata.ordinal.test
+                                      :run-ordinal-metadata-tests)
+               (error "Ordinal metadata tests failed"))))
 
 (asdf:defsystem :clamsara/runtime/lifecycle/test
   :version "0.1.0"

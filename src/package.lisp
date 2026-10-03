@@ -71,6 +71,9 @@
    #:run-canonical-gabriel-tests
    #:make-metadata-domain
    #:metadata-domain
+   #:ordinal-bit-storage
+   #:ordinal-side-marks
+   #:make-ordinal-side-marks
    #:scalar-side-marks
    #:make-scalar-side-marks
    #:side-forwarding

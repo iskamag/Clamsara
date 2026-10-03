@@ -43,10 +43,9 @@ ordinal domain they are nonnegative integer cell ordinals; no object address is
 guessed by this class.  KEY-FUNCTION, when supplied, maps a cell index to the
 provider's canonical key and is used only for traversal.
 
-Specification note: metadata.tex admits non-address (ordinal) key domains and
-requires a concrete implementation to define canonical keys and coverage.  No
-storage in this tree exercises that path yet, so such a domain is constructed
-here but a storage bound to it reports :UNRESOLVED-BOUNDS at validation."
+Concrete storage admits its key domain. Built-in address stores reject custom
+KEY-FUNCTION mappings; ORDINAL-BIT-STORAGE admits unit integer ordinals without
+an address interval. Other mappings need their own concrete storage methods."
   (unless (and (integerp granularity) (> granularity 0)
                (if placement-identity (or (null base) (and (integerp base) (>= base 0))) (integerp base))
                (if placement-identity (or (null limit) (and (integerp limit) (>= limit 0)))
@@ -59,24 +58,6 @@ here but a storage bound to it reports :UNRESOLVED-BOUNDS at validation."
   (make-instance 'metadata-domain :base base :limit limit
                  :granularity granularity :addressed-p addressed-p
                  :placement-identity placement-identity :key-function key-function))
-
-;;; Domain-level accessors.  These are the only places the specification's
-;;; non-address (ordinal / KEY-FUNCTION) domain fields are consulted; the
-;;; storage-level %CANONICAL-KEY / %STORAGE-CELL-COUNT are their addressed
-;;; specializations.  No concrete storage exercises the ordinal path yet, so a
-;;; bound storage reports :UNRESOLVED-BOUNDS at validation instead.
-
-(defun %domain-cell-count (domain)
-  (let ((base (metadata-domain-base domain))
-        (limit (metadata-domain-limit domain))
-        (g (metadata-domain-granularity domain)))
-    (ceiling (- limit base) g)))
-
-(defun %domain-key (domain index)
-  (let ((f (metadata-domain-key-function domain)))
-    (if f (funcall f index)
-        (+ (metadata-domain-base domain)
-           (* index (metadata-domain-granularity domain))))))
 
 (defun %valid-domain-p (domain)
   (and (typep domain 'metadata-domain)
@@ -230,6 +211,7 @@ here but a storage bound to it reports :UNRESOLVED-BOUNDS at validation."
    (field :initarg :field :initform nil :reader storage-field)))
 
 (defclass packed-bit-storage (metadata-storage range-metadata) ())
+(defclass ordinal-bit-storage (packed-bit-storage) ())
 (defclass scalar-bit-storage (metadata-storage range-metadata) ())
 (defclass offered-bit-storage (metadata-storage) ())
 (defclass enumerated-offered-bit-storage (offered-bit-storage range-metadata) ())
@@ -240,6 +222,7 @@ here but a storage bound to it reports :UNRESOLVED-BOUNDS at validation."
   (%map-construction-cons-storage (storage-keys storage) function)
   (when (storage-full-range storage) (funcall function (storage-full-range storage))))
 (defclass side-marks (mark-map packed-bit-storage) ())
+(defclass ordinal-side-marks (mark-map ordinal-bit-storage) ())
 (defclass scalar-side-marks (mark-map scalar-bit-storage) ())
 
 ;;; Epoch-backed marks: an ordinal integer plane whose value is the epoch that
@@ -287,6 +270,11 @@ here but a storage bound to it reports :UNRESOLVED-BOUNDS at validation."
 
 (defun make-side-marks (&rest initargs)
   (apply #'make-instance 'side-marks initargs))
+(defun make-ordinal-side-marks (&key base limit)
+  "Make exclusive packed marks over unit integer keys in [BASE, LIMIT)."
+  (make-instance 'ordinal-side-marks
+                 :domain (make-metadata-domain :base base :limit limit
+                                               :granularity 1 :addressed-p nil)))
 (defun make-scalar-side-marks (&rest initargs)
   (apply #'make-instance 'scalar-side-marks initargs))
 (defun make-inline-marks (&rest initargs)
@@ -311,7 +299,31 @@ here but a storage bound to it reports :UNRESOLVED-BOUNDS at validation."
              (getf domain :granularity)))
     (t (values nil nil nil))))
 
+(defgeneric %storage-key-domain (storage))
+(defmethod %storage-key-domain ((storage metadata-storage)) :address)
+(defmethod %storage-key-domain ((storage ordinal-bit-storage)) :ordinal)
+
+(defgeneric %validate-storage-key-domain (storage))
+(defmethod %validate-storage-key-domain ((storage metadata-storage))
+  (let ((domain (metadata-domain storage)))
+    (when (and (typep domain 'metadata-domain)
+               (or (not (metadata-domain-addressed-p domain))
+                   (metadata-domain-key-function domain)))
+      (error 'metadata-invalid :metadata storage :fact :unsupported-key-domain))))
+(defmethod %validate-storage-key-domain ((storage ordinal-bit-storage))
+  (let ((domain (metadata-domain storage)))
+    (unless (and (%valid-domain-p domain)
+                 (not (metadata-domain-addressed-p domain))
+                 (= (metadata-domain-granularity domain) 1)
+                 (not (metadata-domain-placement-identity domain))
+                 (not (metadata-domain-key-function domain))
+                 (<= (metadata-domain-limit domain) most-positive-fixnum)
+                 (< (- (metadata-domain-limit domain) (metadata-domain-base domain))
+                    array-dimension-limit))
+      (error 'metadata-invalid :metadata storage :fact :invalid-ordinal-domain))))
+
 (defun %install-geometry (storage)
+  (%validate-storage-key-domain storage)
   (multiple-value-bind (db dl dg) (%geometry-from-domain (metadata-domain storage))
     (let ((b (or (storage-base storage) db))
           (l (or (storage-limit storage) dl))
@@ -321,12 +333,11 @@ here but a storage bound to it reports :UNRESOLVED-BOUNDS at validation."
                    (<= 0 b l) (> g 0))
         (error 'metadata-invalid :metadata storage
                :fact (list :finite-domain-required b l g)))
-      (when (and (storage-base storage) (/= (storage-base storage) b))
+      (when (and db (/= db b))
         (error 'metadata-invalid :metadata storage :fact :domain-base-mismatch))
-      (when (and (storage-limit storage) (/= (storage-limit storage) l))
+      (when (and dl (/= dl l))
         (error 'metadata-invalid :metadata storage :fact :domain-limit-mismatch))
-      (when (and (storage-granularity storage)
-                 (/= (storage-granularity storage) g))
+      (when (and dg (/= dg g))
         (error 'metadata-invalid :metadata storage
                :fact :domain-granularity-mismatch))
       (setf (slot-value storage 'base) b
@@ -368,6 +379,8 @@ here but a storage bound to it reports :UNRESOLVED-BOUNDS at validation."
   (%provision-storage storage))
 
 (defmethod metadata-bounds ((storage metadata-storage))
+  (unless (eq (%storage-key-domain storage) :address)
+    (error 'metadata-operation-error :metadata storage :fact :no-address-bounds))
   (values (storage-base storage) (storage-limit storage)
           (storage-granularity storage)))
 
@@ -390,7 +403,7 @@ here but a storage bound to it reports :UNRESOLVED-BOUNDS at validation."
   (setf (metadata-traversal-active-p left) nil)
   (when right (setf (metadata-traversal-active-p right) nil)))
 
-(defun %address-index (storage key)
+(defun %storage-cell-index (storage key)
   (unless (and (integerp key)
                (<= (storage-base storage) key)
                (< key (storage-limit storage)))
@@ -431,7 +444,7 @@ runs BODY zero times."
     `(multiple-value-bind (,start ,end ,count) (%check-range ,storage ,range)
        (declare (ignore ,end))
        (when (plusp ,count)
-         (let ((,first (%address-index ,storage ,start)))
+         (let ((,first (%storage-cell-index ,storage ,start)))
            (dotimes (,step ,count)
              ;; INDEX-VAR and KEY-VAR are bound in the same LET* as the body, so
              ;; a body may declare either one IGNORE without a warning about a
@@ -454,18 +467,18 @@ runs BODY zero times."
 ;;; because these classes do not promise ATOMIC-METADATA.
 (defmethod metadata-ref ((storage packed-bit-storage) key)
   (%ensure-initialized storage)
-  (sbit (storage-vector storage) (%address-index storage key)))
+  (sbit (storage-vector storage) (%storage-cell-index storage key)))
 (defmethod metadata-set ((storage packed-bit-storage) key value)
   (%ensure-initialized storage) (%ensure-writable storage)
   (%ensure-logical-value storage key value)
-  (let ((i (%address-index storage key)))
+  (let ((i (%storage-cell-index storage key)))
     (setf (sbit (storage-vector storage) i) value)
     (%bump-generation storage)
     value))
 (defmethod metadata-cas ((storage packed-bit-storage) key old new)
   (%ensure-initialized storage) (%ensure-writable storage)
   (%ensure-logical-value storage key new)
-  (let* ((i (%address-index storage key))
+  (let* ((i (%storage-cell-index storage key))
          (observed (sbit (storage-vector storage) i)))
     (if (metadata-value-equal-p storage key observed old)
         (progn (setf (sbit (storage-vector storage) i) new)
@@ -478,17 +491,17 @@ runs BODY zero times."
 ;;; implementation; only the logical role methods differ.
 (defun %scalar-ref (storage key)
   (%ensure-initialized storage)
-  (aref (storage-vector storage) (%address-index storage key)))
+  (aref (storage-vector storage) (%storage-cell-index storage key)))
 (defun %scalar-set (storage key value)
   (%ensure-initialized storage) (%ensure-writable storage)
   (%ensure-logical-value storage key value)
-  (setf (aref (storage-vector storage) (%address-index storage key)) value)
+  (setf (aref (storage-vector storage) (%storage-cell-index storage key)) value)
   (%bump-generation storage)
   value)
 (defun %scalar-cas (storage key old new)
   (%ensure-initialized storage) (%ensure-writable storage)
   (%ensure-logical-value storage key new)
-  (let* ((i (%address-index storage key))
+  (let* ((i (%storage-cell-index storage key))
          (observed (aref (storage-vector storage) i)))
     (if (metadata-value-equal-p storage key observed old)
         (progn (setf (aref (storage-vector storage) i) new)
@@ -514,7 +527,7 @@ runs BODY zero times."
 (defun %field-read (storage key) (field-read (storage-model storage) (storage-field storage) key))
 (defun %field-write (storage key value) (field-write (storage-model storage) (storage-field storage) key value))
 (defun %field-cas (storage key old new) (field-cas (storage-model storage) (storage-field storage) key old new))
-(defun %offered-key (storage key) (%canonical-key storage (%address-index storage key)))
+(defun %offered-key (storage key) (%canonical-key storage (%storage-cell-index storage key)))
 
 (defun %valid-offered-value-p (storage value)
   (declare (ignore storage))
@@ -570,7 +583,7 @@ runs BODY zero times."
     (error 'metadata-invalid :metadata storage :fact :enumerator-required-for-range))
   (let ((keys (%offered-keys storage)) (seen (make-hash-table :test #'eql)) (previous nil))
     (dolist (key keys)
-      (let ((index (%address-index storage key)))
+      (let ((index (%storage-cell-index storage key)))
         (unless (= key (%canonical-key storage index)) (error 'metadata-invalid :metadata storage :fact :noncanonical-enumerator-key))
         (when (and previous (<= key previous)) (error 'metadata-invalid :metadata storage :fact :enumerator-not-ascending))
         (setf previous key))
@@ -644,10 +657,12 @@ runs BODY zero times."
   (storage-full-range m))
 
 (defun %dense-domain-compatible-p (source destination)
-  (multiple-value-bind (sb sl sg) (metadata-bounds source)
-    (multiple-value-bind (db dl dg) (metadata-bounds destination)
-      (and (= sb db) (= sl dl) (plusp sg) (plusp dg)
-           (zerop (mod dg sg))))))
+  ;; Coordinate extents alone do not establish corresponding key domains.
+  (and (eq (%storage-key-domain source) (%storage-key-domain destination))
+       (= (storage-base source) (storage-base destination))
+       (= (storage-limit source) (storage-limit destination))
+       (zerop (mod (storage-granularity destination)
+                   (storage-granularity source)))))
 
 (defun %storage-alias-p (left right)
   (or (eq (storage-token left) (storage-token right))
@@ -688,7 +703,7 @@ runs BODY zero times."
 
 (defun %transfer-key-check (m key)
   (%ensure-initialized m)
-  (%address-index m key)
+  (%storage-cell-index m key)
   key)
 
 (defmethod metadata-transfer :around
@@ -700,8 +715,8 @@ runs BODY zero times."
               (and (typep source 'forwarding-metadata) (typep destination 'forwarding-metadata)))
     (error 'metadata-operation-error :metadata source :fact :incompatible-transfer-role))
   (when (and (%storage-alias-p source destination)
-             (= (%address-index source source-key)
-                (%address-index destination destination-key)))
+             (= (%storage-cell-index source source-key)
+                (%storage-cell-index destination destination-key)))
     (error 'metadata-alias-error :metadata source :fact :same-transfer-cell))
   ;; A transfer is a bounded pair operation.  The primary method may only
   ;; mutate the destination; source retention/retirement belongs to its owner.
@@ -774,7 +789,10 @@ runs BODY zero times."
     (unless (and present-p (%storage-handle-valid-p storage handle))
       (error 'metadata-capacity-error :metadata storage :fact :invalid-resource-handle))
     (unless (and (integerp entry-capacity) (>= entry-capacity (storage-capacity storage)) (integerp physical-bytes) (>= physical-bytes (+ (%storage-bytes storage) 16)) (integerp auxiliary-bytes) (>= auxiliary-bytes 16)) (error 'metadata-capacity-error :metadata storage :fact :insufficient-resource-capacity))
-    (setf (metadata-resource-handle storage) handle (storage-vector storage) handle) (%provision-storage storage)))
+    (setf (metadata-resource-handle storage) handle
+          (storage-vector storage) handle
+          (storage-token storage) handle)
+    (%provision-storage storage)))
 (defmethod initialize-component ((storage metadata-storage) context)
   (call-next-method)
   (unless context (error 'metadata-capacity-error :metadata storage :fact :construction-resource-context-required))
@@ -784,6 +802,16 @@ runs BODY zero times."
       (%provision-storage storage))
   (%initialize-storage storage)
   (setf (metadata-generation storage) 0 (metadata-initialized-p storage) t) nil)
+
+(defmethod deactivate-component ((storage metadata-storage) context)
+  (declare (ignore context))
+  ;; Dependencies deactivate before their resource release. No later operation
+  ;; may borrow the old handle, including after failed private construction.
+  (setf (metadata-initialized-p storage) nil
+        (metadata-resource-handle storage) nil
+        (storage-vector storage) nil
+        (storage-token storage) nil)
+  (values))
 
 (defun %validate-field-description (storage)
   (when (and (storage-model storage) (storage-field storage))
@@ -812,10 +840,12 @@ runs BODY zero times."
 (defmethod validate-component :after ((storage metadata-storage) configuration)
   (declare (ignore configuration))
   (%provision-storage storage)
-  (multiple-value-bind (base limit granularity) (metadata-bounds storage)
-    (unless (and (integerp base) (integerp limit) (integerp granularity)
-                 (<= 0 base limit) (> granularity 0))
-      (error 'metadata-invalid :metadata storage :fact :unresolved-bounds)))
+  (unless (and (integerp (storage-base storage))
+               (integerp (storage-limit storage))
+               (integerp (storage-granularity storage))
+               (<= 0 (storage-base storage) (storage-limit storage))
+               (> (storage-granularity storage) 0))
+    (error 'metadata-invalid :metadata storage :fact :unresolved-bounds))
   (when (typep storage 'enumerated-offered-bit-storage)
     (%validate-enumerated-keys storage))
   (when (typep storage 'offered-bit-storage)

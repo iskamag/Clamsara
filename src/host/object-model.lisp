@@ -84,9 +84,9 @@ actual admitted element count; no per-object layout vector is made."
   stage stage-generation conditional-ordinal)
 
 (defstruct (host-location-handle
-            (:constructor %make-host-handle ()))
+            (:constructor %make-host-handle (&key model pool-index free-next)))
   model active descriptor generation identity strength word-index
-  stage stage-generation)
+  stage stage-generation conditional-ordinal (pool-index nil :read-only t) free-next (borrows 0))
 
 (defstruct (host-staged-object
             (:constructor %make-host-stage
@@ -164,6 +164,7 @@ actual admitted element count; no per-object layout vector is made."
    (locations :initarg :locations :initform nil :reader host-model-locations)
    (handles :initarg :handles :initform nil :reader host-model-handles)
    (handle-count :initform 0 :accessor host-model-handle-count)
+   (free-handles :initform nil :accessor host-model-free-handles)
    (stages :initarg :stages :initform nil :reader host-model-stages)
    (bound-p :initarg :bound-p :initform nil :reader host-model-bound-p)))
 
@@ -416,6 +417,12 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
 (defun %host-admitted-reference-value-p (model value)
   (or (valid-reference-p model value)
       (%host-admitted-immediate-value-p value)))
+
+(defmethod reference-value-valid-p ((model host-object-model) value)
+  (%host-bound-model model)
+  (if (valid-reference-p model value)
+      (handler-case (progn (normalize-reference model value) t) (error () nil))
+      (if (%host-admitted-immediate-value-p value) t nil)))
 
 (defmethod make-weak-location-description
     ((model host-object-model) identity referent-kind cleared-value)
@@ -728,7 +735,9 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
         (dotimes (index (length locations))
           (setf (aref locations index) (%make-host-location :model bound)))
         (dotimes (index (length handles))
-          (setf (aref handles index) (%make-host-handle)))
+          (let ((handle (%make-host-handle :model bound :pool-index index
+                                         :free-next (host-model-free-handles bound))))
+            (setf (aref handles index) handle (host-model-free-handles bound) handle)))
         (dotimes (index (length stages))
           (setf (aref stages index)
                 (%make-host-stage
@@ -1423,7 +1432,53 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
            model (host-reference-location-descriptor location))
           (host-reference-location-generation location)
           (host-reference-location-strength location)
-          (host-reference-location-identity location)))
+          (host-reference-location-identity location)
+          (let ((hash
+                  (if (eq :strong (host-reference-location-strength location))
+                      (- (host-reference-location-word-index location)
+                         (%host-arena-word-index-at-address
+                          model (%host-descriptor-start
+                                 model (host-reference-location-descriptor location))))
+                      (host-reference-location-conditional-ordinal location))))
+            (unless (and (typep hash 'fixnum) (<= 0 hash))
+              (error "Location has no admitted descriptor key hash"))
+            hash)))
+
+(defmethod call-with-ephemeron-companion
+    ((model host-object-model) location function)
+  (%host-bound-model model)
+  (%host-validate-location model location)
+  (unless (and (null (host-reference-location-stage location))
+               (member (host-reference-location-strength location)
+                       '(:ephemeron-key :ephemeron-value))
+               (functionp function))
+    (error "Not a protected ordinary ephemeron half or callable callback"))
+  (let* ((descriptor (host-reference-location-descriptor location))
+         (kind (aref (host-model-descriptor-kinds model) descriptor))
+         (ordinal (host-reference-location-conditional-ordinal location))
+         (weak-count (length (host-object-kind-description-weak-descriptions kind)))
+         (pairs (host-object-kind-description-ephemeron-descriptions kind))
+         (index (and (typep ordinal 'fixnum) (- ordinal weak-count))))
+    (unless (and index (<= 0 index) (< index (length pairs)))
+      (error "Invalid ephemeron descriptor ordinal"))
+    (let* ((description (aref pairs index))
+           (key-p (eq :ephemeron-key (host-reference-location-strength location)))
+           (own-offset (if key-p (host-ephemeron-description-key-offset description)
+                           (host-ephemeron-description-value-offset description)))
+           (opposite-offset (if key-p (host-ephemeron-description-value-offset description)
+                                (host-ephemeron-description-key-offset description))))
+      (unless (and (eql (host-reference-location-identity location)
+                        (host-ephemeron-description-identity description))
+                   (= (host-reference-location-word-index location)
+                      (%host-object-word-index model descriptor own-offset)))
+        (error "Substituted ephemeron descriptor"))
+      (let ((opposite (%host-borrow-location
+                       model descriptor (host-reference-location-generation location)
+                       (%host-object-word-index model descriptor opposite-offset)
+                       (host-reference-location-identity location)
+                       (if key-p :ephemeron-value :ephemeron-key) nil nil ordinal)))
+        (unwind-protect (funcall function opposite) (%host-release-location opposite)))))
+  :present)
 
 (defun %host-conditional-kind (model source)
   (if (typep source 'host-staged-object)
@@ -1709,10 +1764,11 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
 ;;; Stable location handles ---------------------------------------------------
 
 (defun %host-allocate-handle (model)
-  (let ((index (host-model-handle-count model)))
-    (when (< index (length (host-model-handles model)))
-      (incf (host-model-handle-count model))
-      (aref (host-model-handles model) index))))
+  (let ((handle (host-model-free-handles model)))
+    (when handle
+      (setf (host-model-free-handles model) (host-location-handle-free-next handle)
+            (host-location-handle-free-next handle) nil)
+      (incf (host-model-handle-count model)) handle)))
 
 (defmethod make-reference-location-handle
     ((model host-object-model) source-start location)
@@ -1748,7 +1804,9 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
                 (host-location-handle-word-index handle)
                 (host-reference-location-word-index location)
                 (host-location-handle-stage handle) nil
-                (host-location-handle-stage-generation handle) 0)
+                (host-location-handle-stage-generation handle) 0
+                (host-location-handle-conditional-ordinal handle)
+                (host-reference-location-conditional-ordinal location))
           (values handle :complete nil)))
     (error (condition)
       (declare (ignore condition))
@@ -1780,11 +1838,34 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
                (host-location-handle-generation handle)
                (host-location-handle-word-index handle)
                (host-location-handle-identity handle)
-               (host-location-handle-strength handle))))
+               (host-location-handle-strength handle)
+               nil nil (host-location-handle-conditional-ordinal handle))))
+        (incf (host-location-handle-borrows handle))
         (unwind-protect
              (progn (funcall function location) :present)
-          (%host-release-location location)))
+          (%host-release-location location)
+          (decf (host-location-handle-borrows handle))))
       :stale))
+
+(defmethod release-reference-location-handle ((model host-object-model) handle)
+  (%host-bound-model model)
+  (unless (and (typep handle 'host-location-handle)
+               (eq model (host-location-handle-model handle)))
+    (return-from release-reference-location-handle (values nil :failed :foreign-handle)))
+  (unless (host-location-handle-active handle)
+    (return-from release-reference-location-handle (values nil :failed :released-handle)))
+  (unless (zerop (host-location-handle-borrows handle))
+    (return-from release-reference-location-handle (values nil :failed :handle-borrowed)))
+  (setf (host-location-handle-active handle) nil
+        (host-location-handle-descriptor handle) nil (host-location-handle-generation handle) nil
+        (host-location-handle-identity handle) nil (host-location-handle-strength handle) nil
+        (host-location-handle-word-index handle) nil (host-location-handle-stage handle) nil
+        (host-location-handle-stage-generation handle) nil
+        (host-location-handle-conditional-ordinal handle) nil
+        (host-location-handle-free-next handle) (host-model-free-handles model)
+        (host-model-free-handles model) handle)
+  (decf (host-model-handle-count model))
+  (values :released :complete nil))
 
 ;;; Staged representation facility -------------------------------------------
 
@@ -1986,24 +2067,27 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
     (:weak
      (loop for description across
            (host-object-kind-description-weak-descriptions kind)
+           for ordinal from 0
            when (eql identity
                      (host-weak-location-description-identity description))
              do (return
-                  (host-weak-location-description-offset description))))
+                  (values (host-weak-location-description-offset description) ordinal))))
     (:ephemeron-key
      (loop for description across
            (host-object-kind-description-ephemeron-descriptions kind)
+           for ordinal from (length (host-object-kind-description-weak-descriptions kind))
            when (eql identity
                      (host-ephemeron-description-identity description))
              do (return
-                  (host-ephemeron-description-key-offset description))))
+                  (values (host-ephemeron-description-key-offset description) ordinal))))
     (:ephemeron-value
      (loop for description across
            (host-object-kind-description-ephemeron-descriptions kind)
+           for ordinal from (length (host-object-kind-description-weak-descriptions kind))
            when (eql identity
                      (host-ephemeron-description-identity description))
              do (return
-                  (host-ephemeron-description-value-offset description))))
+                  (values (host-ephemeron-description-value-offset description) ordinal))))
     (otherwise nil)))
 
 (defmethod make-staged-reference-location-handle
@@ -2017,10 +2101,9 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
       (values nil :failed :invalid-location)))
   (let* ((future-descriptor
            (%host-unpublished-base-descriptor model future-start))
-         (kind (host-staged-object-kind staged-object))
-         (offset
-           (%host-descriptor-location-offset
-            kind descriptor-strength descriptor-identity)))
+         (kind (host-staged-object-kind staged-object)))
+    (multiple-value-bind (offset ordinal)
+        (%host-descriptor-location-offset kind descriptor-strength descriptor-identity)
     (unless (and future-descriptor offset
                  (eq kind
                      (aref (host-model-descriptor-kinds model)
@@ -2043,8 +2126,9 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
             (%host-object-word-index model future-descriptor offset)
             (host-location-handle-stage handle) staged-object
             (host-location-handle-stage-generation handle)
-            (host-staged-object-generation staged-object))
-      (values handle :complete nil))))
+            (host-staged-object-generation staged-object)
+            (host-location-handle-conditional-ordinal handle) ordinal)
+      (values handle :complete nil)))))
 
 ;;; Runtime publication/retirement seams -------------------------------------
 

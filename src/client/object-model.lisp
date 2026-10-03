@@ -10,6 +10,11 @@
 (defgeneric bind-object-model (model layout object-start-bindings))
 (defgeneric bound-object-model-layout (model))
 (defgeneric valid-reference-p (model value))
+(defgeneric reference-value-valid-p (model value)
+  (:documentation "Return a strict boolean indicating an admitted published
+reference or represented immediate word value. This bounded pre-effect query
+does not load a location. Rejecting a value is distinct from recognizing an
+immediate; VALID-REFERENCE-P alone cannot establish raw-value admission."))
 (defgeneric normalize-reference (model reference))
 (defgeneric rebuild-reference (model new-start descriptor))
 (defgeneric reference-address (model start))
@@ -36,8 +41,12 @@ Reject an expired, foreign, strong or substituted-source borrow."))
 (defgeneric describe-reference-location (model location)
   (:documentation "During an admitted ordinary object-location borrow, return
 the source object's byte address, nonwrapping incarnation generation, descriptor
-strength and opaque non-nil EQL identity. Strength is :STRONG, :WEAK,
+strength, opaque non-nil EQL identity and a stable nonnegative fixnum descriptor
+key hash. Strength is :STRONG, :WEAK,
 :EPHEMERON-KEY or :EPHEMERON-VALUE; the halves share their pair identity.
+Their hashes also agree. The source-local hash is derived from immutable admitted
+descriptor metadata, stays stable under source movement and mutation of an opaque
+identity, and may collide. It grants no physical-offset or location authority.
 This bounded nonallocating query does not load the field, retain its location,
 root the source or admit a heap epoch. Reject foreign, expired, stale, root,
 numeric and unpublished staged locations. The caller still owns covering
@@ -47,6 +56,21 @@ protection; the returned identity is not a checkpoint or directory event mark.")
 (defgeneric cas-reference-raw (model location old new order))
 (defgeneric make-reference-location-handle (model source-start location))
 (defgeneric call-with-reference-location (model handle function))
+(defgeneric release-reference-location-handle (model handle)
+  (:documentation "Return :RELEASED/:COMPLETE/NIL, or NIL/:FAILED and :FOREIGN-HANDLE,
+:RELEASED-HANDLE or :HANDLE-BORROWED without effects. The exclusive owner must
+drop all retained aliases/index references before release. A stale-source or
+successful staged handle can be released; its currently borrowed callback
+cannot. Backing is construction-fixed and reusable, with no hot allocation or
+pool scan. Released handles resolve as :STALE until backing is reacquired;
+using an old alias after release is outside the ownership contract."))
+(defgeneric call-with-ephemeron-companion (model borrowed-half function)
+  (:documentation "Under covering ordinary pair protection, call FUNCTION once
+with a fresh opposite-half borrow and return :PRESENT. Validate the same source,
+incarnation and pair identity from authoritative owner metadata, without loading
+a reference or scanning source descriptors. Reject strong/weak/root/numeric,
+foreign/expired/stale and unpublished staged borrows before the callback.
+The fresh borrow expires on every exit and cannot be retained."))
 (defgeneric make-staged-reference-location-handle
     (model staged-object descriptor-strength descriptor-identity future-start))
 (defgeneric initialize-object (model address kind size descriptor))

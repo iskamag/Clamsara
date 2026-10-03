@@ -178,6 +178,8 @@
    #:bit-metadata
    #:call-with-allocation-heap
    #:call-with-reference-location
+   #:release-reference-location-handle
+   #:call-with-ephemeron-companion
    #:cancel-finalizer
    #:cancel-movement-participant
    #:cancel-reclaim-space
@@ -227,6 +229,7 @@
    #:describe-object-kind
    #:describe-object-start-binding
    #:describe-reference-location
+   #:reference-value-valid-p
    #:describe-placement-request
    #:describe-resource-contribution
    #:describe-result-contribution

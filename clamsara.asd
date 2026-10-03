@@ -138,6 +138,16 @@
                                       :run-space-selection-tests)
                (error "Selected space lifecycle failed"))))
 
+(asdf:defsystem :clamsara/runtime/location-handle-lifecycle/test
+  :version "0.1.0"
+  :depends-on (:clamsara/runtime/location-identity/test)
+  :components ((:file "test/runtime/location-handle-lifecycle"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (unless (uiop:symbol-call :clamsara.runtime.location-handle-lifecycle.test
+                                      :run-location-handle-lifecycle-tests)
+               (error "Location handle ownership/lifecycle failed"))))
+
 (asdf:defsystem :clamsara/runtime/location-identity/test
   :version "0.1.0"
   :depends-on (:clamsara/quality/barrier-history/test :clamsara/word-model)
@@ -206,6 +216,7 @@
                              (asdf:test-op :clamsara/runtime/reference-identity/test)
                              (asdf:test-op :clamsara/word-model/test)
                              (asdf:test-op :clamsara/runtime/location-identity/test)
+                             (asdf:test-op :clamsara/runtime/location-handle-lifecycle/test)
                              (asdf:test-op :clamsara/runtime/space-selection/test)
                              (asdf:test-op :clamsara/runtime/conditionals/test)
                              (asdf:test-op :clamsara/runtime/checkpoint/test)

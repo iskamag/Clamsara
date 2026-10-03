@@ -6,6 +6,8 @@
 (defgeneric register-finalizer (registry context referent callback))
 (defgeneric cancel-finalizer (registry context token))
 (defgeneric map-finalizer-registrations (registry function))
+(defgeneric finalizer-capacity (registry))
+(defgeneric finalizer-registration-index (registry token))
 (defgeneric correct-finalizer-referent
     (registry token expected corrected-referent))
 (defgeneric freeze-finalizer-candidate

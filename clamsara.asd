@@ -533,11 +533,15 @@
   :version "0.1.0"
   :description "Hosted finalizer registration histories; not full callback admission."
   :depends-on (:clamsara/quality/support)
-  :components ((:file "test/quality/finalizers"))
+  :serial t
+  :components ((:file "test/quality/finalizers")
+               (:file "test/quality/finalizer-index"))
   :perform (asdf:test-op (operation component)
              (declare (ignore operation component))
-             (unless (uiop:symbol-call :clamsara.quality.finalizers
-                                      :run-finalizer-registration-tests)
+             (unless (and (uiop:symbol-call :clamsara.quality.finalizers
+                                           :run-finalizer-registration-tests)
+                          (uiop:symbol-call :clamsara.quality.finalizer-index
+                                           :run-finalizer-index-tests))
                (error "Finalizer registration tests failed"))))
 
 (asdf:defsystem :clamsara/quality/finalizer-drain/test

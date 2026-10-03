@@ -207,6 +207,18 @@ by registration. Exhaustion rejects before publishing a record."
                  (eq token (aref (%registry-tokens registry) index)))
         index))))
 
+(defmethod finalizer-capacity ((registry sequential-finalizer-registry))
+  (%registry-capacity registry))
+
+(defmethod finalizer-registration-index
+    ((registry sequential-finalizer-registry) token)
+  ;; The owner validates membership; callers never decode its opaque token.
+  ;; Only registrations enumerated under the retained registry view qualify.
+  (when (%registry-provider-token registry)
+    (let ((index (%registry-token-index registry token)))
+      (and index (eq :active (aref (%registry-states registry) index))
+           index))))
+
 (defun %registry-local-referent-p (registry referent)
   ;; Encoding recognition is not a liveness test. Normalize, then require the
   ;; authoritative allocated-object entry in this configuration's own spaces.

@@ -96,6 +96,8 @@
     (register-finalizer (registry context referent callback))
     (cancel-finalizer (registry context token))
     (map-finalizer-registrations (registry function))
+    (finalizer-capacity (registry))
+    (finalizer-registration-index (registry token))
     (correct-finalizer-referent (registry token expected corrected-referent))
     (freeze-finalizer-candidate (registry token expected corrected-referent))
     (publish-pending-finalizers (registry))

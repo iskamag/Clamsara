@@ -155,7 +155,9 @@
    (finalizer-corrected :initarg :finalizer-corrected :reader %finalizer-corrected)
    (finalizer-candidate-p :initarg :finalizer-candidate-p
                           :reader %finalizer-candidate-p)
-   (finalizer-seen-p :initarg :finalizer-seen-p :reader %finalizer-seen-p)
+   ;; Ordinal -> stage index + 1. Revalidation negates each accepted entry.
+   ;; NIL is an unused ordinal; a positive entry still awaits revalidation.
+   (finalizer-index :initarg :finalizer-index :reader %finalizer-index)
    (finalizer-count :initform 0 :accessor %finalizer-count)
    (counts :initarg :counts :reader %cycle-counts)
    ;; These callbacks are allocated before the configuration is published.
@@ -224,7 +226,7 @@
                      :finalizer-original (objects finalizer-capacity)
                      :finalizer-corrected (objects finalizer-capacity)
                      :finalizer-candidate-p (objects finalizer-capacity)
-                     :finalizer-seen-p (objects finalizer-capacity)
+                     :finalizer-index (objects finalizer-capacity)
                      :counts (make-array (length +sequential-core-counters+)
                                          :displaced-to index-storage))))
         (setf (%cycle-trace cycle)
@@ -305,7 +307,7 @@
                         (%conditional-clear-key-p cycle)
                         (%finalizer-token cycle) (%finalizer-original cycle)
                         (%finalizer-corrected cycle) (%finalizer-candidate-p cycle)
-                        (%finalizer-seen-p cycle)
+                        (%finalizer-index cycle)
                         (%cycle-root-callback cycle) (%cycle-strong-callback cycle)
                         (%cycle-snapshot-callback cycle)
                         (%cycle-discovery-callback cycle)
@@ -561,9 +563,10 @@ its co-resident spaces and needs their sum."
   ;; Otherwise a full registry makes %stage-finalizer-registration overflow its
   ;; staging vector and the cycle retains :WEAK-STORAGE-EXHAUSTED at a legal
   ;; registration load (construction.tex charges the F-entry staging account).
-  (when (> (%registry-capacity (%plan-registry plan))
-           (%plan-finalizer-capacity plan))
-    (%runtime-reject :invalid-finalizer-capacity))
+  (let ((capacity (finalizer-capacity (%plan-registry plan))))
+    (unless (and (typep capacity '(integer 0 #.most-positive-fixnum))
+                 (<= capacity (%plan-finalizer-capacity plan)))
+      (%runtime-reject :invalid-finalizer-capacity)))
   (values))
 
 (defmethod activate-component ((plan sequential-runtime-plan) context)

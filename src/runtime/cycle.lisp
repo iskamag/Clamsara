@@ -37,7 +37,7 @@
   (fill (%finalizer-original cycle) nil)
   (fill (%finalizer-corrected cycle) nil)
   (fill (%finalizer-candidate-p cycle) nil)
-  (fill (%finalizer-seen-p cycle) nil)
+  (fill (%finalizer-index cycle) nil)
   cycle)
 
 (defgeneric %plan-scope-supported-p (plan scope))
@@ -139,9 +139,21 @@
       (when (= before (trace-discovery-count (%cycle-trace cycle)))
         (return (values :complete nil))))))
 
+(defun %finalizer-ordinal-p (cycle ordinal)
+  (let ((capacity (finalizer-capacity (%plan-registry (%cycle-plan cycle)))))
+    (and (typep capacity '(integer 0 #.most-positive-fixnum))
+         (<= capacity (length (%finalizer-index cycle)))
+         (typep ordinal '(integer 0 #.most-positive-fixnum))
+         (< ordinal capacity))))
+
 (defun %stage-finalizer-registration (cycle token referent)
-  (let ((index (%finalizer-count cycle)))
-    (when (>= index (length (%finalizer-token cycle)))
+  (let* ((index (%finalizer-count cycle))
+         (ordinals (%finalizer-index cycle))
+         (ordinal (finalizer-registration-index
+                   (%plan-registry (%cycle-plan cycle)) token)))
+    (unless (and (< index (length (%finalizer-token cycle)))
+                 (%finalizer-ordinal-p cycle ordinal)
+                 (null (aref ordinals ordinal)))
       (trace-fail (%cycle-trace cycle) :weak-storage-exhausted)
       (return-from %stage-finalizer-registration (values)))
     (multiple-value-bind (status live-p space start)
@@ -155,7 +167,7 @@
             (if (and (eq status :in-scope) live-p)
                 (trace-reference (%cycle-trace cycle) referent)
                 referent)
-            (aref (%finalizer-seen-p cycle) index) nil)
+            (aref ordinals ordinal) (1+ index))
       (incf (%finalizer-count cycle))))
   (values))
 
@@ -178,29 +190,29 @@
       (return-from %stage-finalizers-and-retain (values status reason))))
   (%ephemeron-closure cycle))
 
-(defun %find-staged-finalizer (cycle token)
-  (dotimes (index (%finalizer-count cycle) nil)
-    (when (eql token (aref (%finalizer-token cycle) index))
-      (return index))))
-
 (defun %revalidate-finalizer-registration (cycle token referent)
-  (let ((index (%find-staged-finalizer cycle token))
-        (model (configuration-object-model (%cycle-configuration cycle))))
-    (unless (and index
+  (let* ((ordinals (%finalizer-index cycle))
+         (ordinal (finalizer-registration-index
+                   (%plan-registry (%cycle-plan cycle)) token))
+         (entry (and (%finalizer-ordinal-p cycle ordinal)
+                     (aref ordinals ordinal)))
+         (index (and (typep entry '(integer 1 #.most-positive-fixnum))
+                     (<= entry (%finalizer-count cycle)) (1- entry)))
+         (model (configuration-object-model (%cycle-configuration cycle))))
+    (unless (and index (eql token (aref (%finalizer-token cycle) index))
                  (reference-encoding-equal-p
                   model referent (aref (%finalizer-original cycle) index)))
       (trace-fail (%cycle-trace cycle) :weak-storage-exhausted)
       (return-from %revalidate-finalizer-registration (values)))
-    (setf (aref (%finalizer-seen-p cycle) index) t))
+    (setf (aref ordinals ordinal) (- entry)))
   (values))
 
 (defun %revalidate-finalizers (cycle)
-  (fill (%finalizer-seen-p cycle) nil)
   (let ((registry (%plan-registry (%cycle-plan cycle))))
     (map-finalizer-registrations
      registry (%cycle-revalidate-finalizer-callback cycle))
-    (dotimes (index (%finalizer-count cycle))
-      (unless (aref (%finalizer-seen-p cycle) index)
+    (loop for entry across (%finalizer-index cycle) do
+      (when (and entry (plusp entry))
         (trace-fail (%cycle-trace cycle) :weak-storage-exhausted)))
     (let ((candidates 0))
       (dotimes (index (%finalizer-count cycle))

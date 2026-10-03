@@ -268,6 +268,8 @@
    #:map-cycle-movements
    #:map-ephemeron-descriptors
    #:map-finalizer-registrations
+   #:finalizer-capacity
+   #:finalizer-registration-index
    #:map-logical-pages
    #:map-provider-roots
    #:map-reference-locations

@@ -128,6 +128,8 @@
    #:make-marksweep-plan
    #:make-nursery-relations
    #:make-claimore-nursery-space
+   #:make-nursery-incoming-directory
+   #:map-nursery-incoming-locations
    #:make-immix-space
    #:make-immix-plan
    #:make-generational-nursery-space
@@ -361,6 +363,7 @@
    #:side-marks
    #:space-object-start-map
    #:space-of-reference
+   #:space-of-address
    #:stopped-root-pass
    #:store-reference-raw
    #:store-root

@@ -29,7 +29,17 @@
    ;; Canonical source byte address -> staged row index.  Preallocated to
    ;; CAPACITY at construction; staging never grows or rehashes it.
    (index :initform nil :accessor %participant-index)
+   ;; Fixed visitors and exclusively borrowed model/failure scratch. Preparing
+   ;; a cycle must not create capturing enumeration callbacks on the hot path.
+   (callbacks :initform (make-array 2 :initial-element nil) :reader %participant-callbacks)
+   (work :initform (make-array 2 :initial-element nil) :reader %participant-work)
    (prepared-p :initform nil :accessor %participant-prepared-p)))
+
+(defmethod map-construction-auxiliary-storage ((participant source-directory-participant) function)
+  (call-next-method)
+  (funcall function (%participant-callbacks participant))
+  (map nil function (%participant-callbacks participant))
+  (funcall function (%participant-work participant)) (values))
 
 (defun make-source-directory-participant (&key capacity)
   "One source-indexed movement participant with a bounded row table.
@@ -88,6 +98,10 @@ cycle."
         (%register-resource-auxiliary context (%participant-resource-id participant)
                                       index))
       (%participant-reset-rows participant)
+      (setf (aref (%participant-callbacks participant) 0)
+            (lambda (source value) (%participant-stage-row participant source value nil))
+            (aref (%participant-callbacks participant) 1)
+            (lambda (space source) (declare (ignore space)) (%participant-stage-row participant source nil t)))
       (values))))
 
 (defun %participant-reset-rows (participant)
@@ -105,63 +119,54 @@ Safe before construction initialization."
 
 (defun %participant-find (participant key)
   "Return the staged row index for canonical source byte address KEY, or NIL.
-O(1) probe of the construction-fixed source index; no allocation on the
-collector path."
+Expected constant-time lookup in the construction-fixed hosted hash index;
+no allocation on the collector path. A native binding must prove its own
+indexing bound rather than inherit a worst-case claim from GETHASH."
   (gethash key (%participant-index participant)))
+
+(defun %participant-stage-row (participant source value dead)
+  (let* ((work (%participant-work participant))
+         (address (reference-address (aref work 0) source))
+         (index (%participant-find participant address)))
+    (cond (index
+           (when (and (not dead) (not (eql 1 (aref (%participant-dead-p participant) index))))
+             (setf (aref (%participant-values participant) index) value)))
+          ((>= (%participant-count participant) (%participant-capacity participant))
+           (setf (aref work 1) t))
+          (t (let ((index (%participant-count participant)))
+               (setf (aref (%participant-keys participant) index) source
+                     (aref (%participant-values participant) index) value
+                     (aref (%participant-dead-p participant) index) (if dead 1 0)
+                     (gethash address (%participant-index participant)) index)
+               (incf (%participant-count participant))))))
+  (values))
 
 (defmethod prepare-movement-participant
     ((participant source-directory-participant) cycle)
   ;; A second prepare for the same cycle without an intervening finish/cancel is
   ;; an invariant fault, not permission to reuse stale rows.  The driver calls
   ;; prepare once per cycle per participant.
-  (when (%participant-prepared-p participant)
+  (when (or (%participant-prepared-p participant) (aref (%participant-work participant) 0))
     (%runtime-reject :fatal-invariant))
   ;; Stage from scratch for this cycle.
   (%participant-reset-rows participant)
-  (let ((model (configuration-object-model (%cycle-configuration cycle)))
-        (overflow nil)
-        (ready nil))
+  (let ((work (%participant-work participant)) (ready nil) (overflow nil))
+    (setf (aref work 0) (configuration-object-model (%cycle-configuration cycle)) (aref work 1) nil)
     (unwind-protect
-         (flet ((row (source value dead)
-                  (let* ((address (reference-address model source))
-                         (index (%participant-find participant address)))
-                    (cond (index
-                           ;; A source moves or dies once; a later duplicate is
-                           ;; a different fact for the same start only if it
-                           ;; disagrees.
-                           (when (and (not dead)
-                                      (not (eql 1 (aref (%participant-dead-p
-                                                         participant) index))))
-                             (setf (aref (%participant-values participant) index)
-                                   value)))
-                          ((>= (%participant-count participant)
-                               (%participant-capacity participant))
-                           (setf overflow t))
-                          (t
-                           (let ((index (%participant-count participant)))
-                             (setf (aref (%participant-keys participant) index)
-                                   source
-                                   (aref (%participant-values participant) index)
-                                   value
-                                   (aref (%participant-dead-p participant) index)
-                                   (if dead 1 0)
-                                   (gethash address (%participant-index participant))
-                                   index)
-                             (incf (%participant-count participant))))))))
-           (map-cycle-movements cycle (lambda (old new) (row old new nil)))
+         (progn
+           (map-cycle-movements cycle (aref (%participant-callbacks participant) 0))
            ;; Deaths are staged second so a source that both moved and is
            ;; reported dead keeps the move's destination rather than a
            ;; tombstone.
-           (map-cycle-deaths
-            cycle (lambda (space start)
-                    (declare (ignore space)) (row start nil t)))
+           (map-cycle-deaths cycle (aref (%participant-callbacks participant) 1))
            ;; Reaching here means both enumerations returned normally.
-           (setf ready (not overflow)))
+           (setf overflow (aref work 1) ready (not overflow)))
       ;; Any non-ready exit -- capacity overflow or a signalling enumerator --
       ;; leaves this participant with no staged rows.  It never became ready,
       ;; so the driver's ready-list cancellation cannot reach it.
       (unless ready
-        (%participant-reset-rows participant)))
+        (%participant-reset-rows participant))
+      (fill work nil))
     (if overflow
         (values :retained :capacity-exhausted)
         (progn

@@ -612,6 +612,18 @@
           (setf (%plan-state plan) :open)
           (values :retained reason)))))
 
+(defun %retain-unknown-cycle (cycle)
+  ;; No receipt establishes that an unknown callback exit was effect-free.
+  ;; Keep the covering stop and all component ownership for inspection.
+  (let ((plan (%cycle-plan cycle)))
+    (setf (%cycle-retained-p cycle) t
+          (%cycle-retained-reason cycle)
+          (if (or (%cycle-forwarding-published-p cycle)
+                  (%cycle-commit-started-p cycle))
+              :post-publication-failure :fatal-invariant)
+          (%plan-retained-cycle plan) cycle (%plan-state plan) :retained))
+  (values :retained (%cycle-retained-reason cycle)))
+
 (defun %execute-cycle (cycle)
   (let* ((plan (%cycle-plan cycle))
          (coordinator (%plan-coordinator plan)))
@@ -640,7 +652,8 @@
           (return-from %execute-cycle (values :retained :coverage-failed)))
         (setf (%cycle-coverage cycle) coverage)))
     ;; All fallible phases below run with complete coverage.
-    (handler-case
+    (unwind-protect
+      (handler-case
         (progn
           (multiple-value-bind (status reason)
               (%prepare-cycle-spaces plan cycle)
@@ -699,18 +712,11 @@
             (return-from %execute-cycle (values :retained :fatal-invariant)))
           (setf (%plan-state plan) :open)
           (values :complete :complete))
-      (error ()
-        ;; Once coverage exists an unexpected callback/host fault is not an
-        ;; ordinary unwind-release.  Keep the stop; diagnostics can inspect the
-        ;; stable retained reason without resuming a possibly corrected heap.
-        (setf (%cycle-retained-p cycle) t
-              (%cycle-retained-reason cycle)
-              (if (or (%cycle-forwarding-published-p cycle)
-                      (%cycle-commit-started-p cycle))
-                  :post-publication-failure :fatal-invariant)
-              (%plan-retained-cycle plan) cycle
-              (%plan-state plan) :retained)
-        (values :retained (%cycle-retained-reason cycle))))))
+        (error () (%retain-unknown-cycle cycle)))
+      ;; ERROR is only one possible nonlocal exit. THROW and outer returns
+      ;; must retain the same ownership while preserving their original exit.
+      ;; Known failure and success paths already settle the plan state.
+      (when (eq (%plan-state plan) :collecting) (%retain-unknown-cycle cycle)))))
 
 (defun %validate-collection-entry (configuration scope cause record algorithm)
   (let* ((plan (%configuration-runtime-plan configuration))

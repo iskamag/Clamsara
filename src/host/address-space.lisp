@@ -172,7 +172,10 @@
                       (setf low (1+ middle)))
                      (t (return (%simulator-layout-range-space range))))))))
 (defmethod space-of-reference ((layout simulator-installed-layout) model start-reference)
-  (%simulator-layout-owner-at-address layout (reference-address model start-reference)))
+  (space-of-address layout (reference-address model start-reference)))
+(defmethod space-of-address ((layout simulator-installed-layout) address)
+  (unless (typep address '(integer 0 #.most-positive-fixnum)) (host-reject :invalid-address))
+  (%simulator-layout-owner-at-address layout address))
 
 (defmethod map-managed-layout-ranges ((layout simulator-installed-layout) function)
   (unless (%simulator-layout-active-p layout) (host-reject :released-layout))

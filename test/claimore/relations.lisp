@@ -4,7 +4,7 @@
   (:export #:run-relation-tests #:run-relation-allocation-rounds))
 (in-package #:clamsara.claimore.relations.test)
 (defun check (value text) (unless value (error "~A" text)) value)
-(defstruct rig configuration plan space outside facts model ca cb roots provider token)
+(defstruct rig configuration plan space outside facts model ca cb roots provider token incoming)
 (defvar *observer* nil)
 (defvar *retained-rigs* nil)
 (defmethod clamsara::%prepare-allocation-metadata :after
@@ -14,42 +14,52 @@
     ((space clamsara::claimore-nursery-space) context reference)
   (when *observer* (funcall *observer* :finish space context reference nil)))
 
-(defun fixture (abi starts &optional (extent 256) (granule 32))
-  (let* ((base 4096) (q 16)
+(defun fixture (abi starts &optional (extent 256) (granule 32) incoming-factory copying-outside-p (handle-capacity 64))
+  (let* ((base 4096) (q 16) (space-count (if copying-outside-p 3 2))
          (roots (make-simulator-root-client :provider-capacity 4))
          (provider (make-simulator-root-provider 4))
          (token (register-root-provider roots :application 4 provider))
          (coordinator (make-simulator-coordinator roots :stop-capacity 2048))
-         (address-space (make-simulator-address-space :base base :byte-extent (* 2 extent)
+         (address-space (make-simulator-address-space :base base :byte-extent (* space-count extent)
                             :alignment q :page-size 256 :coordinator coordinator))
          (model (ecase abi
                   (:host (make-host-object-model :capacity 64 :slot-capacity 8
-                           :handle-capacity 64 :max-object-bytes 128))
+                           :handle-capacity handle-capacity :max-object-bytes 128))
                   (:word (clamsara.word-model:make-word-object-model
-                           :handle-capacity 64 :max-object-bytes 128))))
+                           :handle-capacity handle-capacity :max-object-bytes 128))))
          (clients (make-simulator-clients :model model :roots roots :coordinator coordinator
                     :address-space address-space :atomics (make-host-atomics)
                     :diagnostics (make-simulator-diagnostics)))
          (facts (make-nursery-relations :extent extent :granule-size granule :packing-quantum q))
-         (spaces (loop for i below 2 collect
+         (spaces (loop for i below space-count collect
                    (let* ((domain (make-metadata-domain :base (+ base (* i extent))
                                     :limit (+ base (* (1+ i) extent)) :granularity q))
                           (map (ecase starts
                                  (:packed (make-object-start-marks :domain domain))
                                  (:scalar (make-scalar-object-start-marks :domain domain)))))
-                     (if (zerop i)
+                     (cond ((zerop i)
                          (make-claimore-nursery-space :name :nursery :object-start-map map
                            :marks (make-epoch-marks :domain domain) :extent extent
-                           :packing-quantum q :descriptor-capacity 32 :relations facts)
-                         (make-marksweep-space :name :outside :object-start-map map
+                           :packing-quantum q :descriptor-capacity 32 :relations facts))
+                         (copying-outside-p
+                          (make-semispace-space :name (if (= i 1) :outside-from :outside-to)
+                            :object-start-map map :forwarding (make-side-forwarding :domain domain)
+                            :extent extent :packing-quantum q :role (if (= i 1) :allocation :reserve)))
+                         (t (make-marksweep-space :name :outside :object-start-map map
                            :marks (make-epoch-marks :domain domain) :extent extent
-                           :packing-quantum q :descriptor-capacity 32)))))
+                           :packing-quantum q :descriptor-capacity 32))))))
          (registry (make-sequential-finalizer-registry :capacity 8 :root-client roots))
+         (incoming (progn
+                     (when copying-outside-p
+                       (clamsara::%set-copying-pair (second spaces) (third spaces))
+                       (clamsara::%set-copying-pair (third spaces) (second spaces)))
+                     (when incoming-factory (funcall incoming-factory (first spaces)))))
          (plan (clamsara::%make-space-plan 'clamsara::sequential-runtime-plan :marksweep
                  :spaces spaces :root-client roots :coordinator coordinator
                  :diagnostics (make-simulator-diagnostics) :registry registry
-                 :trace-capacity 32 :conditional-capacity 32 :finalizer-capacity 8
-                 :packing-quantum q :allocation-routes
+                 :trace-capacity (if copying-outside-p 64 32) :conditional-capacity 32 :finalizer-capacity 8
+                 :packing-quantum q :movement-participants (when incoming (list incoming))
+                 :allocation-routes
                  (list (list :nursery (first spaces) :all) (list :outside (second spaces) :all)))))
     (make-object-kind-description model :small :size-rule 16 :alignment-rule q :strong-layout '(:next))
     ;; 40 payload bytes charge 48 bytes: the final packing granule belongs to
@@ -57,11 +67,16 @@
     (make-object-kind-description model :wide :size-rule 40 :alignment-rule q :strong-layout '(:next))
     (make-object-kind-description model :conditional :size-rule 32 :alignment-rule q
       :weak-descriptions (vector (make-weak-location-description model :weak :object :cleared))
-      :ephemeron-descriptions (vector (make-ephemeron-description model :pair t :cleared-key :cleared-value)))
+      :ephemeron-descriptions
+      (vector (make-ephemeron-description model
+        (if (eq abi :host)
+            (clamsara::make-host-ephemeron-location-description :identity :pair :key-offset 8 :value-offset 16)
+            :pair) t :cleared-key :cleared-value)))
     (let* ((configuration (construct-plan plan clients))
            (ca (bind-mutator configuration :a :nursery)) (cb (bind-mutator configuration :b :outside)))
       (make-rig :configuration configuration :plan plan :space (first spaces) :outside (second spaces)
                 :facts facts :ca ca :cb cb :model (configuration-object-model configuration)
+                :incoming incoming
                 :roots roots :provider provider :token token))))
 (defun allocate (rig &optional (kind :small) outside)
   (multiple-value-bind (object status reason)
@@ -91,7 +106,8 @@
     (rig-token rig) (clamsara::simulator-root-location (rig-provider rig) i) value))) "Root store failed"))
 (defun collect-rig (rig)
   (let ((result (collect (rig-configuration rig) :all :explicit (make-cycle-result-record (rig-plan rig)))))
-    (check (eq :complete (cycle-result-status result)) "Precise MarkSweep collection failed")))
+    (unless (eq :complete (cycle-result-status result))
+      (error "Precise collection failed: ~S/~S" (cycle-result-status result) (cycle-result-reason result)))))
 (defun close-rig (rig)
   (dotimes (i 4) (root rig i nil)) (collect-rig rig)
   (check (eq :unbound (unbind-mutator (rig-configuration rig) (rig-ca rig))) "Unbind A failed")

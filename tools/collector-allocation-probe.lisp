@@ -25,6 +25,7 @@
 
 (asdf:load-system :clamsara/claimore/peel/test :force :all)
 (asdf:load-system :clamsara/claimore/relations/test :force t)
+(asdf:load-system :clamsara/claimore/incoming/test :force t)
 
 (defvar *allocation-probe-positive-control* nil)
 (defun allocation-probe-positive-control ()
@@ -126,3 +127,4 @@
 
 (clamsara.claimore.matrix.test:run-peel-allocation-rounds)
 (clamsara.claimore.relations.test:run-relation-allocation-rounds)
+(clamsara.claimore.incoming.test:run-incoming-allocation-rounds)

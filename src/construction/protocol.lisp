@@ -137,6 +137,11 @@
 (defgeneric install-managed-layout (address-space-client layout))
 (defgeneric release-managed-layout (address-space-client release-capability))
 (defgeneric space-of-reference (layout bound-model start-reference))
+(defgeneric space-of-address (layout address)
+  (:documentation "Return the installed layout owner of an admitted byte
+address, or NIL for a gap/released layout. This bounded route query does not
+recognize an object, validate a start, root a source or admit its lifetime.
+Location owners use it with an already validated borrowed source address."))
 (defgeneric map-managed-layout-ranges (layout function))
 (defgeneric prepare-space-ownership-update (layout bound-model range owner))
 (defgeneric update-space-ownership (layout commit-capability))

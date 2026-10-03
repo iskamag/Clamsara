@@ -122,10 +122,25 @@
              (unless (uiop:symbol-call :clamsara.claimore.relations.test :run-relation-tests)
                (error "Claimore nursery facts failed"))))
 
+(asdf:defsystem :clamsara/claimore/incoming
+  :version "0.1.0"
+  :description "Typed nursery incoming leases and staged source repair."
+  :depends-on (:clamsara/claimore/relations)
+  :components ((:file "src/claimore/incoming")))
+
+(asdf:defsystem :clamsara/claimore/incoming/test
+  :version "0.1.0"
+  :depends-on (:clamsara/claimore/incoming :clamsara/claimore/relations/test)
+  :components ((:file "test/claimore/incoming"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (unless (uiop:symbol-call :clamsara.claimore.incoming.test :run-incoming-tests)
+               (error "Claimore incoming leases failed"))))
+
 (asdf:defsystem :clamsara
   :version "0.1.0"
   :description "Clamsara: sequential hosted v16 collector framework."
-  :depends-on (:clamsara/runtime :clamsara/host :clamsara/claimore/relations)
+  :depends-on (:clamsara/runtime :clamsara/host :clamsara/claimore/incoming)
   :in-order-to ((asdf:test-op (asdf:test-op :clamsara/test))))
 
 (asdf:defsystem :clamsara/word-model/test
@@ -234,6 +249,7 @@
   :in-order-to ((asdf:test-op (asdf:test-op :clamsara/protocol/test)
                              (asdf:test-op :clamsara/claimore/peel/test)
                              (asdf:test-op :clamsara/claimore/relations/test)
+                             (asdf:test-op :clamsara/claimore/incoming/test)
                              (asdf:test-op :clamsara/construction/test)
                              (asdf:test-op :clamsara/host/test)
                              (asdf:test-op :clamsara/host/atomics/test)

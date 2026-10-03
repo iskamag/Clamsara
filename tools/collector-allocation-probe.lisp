@@ -23,6 +23,8 @@
   (asdf:load-system :clamsara/runtime/space-selection/test :force t)
   (asdf:load-system :clamsara/runtime/reference-identity/test :force t))
 
+(asdf:load-system :clamsara/claimore/peel/test :force :all)
+
 (defvar *allocation-probe-positive-control* nil)
 (defun allocation-probe-positive-control ()
   (setf *allocation-probe-positive-control* (make-array 4 :initial-element nil)))
@@ -120,3 +122,5 @@
  #'clamsara.runtime.location-handle-lifecycle.test::word-offer)
 
 (clamsara.runtime.space-selection.test:run-space-selection-allocation-rounds)
+
+(clamsara.claimore.matrix.test:run-peel-allocation-rounds)

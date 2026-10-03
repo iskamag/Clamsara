@@ -92,10 +92,25 @@
                (:file "src/host/auxiliary")
                (:file "src/host/checkpoint-state")))
 
+(asdf:defsystem :clamsara/claimore/peel
+  :version "0.1.0"
+  :description "Bounded descending relation query; no collector/publication admission."
+  :depends-on (:clamsara/protocol)
+  :components ((:file "src/claimore/peel")))
+
+(asdf:defsystem :clamsara/claimore/peel/test
+  :version "0.1.0"
+  :depends-on (:clamsara/claimore/peel)
+  :components ((:file "test/claimore/peel"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (unless (uiop:symbol-call :clamsara.claimore.matrix.test :run-peel-tests)
+               (error "Claimore relation peeling failed"))))
+
 (asdf:defsystem :clamsara
   :version "0.1.0"
   :description "Clamsara: sequential hosted v16 collector framework."
-  :depends-on (:clamsara/runtime :clamsara/host)
+  :depends-on (:clamsara/runtime :clamsara/host :clamsara/claimore/peel)
   :in-order-to ((asdf:test-op (asdf:test-op :clamsara/test))))
 
 (asdf:defsystem :clamsara/word-model/test
@@ -202,6 +217,7 @@
   :description "Current rewrite contracts; not full benchmark/target acceptance."
   :depends-on (:clamsara)
   :in-order-to ((asdf:test-op (asdf:test-op :clamsara/protocol/test)
+                             (asdf:test-op :clamsara/claimore/peel/test)
                              (asdf:test-op :clamsara/construction/test)
                              (asdf:test-op :clamsara/host/test)
                              (asdf:test-op :clamsara/host/atomics/test)

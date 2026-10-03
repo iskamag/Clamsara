@@ -1,0 +1,140 @@
+diff --git a/README.md b/README.md
+index 77b8bf2..c1752d7 100644
+--- a/README.md
++++ b/README.md
+@@ -4,6 +4,15 @@ Compilation and bytecode interpretation take place relative to specified environ
+ 
+ Bytecode functions exist as real functions, so they can be called the same as any other functions. Bytecode functions and native functions can coexist without difficulty and call each other.
+ 
++The Clostrum VM constructs rest arguments through
++`maclina.vm-cross:listify-rest-args (client nfixed stack argsi nargs)`.
++Its default method returns an ordinary Common Lisp list. A specialized client
++can provide its own representation and allocation/rooting rules without
++replacing a process-wide VM helper. The original argument words in `stack`
++remain read-only because subsequent keyword parsing may still consume them;
++the VM pushes the returned rest value. Both short and long bytecodes use this
++entry. This is ordinary interpreter execution, not a supervisor admission claim.
++
+ The FASL format is simple and portable. Lisp source files can be compiled in one implementation and then loaded it into another, as long as the compilation and loading environments agree.
+ 
+ # Quick start
+diff --git a/maclina.asd b/maclina.asd
+index 8c6386b..f173cb6 100644
+--- a/maclina.asd
++++ b/maclina.asd
+@@ -172,3 +172,11 @@
+ 			       (:file "compile-file")))
+                  (:file "run-all"
+                   :depends-on ("ansi" "cross" "rt" "packages"))))))
++
++(asdf:defsystem #:maclina/client-rest/test
++  :description "Client rest representation and short/long opcode regression."
++  :depends-on (:maclina/compile :maclina/vm-cross :clostrum-basic)
++  :components ((:file "test/client-rest"))
++  :perform (asdf:test-op (operation component)
++             (declare (ignore operation component))
++             (uiop:symbol-call :maclina.client-rest.test :run-tests)))
+diff --git a/test/client-rest.lisp b/test/client-rest.lisp
+new file mode 100644
+index 0000000..d4a9ebe
+--- /dev/null
++++ b/test/client-rest.lisp
+@@ -0,0 +1,44 @@
++(defpackage #:maclina.client-rest.test
++  (:use #:cl)
++  (:export #:run-tests))
++(in-package #:maclina.client-rest.test)
++
++(defclass vector-rest-client (maclina.vm-cross:client)
++  ((calls :initform 0 :accessor rest-calls)))
++
++(defmethod maclina.vm-cross:listify-rest-args
++    ((client vector-rest-client) nfixed stack argsi nargs)
++  (incf (rest-calls client))
++  (coerce (call-next-method) 'vector))
++
++(defun run-tests ()
++  (let* ((client (make-instance 'vector-rest-client))
++         (env (make-instance 'clostrum-basic:run-time-environment))
++         (maclina.machine:*client* client)
++         (maclina.vm-cross::*vm* (maclina.vm-cross::make-vm :client client)))
++    (dolist (op '(quote function))
++      (clostrum:make-special-operator client env op t))
++    (clostrum:make-constant client env nil nil)
++    (clostrum:make-constant client env t t)
++    (setf (clostrum:fdefinition client env 'values) #'values)
++    (maclina.vm-cross:initialize-vm 4096 client)
++    (flet ((run (form) (multiple-value-list (maclina.compile:eval form env client))))
++      (let ((values (run '((lambda (&rest r &key x) (values r x)) ':x 9))))
++        (assert (equalp #(:x 9) (first values)))
++        (assert (= 9 (second values))))
++      (assert (equalp #() (first (run '((lambda (&optional x &rest r)
++                                         (declare (ignore x)) r))))))
++      (let* ((names (loop repeat 260 collect (gensym "ARG-")))
++             (values (run `((lambda (,@names &rest r &key x)
++                              (declare (ignore ,@names)) (values r x))
++                            ,@(make-list 260 :initial-element 0) ':x 17))))
++        (assert (equalp #(:x 17) (first values)))
++        (assert (= 17 (second values))))
++      (assert (= 3 (rest-calls client)))
++      (let ((stack #(1 2 3)))
++        (assert (equal '(2 3)
++                       (maclina.vm-cross:listify-rest-args
++                        (make-instance 'maclina.vm-cross:client) 1 stack 0 3)))
++        (assert (equalp #(1 2 3) stack)))))
++  (format t "~&MACLINA-CLIENT-REST short/long/key/default/isolation PASS~%")
++  t)
+diff --git a/vm-cross.lisp b/vm-cross.lisp
+index de8dea9..6723d8c 100644
+--- a/vm-cross.lisp
++++ b/vm-cross.lisp
+@@ -6,6 +6,7 @@
+                     (#:cmp #:maclina.compile))
+   (:export #:client)
+   (:export #:initialize-vm)
++  (:export #:listify-rest-args)
+   (:export #:*trace*)
+   (:export #:make-variable-access-closures)
+   (:export #:with-timeout #:timeout))
+@@ -14,6 +15,19 @@
+ 
+ (defclass client () ())
+ 
++(defgeneric listify-rest-args (client nfixed stack argsi nargs)
++  (:documentation
++   "Construct the rest argument list for CLIENT from STACK[ARGSI+NFIXED,
++ARGSI+NARGS). STACK and its original argument words are borrowed, read-only
++inputs: keyword parsing may still consume them after this call. The VM pushes
++the returned list on its operand stack. A client that allocates in its own
++managed heap must protect the borrowed words and its partial result through
++that heap's root protocol. This entry handles both short and long bytecodes."))
++
++(defmethod listify-rest-args ((client client) nfixed stack argsi nargs)
++  (declare (ignore client))
++  (vm:listify-rest-args nfixed stack argsi nargs))
++
+ (defmethod cmp:run-time-environment ((client client) (env clostrum:compilation-environment))
+   (loop while (typep env 'clostrum:compilation-environment)
+         do (setf env (clostrum:parent client env))
+@@ -451,8 +465,8 @@
+                     (incf ip))
+                    ((#.m:listify-rest-args)
+                     (spush
+-                     (vm:listify-rest-args
+-                      (next-code) stack (vm-args vm) (vm-arg-count vm)))
++                     (listify-rest-args
++                      (vm-client vm) (next-code) stack (vm-args vm) (vm-arg-count vm)))
+                     (incf ip))
+                    ((#.m:parse-key-args)
+                     (let ((nfixed (next-code)) (key-count-info (next-code))
+@@ -647,8 +661,8 @@
+                        (incf ip))
+                       (#.m:listify-rest-args
+                        (spush
+-                        (vm:listify-rest-args
+-                         (next-long) stack (vm-args vm) (vm-arg-count vm)))
++                        (listify-rest-args
++                         (vm-client vm) (next-long) stack (vm-args vm) (vm-arg-count vm)))
+                        (incf ip))
+                       (#.m:parse-key-args
+                        (let ((nfixed (next-long)) (key-count-info (next-long))

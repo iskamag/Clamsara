@@ -62,3 +62,6 @@ callees require their own admission evidence.
 `CLAMSARA_TEST_DEPENDENCIES` adds colon-separated dependency source trees, for
 example when running `clamsara/workload/test`. Compilation output stays in
 the selected checkout's ignored `.asdf-cache/` directory.
+The optional workload adapter needs Maclina's client rest-construction hook;
+the [adapter documentation](src/workload/README.md) includes the dependency
+patch and its independent test. Core Clamsara loading has no Maclina dependency.

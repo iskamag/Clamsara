@@ -223,7 +223,7 @@
                :clostrum-basic :trucler-native)
   :serial t
   :components ((:module "src/workload" :serial t
-                :components ((:file "protocol") (:file "roots")
+                :components ((:file "protocol") (:file "dependencies") (:file "roots")
                              (:file "source") (:file "maclina")
                              (:file "control") (:file "numbers") (:file "setup")
                              (:file "gabriel") (:file "gcbench")))))
@@ -377,6 +377,7 @@
                (:file "test/workload/teardown") (:file "test/workload/code-roots")
                (:file "test/workload/selectors") (:file "test/workload/numbers")
                (:file "test/workload/rest")
+               (:file "test/workload/arguments")
                (:file "test/workload/mapc") (:file "test/workload/mapc-capacity"))
   :perform (asdf:test-op (operation component)
              (declare (ignore operation component))
@@ -394,6 +395,8 @@
                                            :run-workload-number-tests)
                           (uiop:symbol-call :clamsara.workload.rest.test
                                            :run-workload-rest-tests)
+                          (uiop:symbol-call :clamsara.workload.arguments.test
+                                           :run-workload-argument-tests)
                           (uiop:symbol-call :clamsara.workload.mapc.test
                                            :run-workload-mapc-tests)
                           (uiop:symbol-call :clamsara.workload.mapc-capacity.test

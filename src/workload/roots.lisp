@@ -296,6 +296,12 @@ census uses separate bounded control scratch and never changes descriptors."
   (let ((cursor (workload-provider-temporary-capacity provider))
         (vm (workload-provider-vm provider))
         (client (workload-provider-client provider)))
+    ;; Published native extents have their own roots. A count alone does not
+    ;; protect a detached argument copy; enumerate the original physical cells.
+    (dotimes (i (workload-provider-native-cell-count provider))
+      (let ((cell (aref (workload-provider-native-cells provider) i)))
+        (setf cursor (funcall activate provider cursor :cell cell))
+        (%provider-enqueue-control walk cursor (car cell))))
     (when vm
       (dotimes (index (maclina.vm-cross::vm-stack-top vm))
         (setf cursor (funcall activate provider cursor :stack vm index))

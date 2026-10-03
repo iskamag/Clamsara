@@ -1,7 +1,48 @@
-# v14 workload adapter
+# v16 workload adapter
 
 This directory is the only bridge from the upstream Maclina bytecode engine to
-paper-v14. It is not a legacy `src/maclina/` facade.
+the Clamsara runtime. It is not a legacy `src/maclina/` facade.
+
+## Maclina dependency
+
+The adapter requires the public generic
+`maclina.vm-cross:listify-rest-args (client nfixed stack argsi nargs)`.
+Upstream Maclina at `d92e925` has only a process-wide host-list helper. Apply
+the checked-in [dependency patch](../../tools/maclina-client-rest.patch) to that
+checkout, or select a checkout already providing the hook. The patch adds the
+client entry to both short and long bytecodes, preserves the ordinary default,
+and includes `maclina/client-rest/test` (local dependency commit `9694a60`).
+Loading the adapter with an unpatched
+dependency fails explicitly before compiling its methods. Core `clamsara`
+does not depend on Maclina.
+
+For an isolated dependency worktree, put it first in
+`CLAMSARA_TEST_DEPENDENCIES` when running `tools/test-worktree.lisp`.
+An installed patched Maclina needs no special loading syntax. The adapter
+specializes its own client; it never replaces a Maclina function definition.
+
+## Argument and call ownership
+
+Original VM argument words remain read-only during rest construction, since
+keyword parsing still consumes them. Missing optional arguments produce an
+empty rest list. Each builder borrows a disjoint fixed native-cell extent for
+pending inputs and the partial managed tail. The provider enumerates those
+actual cells while the extent is published; every exit clears only that extent.
+Compiler macro bodies keep host syntax lists through the default client entry.
+
+Guest `APPLY` validates a finite proper managed tail, resolves symbol designators
+in the guest environment, reserves the VM/frame/root/native-cell capacity, and
+spreads fixed and tail arguments into a registered native chain. It retains the
+callee's known code/captures and every argument through allocation and nonlocal
+exit, preserving all outgoing values. The chain is interpreter control storage,
+not guest list payload. `LISTP` and `ENDP` recognize the managed representation,
+including uses introduced by ordinary `POP`/`DOLIST` macro expansion.
+
+`workload-eval` dynamically selects its environment's client and VM, so source
+evaluation remains correct after another workload environment is constructed.
+Arbitrary foreign native captures, general native execution and supervisor
+admission remain separate requirements; these ordinary interpreter calls do
+not claim allocation-free execution.
 
 ## Setup contract
 

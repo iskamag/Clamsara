@@ -40,15 +40,16 @@
               (workload-provider-frame-count provider) frame)))))
 
 
-(defun %provider-mapc-admission (provider function list-count &key active-scope-p)
+(defun %provider-call-admission (provider function argument-count native-count
+                                 &key active-scope-p)
   "Check this extent and the known callback entry, not arbitrary future work."
   (let* ((vm (workload-provider-vm provider))
          (template (typecase function
                      (maclina.machine:function function)
                      (maclina.machine:closure (maclina.machine:template function))))
          (entry-slots (if template
-                          (+ list-count (maclina.machine:locals-frame-size template)) 0))
-         (cells (if active-scope-p 0 (1+ (* 2 list-count))))
+                          (+ argument-count (maclina.machine:locals-frame-size template)) 0))
+         (cells (if active-scope-p 0 native-count))
          (frames (+ (if active-scope-p 0 1) (if template 1 0)))
          (frame (workload-provider-frame-count provider)))
     (unless (and vm (eq vm maclina.vm-cross::*vm*))
@@ -66,7 +67,7 @@
       (multiple-value-bind (current controls)
           (%provider-root-demand
            provider :extra-function function
-           :entry-local-start (and template (+ top list-count)) :entry-end end)
+           :entry-local-start (and template (+ top argument-count)) :entry-end end)
         (when (> controls (length (workload-root-walk-queue
                                   (workload-provider-control-walk provider))))
           (%mapc-capability-reject :control-root-capacity-exhausted))
@@ -77,6 +78,10 @@
           ;; Live frame/cell extents are the reservation. A nested census
           ;; counts them; no separate counter can double-spend that storage.
           demand)))))
+
+(defun %provider-mapc-admission (provider function list-count &key active-scope-p)
+  (%provider-call-admission provider function list-count (1+ (* 2 list-count))
+                            :active-scope-p active-scope-p))
 
 (defun %workload-mapc (environment designator lists)
   "MAPC over managed lists, using bounded, registered native control cells.
@@ -117,7 +122,7 @@ adapter, arbitrary foreign native callable captures remain an open boundary."
                (setf (car (aref cells i)) list))
              (setf lists nil
                    (aref functions frame) function
-                   (aref saved frame) return-cell
+                   (aref saved frame) nil
                    (workload-provider-native-cell-count provider) end
                    (workload-provider-frame-count provider) (1+ frame))
              (loop
@@ -142,6 +147,68 @@ adapter, arbitrary foreign native callable captures remain an open boundary."
         (setf (aref functions frame) nil (aref saved frame) nil
               (workload-provider-native-cell-count provider) start
               (workload-provider-frame-count provider) frame)))))
+
+(defun %workload-apply-tail-count (environment tail)
+  "Validate a proper finite managed list before invoking the callee."
+  (let ((slow tail) (fast tail) (count 0))
+    (labels ((advance (cursor)
+               (cond ((null cursor) nil)
+                     ((%guest-cons-p environment cursor)
+                      (%guest-cdr environment cursor))
+                     (t (error 'type-error :datum cursor :expected-type 'list)))))
+      (loop
+        (when (null fast) (return count))
+        (setf fast (advance fast))
+        (incf count)
+        (when (null fast) (return count))
+        (setf fast (advance fast) slow (advance slow))
+        (incf count)
+        (when (%guest-eql environment slow fast)
+          (error 'type-error :datum tail :expected-type 'list))))))
+
+(defun %workload-apply (environment designator arguments)
+  "Spread a managed tail using a bounded, registered native argument chain."
+  (%require-open environment 'apply)
+  (unless arguments (error 'program-error))
+  (let* ((client (workload-maclina-client environment))
+         (runtime (workload-maclina-environment environment))
+         (function (if (symbolp designator)
+                       (clostrum:fdefinition client runtime designator) designator))
+         (last (last arguments))
+         (tail (car last))
+         (fixed-count (1- (length arguments)))
+         (count (+ fixed-count (%workload-apply-tail-count environment tail)))
+         (provider (workload-root-provider environment)))
+    (unless (functionp function)
+      (error 'type-error :datum function :expected-type 'function))
+    (%provider-call-admission provider function count count)
+    (let* ((start (workload-provider-native-cell-count provider))
+           (end (+ start count))
+           (frame (workload-provider-frame-count provider))
+           (cells (workload-provider-native-cells provider))
+           (functions (workload-provider-functions provider)))
+      (unwind-protect
+           (progn
+             (loop for i from start below end do
+               (setf (car (aref cells i)) nil
+                     (cdr (aref cells i))
+                     (if (< (1+ i) end) (aref cells (1+ i)) nil)))
+             (loop for cursor on arguments until (eq cursor last)
+                   for i from start do (setf (car (aref cells i)) (car cursor)))
+             (loop for cursor = tail then (%guest-cdr environment cursor)
+                   for i from (+ start fixed-count) below end do
+                     (setf (car (aref cells i)) (%guest-car environment cursor)))
+             (setf (aref functions frame) function
+                   (workload-provider-frame-count provider) (1+ frame)
+                   (workload-provider-native-cell-count provider) end)
+             ;; The callee's original captures and each argument cell remain
+             ;; registered through allocation, nested calls and nonlocal exit.
+             (apply function (if (zerop count) nil (aref cells start))))
+        (loop for i from start below end do
+          (setf (car (aref cells i)) nil (cdr (aref cells i)) nil))
+        (setf (aref functions frame) nil
+              (workload-provider-frame-count provider) frame
+              (workload-provider-native-cell-count provider) start)))))
 
 ;; CLOSURE and FUNCTION are distinct Maclina classes, not a subtype pair.
 (defmethod maclina.machine:compute-instance-function :around

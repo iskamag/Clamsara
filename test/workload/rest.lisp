@@ -1,9 +1,9 @@
-;;;; Guest &REST bridge regression: a guest lambda with &REST must receive a
+;;;; Guest &REST regression: a guest lambda with &REST must receive a
 ;;;; MANAGED list (guest CAR/CDR require managed cons cells), and the built
 ;;;; list must stay correct across a forced moving collection.
 ;;;;
 ;;;; Load after ASDF system CLAMSARA/WORKLOAD.  This is a candidate regression
-;;;; for the &REST bridge; see src/workload/maclina.lisp.
+;;;; for client-owned rest construction; see src/workload/maclina.lisp.
 (defpackage #:clamsara.workload.rest.test
   (:use #:cl #:clamsara)
   (:export #:run-workload-rest-tests))

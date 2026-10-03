@@ -6,6 +6,8 @@
 (defgeneric unbind-mutator (configuration context))
 (defgeneric allocate-object (context kind bytes alignment descriptor))
 (defgeneric allocate-raw (allocator bytes alignment kind))
+(defgeneric %prepare-allocation-metadata (space context address charged-bytes))
+(defgeneric %finish-allocation-metadata (space context reference))
 (defgeneric refill-mutator (allocator context request))
 (defgeneric make-cycle-result-record (collection-owner))
 (defgeneric cycle-result-owner (result-record))

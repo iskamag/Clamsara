@@ -46,6 +46,11 @@
   ((promotion-allocator :initform nil :accessor %space-promotion-allocator)
    (promotion-cycle :initform nil :accessor %space-promotion-cycle)))
 
+(defmethod %prepare-allocation-metadata ((space runtime-space) context address charged-bytes)
+  (declare (ignore space context address charged-bytes)) (values))
+(defmethod %finish-allocation-metadata ((space runtime-space) context reference)
+  (declare (ignore space context reference)) (values))
+
 (defmethod validate-component :after ((space promotion-space) configuration)
   (declare (ignore configuration))
   ;; Construction is allowed to inspect dispatch. Runtime uses only the bound

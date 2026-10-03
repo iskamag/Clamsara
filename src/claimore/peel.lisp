@@ -2,11 +2,13 @@
 ;;;; The CPU algorithm in ../bitmatrices is the reference, not a rooted trace.
 (in-package #:clamsara)
 
-(defun %peel-retained-granules (matrix roots representatives unknown active next pass-limit)
+(defun %peel-retained-granules (matrix roots representatives unknown active next pass-limit
+                                &optional (node-count nil node-count-p))
   "Compute a conservative descending relation query in caller-owned scratch.
 MATRIX is a row-major simple bit vector. ROOTS and UNKNOWN are N-bit simple
 vectors; UNKNOWN marks source rows whose outgoing relation is incomplete.
-REPRESENTATIVES is a canonical N-fixnum map of indivisible spanning components:
+REPRESENTATIVES is a canonical N-fixnum map in a simple general or fixnum vector,
+describing indivisible spanning components:
 every member maps directly to a representative which maps to itself. Ordinary
 edges within a component cannot sustain that component's liveness.
 
@@ -20,20 +22,28 @@ Return ACTIVE, passes performed, fixed-point boolean, relation cells examined,
 and NIL. Refusal returns NIL, 0, NIL, 0 and a reason without changing scratch.
 This query neither validates semantic coverage nor acquires an epoch, scans
 objects, registers publication locations, reclaims storage or advances a
-checkpoint. The caller supplies stable inputs and owns those obligations."
+checkpoint. The caller supplies stable inputs and owns those obligations.
+Without NODE-COUNT all input capacities must match exactly. When supplied,
+NODE-COUNT selects the first N nodes and row-major N*N matrix bits from handles
+with at least those capacities. No input or scratch tail is read or changed."
   ;; Validation precedes all scratch mutation. No CLOS, callbacks, consing,
   ;; general graph records, or hidden per-pass storage belong to this kernel.
   (unless (and (typep matrix 'simple-bit-vector) (typep roots 'simple-bit-vector)
                (typep unknown 'simple-bit-vector) (typep active 'simple-bit-vector)
                (typep next 'simple-bit-vector)
-               (typep representatives '(simple-array fixnum (*))))
+               (or (typep representatives 'simple-vector)
+                   (typep representatives '(simple-array fixnum (*)))))
     (return-from %peel-retained-granules (values nil 0 nil 0 :invalid-representation)))
-  (let ((n (length roots)))
-    (declare (type fixnum n))
-    (unless (and (plusp n) (<= n (floor most-positive-fixnum n)))
+  (let ((n (if node-count-p node-count (length roots))))
+    (unless (and (typep n 'fixnum) (plusp n)
+                 (<= n (floor most-positive-fixnum n)))
       (return-from %peel-retained-granules (values nil 0 nil 0 :invalid-domain)))
-    (unless (and (= (length matrix) (* n n)) (= (length unknown) n)
-                 (= (length representatives) n) (= (length active) n) (= (length next) n))
+    (unless (if node-count-p
+                (and (>= (length matrix) (* n n)) (>= (length roots) n)
+                     (>= (length unknown) n) (>= (length representatives) n)
+                     (>= (length active) n) (>= (length next) n))
+                (and (= (length matrix) (* n n)) (= (length unknown) n)
+                     (= (length representatives) n) (= (length active) n) (= (length next) n)))
       (return-from %peel-retained-granules (values nil 0 nil 0 :capacity-mismatch)))
     (unless (and (typep pass-limit 'fixnum) (<= 0 pass-limit)
                  (<= pass-limit (floor most-positive-fixnum (* n n))))
@@ -43,8 +53,9 @@ checkpoint. The caller supplies stable inputs and owns those obligations."
       (return-from %peel-retained-granules (values nil 0 nil 0 :scratch-alias)))
     (dotimes (row n)
       (let ((representative (aref representatives row)))
-        (unless (and (<= 0 representative) (< representative n)
-                     (= (aref representatives representative) representative))
+        (unless (and (typep representative 'fixnum)
+                     (<= 0 representative) (< representative n)
+                     (eql (aref representatives representative) representative))
           (return-from %peel-retained-granules (values nil 0 nil 0 :invalid-span-map)))))
     (dotimes (row n) (setf (sbit active row) 1))
     (let ((visited 0))

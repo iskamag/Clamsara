@@ -126,6 +126,8 @@
    #:make-nogc-plan
    #:make-marksweep-space
    #:make-marksweep-plan
+   #:make-nursery-relations
+   #:make-claimore-nursery-space
    #:make-immix-space
    #:make-immix-plan
    #:make-generational-nursery-space

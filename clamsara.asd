@@ -107,10 +107,25 @@
              (unless (uiop:symbol-call :clamsara.claimore.matrix.test :run-peel-tests)
                (error "Claimore relation peeling failed"))))
 
+(asdf:defsystem :clamsara/claimore/relations
+  :version "0.1.0"
+  :description "Nursery allocation/store facts; not a complete Claimore collector."
+  :depends-on (:clamsara/runtime :clamsara/claimore/peel)
+  :components ((:file "src/claimore/relations")))
+
+(asdf:defsystem :clamsara/claimore/relations/test
+  :version "0.1.0"
+  :depends-on (:clamsara/claimore/relations :clamsara/host :clamsara/word-model)
+  :components ((:file "test/claimore/relations"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (unless (uiop:symbol-call :clamsara.claimore.relations.test :run-relation-tests)
+               (error "Claimore nursery facts failed"))))
+
 (asdf:defsystem :clamsara
   :version "0.1.0"
   :description "Clamsara: sequential hosted v16 collector framework."
-  :depends-on (:clamsara/runtime :clamsara/host :clamsara/claimore/peel)
+  :depends-on (:clamsara/runtime :clamsara/host :clamsara/claimore/relations)
   :in-order-to ((asdf:test-op (asdf:test-op :clamsara/test))))
 
 (asdf:defsystem :clamsara/word-model/test
@@ -218,6 +233,7 @@
   :depends-on (:clamsara)
   :in-order-to ((asdf:test-op (asdf:test-op :clamsara/protocol/test)
                              (asdf:test-op :clamsara/claimore/peel/test)
+                             (asdf:test-op :clamsara/claimore/relations/test)
                              (asdf:test-op :clamsara/construction/test)
                              (asdf:test-op :clamsara/host/test)
                              (asdf:test-op :clamsara/host/atomics/test)

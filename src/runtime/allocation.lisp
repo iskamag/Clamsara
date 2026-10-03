@@ -135,6 +135,8 @@
               (return-from %attempt-object-allocation (values nil nil)))
             (unless (%allocator-last-valid-p allocator)
               (%runtime-reject :fatal-invariant))
+            (%prepare-allocation-metadata space context address charged)
+            (%require-ordinary-runtime-entry plan)
               (let ((reference
                       (initialize-object model address kind bytes descriptor)))
                 (unless (and (valid-reference-p model reference)
@@ -146,9 +148,10 @@
                 (metadata-set (%space-object-start-map space) address 1)
                 (unless (reference-value-valid-p model reference)
                   (%runtime-reject :fatal-invariant))
+                (%finish-allocation-metadata space context reference)
                 (%require-ordinary-runtime-entry plan)
-                ;; Other allocation metadata roles have zero/default state
-                ;; from space preparation. The authoritative start is last.
+                ;; The start admits scanning the initialized representation;
+                ;; space-owned refinement completes before the raw claim ends.
                 (%commit-raw-allocation allocator)
                 (setf settled-p t)
                 (values reference t)))

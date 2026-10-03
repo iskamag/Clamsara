@@ -342,6 +342,10 @@
    (cycle :initform nil :accessor %plan-cycle)
    (automatic-result :initform nil :accessor %plan-automatic-result)
    (state :initform :construction :accessor %plan-state)
+   ;; Separate from the reusable phase machine. End/unwind/initialization may
+   ;; change STATE but cannot undo an emergency owner publication fence.
+   (admission-closed-p :initform nil :accessor %plan-admission-closed-p)
+   (admission-close-reason :initform nil :accessor %plan-admission-close-reason)
    (retained-cycle :initform nil :accessor %plan-retained-cycle)
    (active-context-count :initform 0 :accessor %plan-active-context-count)
    ;; Intrusive owner list: binding is cold, retirement changes no cons cells.
@@ -479,6 +483,8 @@ to the first space under a full (:ALL) scope."
   (declare (ignore plan)) t)
 
 (defmethod initialize-component ((plan sequential-runtime-plan) context)
+  (when (%plan-admission-closed-p plan)
+    (%runtime-reject :collection-busy))
   (multiple-value-bind (objects present-p physical entries auxiliary)
       (construction-resource context (%plan-object-resource-id plan))
     (let ((expected (%runtime-object-entry-count
@@ -564,14 +570,16 @@ its co-resident spaces and needs their sum."
   (declare (ignore context))
   ;; Construction activation cannot reopen a checkpoint or a restored image.
   ;; The latter has a distinct validated owner publication entry.
-  (unless (eq (%plan-state plan) :initialized)
+  (unless (and (not (%plan-admission-closed-p plan))
+               (eq (%plan-state plan) :initialized))
     (%runtime-reject :collection-busy))
   (setf (%plan-state plan) :open)
   (values))
 
 (defmethod deactivate-component ((plan sequential-runtime-plan) context)
   (declare (ignore context))
-  (when (or (%plan-checkpoint-lease plan)
+  (when (or (%plan-admission-closed-p plan)
+            (%plan-checkpoint-lease plan)
             (eq (%plan-state plan) :checkpoint-inactive))
     (%runtime-reject :collection-busy))
   (setf (%plan-state plan) :closed)
@@ -657,7 +665,8 @@ its co-resident spaces and needs their sum."
   ;; Guard every ordinary route, not just subsequent barrier operations.
   (when (eq (%plan-state plan) :fatal)
     (%runtime-reject :fatal-invariant))
-  (unless (eq (%plan-state plan) :open)
+  (unless (and (not (%plan-admission-closed-p plan))
+               (eq (%plan-state plan) :open))
     (%runtime-reject :collection-busy))
   (when (and (%plan-coordinator plan)
              (not (collector-execution-admitted-p (%plan-coordinator plan) plan)))
@@ -665,3 +674,12 @@ its co-resident spaces and needs their sum."
   (when (plusp (%plan-barrier-pin-count plan))
     (%runtime-reject :barrier-busy))
   (values))
+
+(defmethod close-collector-admission ((plan sequential-runtime-plan) reason)
+  ;; No callbacks, allocation, phase changes, lease release or context unlink.
+  ;; The native binding must lower and serialize this publication under the
+  ;; same admission guard as ordinary entries; hosted execution is serialized.
+  (unless (%plan-admission-closed-p plan)
+    (setf (%plan-admission-close-reason plan) reason
+          (%plan-admission-closed-p plan) t))
+  (values :closed (%plan-admission-close-reason plan)))

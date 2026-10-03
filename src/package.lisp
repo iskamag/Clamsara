@@ -150,6 +150,7 @@
    #:barrier-bulk-store
    #:barrier-store
    #:begin-collector-checkpoint
+   #:close-collector-admission
    #:activate-collector-checkpoint
    #:checkpoint-actor-gated-p
    #:checkpoint-actors-admitted-p
@@ -332,6 +333,8 @@
    #:request-safepoint
    #:reserve-virtual-range
    #:restore-collector-checkpoint
+   #:runtime-rejection
+   #:runtime-rejection-reason
    #:root-location-kind
    #:root-provider-load
    #:root-provider-read

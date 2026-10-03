@@ -8,6 +8,14 @@
 (defgeneric restore-collector-checkpoint (plan mode))
 (defgeneric activate-collector-checkpoint (plan))
 
+;;; Irreversibly fence new collector entry without acquiring a stop or lease.
+;;; This is not quiescence: in-flight work and root coverage remain host-owned.
+;;; Success returns :CLOSED and the first reason; unsupported owners acquire
+;;; nothing and return NIL, :UNSUPPORTED-PROFILE.
+(defgeneric close-collector-admission (plan reason))
+(defmethod close-collector-admission ((plan t) reason)
+  (declare (ignore plan reason)) (values nil :unsupported-profile))
+
 ;;; The host freezes complete membership before Begin. Admission checks that
 ;;; same vector; it must not construct a second actor set from a later snapshot.
 (defgeneric checkpoint-actors-admitted-p (coordinator plan actors))

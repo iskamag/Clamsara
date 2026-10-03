@@ -22,8 +22,8 @@
 
 (defun runtime-rejects (function reason)
   (handler-case (progn (funcall function) nil)
-    (clamsara::runtime-rejection (condition)
-      (eq reason (clamsara::runtime-rejection-reason condition)))))
+    (runtime-rejection (condition)
+      (eq reason (runtime-rejection-reason condition)))))
 (defun admitted (plan &optional (actors #(:quality-mutator)))
   (multiple-value-bind (lease reason) (begin-collector-checkpoint plan :settled actors)
     (check (and lease (null reason)) "Checkpoint admission rejected ~S" reason)
@@ -293,7 +293,70 @@
   (run-actor-membership) (run-rejections-and-abort) (run-release-failure)
   (run-retain-contradiction)
   (run-inactive-restore)
+  (run-emergency-admission-close)
   (format t "~&COLLECTOR-CHECKPOINT-PASS 8 carried profiles, actor/coverage/abort lifetimes~%")
+  t)
+
+(defun run-emergency-admission-close ()
+  (check (equal (multiple-value-list (close-collector-admission :foreign :audit))
+                '(nil :unsupported-profile))
+         "Unsupported emergency closure claimed an owner gate")
+  (dolist (factory (list nil #'clamsara.word-model:make-word-object-model))
+    ;; Closing a fully activated owner must fence leaked public handles even
+    ;; after every finite host stop identity has already been consumed.
+    (let* ((world (make-quality-world :algorithm :marksweep :model-factory factory
+                                    :stop-capacity 2))
+           (plan (world-plan world)))
+      (push world *retained-checkpoint-worlds*)
+      (set-world-root world 0 (allocate-node world 109))
+      (collect-world world)
+      (check (restore-collector-checkpoint plan :settled) "Close fixture restore")
+      (check (activate-collector-checkpoint plan) "Close fixture activation")
+      (multiple-value-bind (token coverage) (established world)
+        (declare (ignore coverage)) (released world token))
+      (check (eq :insufficient-reserve
+                 (nth-value 1 (request-safepoint (world-coordinator world) :all :audit)))
+             "Close fixture did not exhaust host stop identities")
+      (check (equal (multiple-value-list (close-collector-admission plan :uncertain-publication))
+                    '(:closed :uncertain-publication)) "Emergency close failed")
+      (check (equal (multiple-value-list (close-collector-admission plan :later))
+                    '(:closed :uncertain-publication)) "Repeat close changed first reason")
+      (check-entry-closure world)
+      (check (eq :collector-busy
+                 (nth-value 1 (begin-collector-checkpoint plan :settled #(:quality-mutator))))
+             "Closed owner admitted a new checkpoint lease")
+      (check (eq :restore-failed (nth-value 1 (restore-collector-checkpoint plan :settled)))
+             "Restore reopened closed owner")
+      (check (eq :restore-failed (nth-value 1 (activate-collector-checkpoint plan)))
+             "Checkpoint publication reopened closed owner")
+      (check (runtime-rejects
+              (lambda () (initialize-component
+                          plan (clamsara::configuration-construction-context
+                                (world-configuration world))))
+              :collection-busy) "Construction initialization changed closed owner"))
+    ;; Existing lease/root pins remain owned until separately proven cleanup.
+    ;; Administrative End and stop release must not reopen ordinary admission.
+    (let* ((world (make-quality-world :algorithm :marksweep :model-factory factory))
+           (plan (world-plan world)))
+      (push world *retained-checkpoint-worlds*)
+      (set-world-root world 0 (allocate-node world 110))
+      (let ((lease (admitted plan)))
+        (multiple-value-bind (token coverage) (established world)
+          (parked world lease coverage)
+          (let ((borrowers (clamsara::simulator-coverage-borrowers coverage)))
+            (close-collector-admission plan :uncertain-publication)
+            (check (and (eq lease (clamsara::%plan-checkpoint-lease plan))
+                        (= borrowers (clamsara::simulator-coverage-borrowers coverage)))
+                   "Emergency close dropped a live lease or root pin"))
+          (check (eq :invalid (release-safepoint (world-coordinator world) token))
+                 "Close discarded borrowed stop coverage")
+          (check (eq :invalid-checkpoint
+                     (nth-value 1 (prepare-checkpoint-actor plan lease :quality-mutator coverage)))
+                 "Closed owner admitted more checkpoint preparation")
+          (end-collector-checkpoint plan lease)
+          (end-collector-checkpoint plan lease)
+          (released world token)
+          (check-entry-closure world)))))
   t)
 
 (defun run-checkpoint-allocation-rounds ()
@@ -358,5 +421,15 @@
       (dotimes (i 255)
         (check (eq :unbound (unbind-mutator (world-configuration world) (aref contexts i)))
                "Profile context retirement"))
-      (close-quality-world world)))
+      (close-quality-world world)
+      (let ((bytes
+              (sb-aprof:aprof-run
+               (lambda ()
+                 (dotimes (i 256)
+                   (unless (eq :closed (close-collector-admission plan :audit))
+                     (error "Profile emergency close failed"))))
+               :stream nil)))
+        (check (eql bytes 0) "Admission close allocated ~S" bytes)
+        (format t "~&CHECKPOINT-ALLOCATION ~A admission-close bytes=~D rounds=256~%"
+                (if factory :word :host) bytes))))
   t)

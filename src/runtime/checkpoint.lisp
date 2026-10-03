@@ -66,7 +66,8 @@
 (defmethod begin-collector-checkpoint ((plan sequential-runtime-plan) mode actors)
   (unless (and (eq mode :settled) (%settled-checkpoint-supported-p plan))
     (return-from begin-collector-checkpoint (values nil :unsupported-mode)))
-  (unless (and (eq :open (%plan-state plan))
+  (unless (and (not (%plan-admission-closed-p plan))
+               (eq :open (%plan-state plan))
                (null (%plan-checkpoint-lease plan))
                (collector-execution-admitted-p (%plan-coordinator plan) plan)
                (%checkpoint-entry-idle-p plan))
@@ -129,7 +130,8 @@
 
 (defmethod prepare-checkpoint-actor
     ((plan sequential-runtime-plan) lease actor coverage)
-  (unless (and (%live-checkpoint-p plan lease)
+  (unless (and (not (%plan-admission-closed-p plan))
+               (%live-checkpoint-p plan lease)
                (not (collector-checkpoint-lease-active-call-p lease)))
     (return-from prepare-checkpoint-actor (values :rejected :invalid-checkpoint)))
   (let ((index (%checkpoint-actor-index lease actor)))
@@ -233,7 +235,8 @@
   ;; as a restart token or release its live coverage under a purported restore.
   ;; Restored provider owners validate their selected roots using the model
   ;; root entry under fresh coverage before the one global activation barrier.
-  (when (or (%plan-checkpoint-lease plan)
+  (when (or (%plan-admission-closed-p plan)
+            (%plan-checkpoint-lease plan)
             (not (member (%plan-state plan) '(:open :checkpoint :checkpoint-inactive))))
     (return-from restore-collector-checkpoint (values nil :restore-failed)))
   (setf (%plan-state plan) :checkpoint-inactive
@@ -247,7 +250,8 @@
   (values t nil))
 
 (defmethod activate-collector-checkpoint ((plan sequential-runtime-plan))
-  (unless (and (eq :checkpoint-inactive (%plan-state plan))
+  (unless (and (not (%plan-admission-closed-p plan))
+               (eq :checkpoint-inactive (%plan-state plan))
                (%plan-checkpoint-restored-p plan)
                (null (%plan-checkpoint-lease plan))
                (%checkpoint-entry-idle-p plan)

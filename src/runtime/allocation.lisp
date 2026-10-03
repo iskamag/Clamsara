@@ -70,6 +70,7 @@
       (:unbound :already-unbound)
       (:bound
        (when (or (plusp (%context-finalizer-depth context))
+                 (%plan-admission-closed-p plan)
                  (not (eq (%context-barrier-state context) :idle))
                  (member (%plan-state plan)
                          '(:collecting :retained :fatal :checkpoint :checkpoint-inactive))

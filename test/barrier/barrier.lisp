@@ -303,12 +303,12 @@
                "~S after exposure count wrong" (test-contribution-name contribution))
       (%assert (null (test-retained-location contribution))
                "~S retained a borrowed location" (test-contribution-name contribution)))
-    ;; Transformer order is contribution order.  The observer sees the final
-    ;; transformed candidate but is not itself called as a transformer.
+    ;; Transformer order is contribution order. The final validator sees the
+    ;; completed candidate and returns it unchanged before exposure.
     (%assert (= 1 (%count-events first :transform)) "first transformer did not run")
     (%assert (= 1 (%count-events second :transform)) "second transformer did not run")
-    (%assert (zerop (%count-events observer :transform))
-             "observe-final contribution transformed")
+    (%assert (= 1 (%count-events observer :transform))
+             "observe-final contribution skipped final validation")
     (%assert (= 8 (fifth (first (%all-events observer :before))))
              "observer did not see final candidate")
     (%assert (every #'null (coerce (slot-value context

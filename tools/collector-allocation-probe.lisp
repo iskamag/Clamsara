@@ -16,7 +16,9 @@
   (asdf:load-system :clamsara/metadata/ordinal/test :force t)
   (asdf:load-system :clamsara/word-model/test :force t)
   (asdf:load-system :clamsara/runtime/conditionals/test :force t)
-  (asdf:load-system :clamsara/quality/root-read/test :force t))
+  (asdf:load-system :clamsara/quality/root-read/test :force t)
+  (asdf:load-system :clamsara/quality/barrier-final/test :force t)
+  (asdf:load-system :clamsara/runtime/reference-identity/test :force t))
 
 (defvar *allocation-probe-positive-control* nil)
 (defun allocation-probe-positive-control ()
@@ -99,3 +101,8 @@
   (clamsara.runtime.conditionals.test::run-conditional-allocation-rounds owner))
 
 (clamsara.quality.barrier-history::run-root-read-allocation-rounds)
+
+(clamsara.quality.barrier-history::run-barrier-final-allocation-rounds)
+
+(clamsara.runtime.reference-identity.test::run-trace-staging-allocation-rounds nil)
+(clamsara.runtime.reference-identity.test::run-trace-staging-allocation-rounds t)

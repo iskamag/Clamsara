@@ -50,7 +50,8 @@ the selected contributions, not that driver alone, establish exposure coverage."
   (unless (and (vectorp ordered-actuals) (vectorp ordered-facts)
                (= (length ordered-actuals) (length ordered-facts)))
     (%runtime-reject :invalid-barrier-composition))
-  (dotimes (index (length ordered-facts))
+  (let ((final-seen-p nil))
+   (dotimes (index (length ordered-facts))
     (let* ((actual (aref ordered-actuals index))
            (facts (aref ordered-facts index))
            (events (getf facts :events))
@@ -59,6 +60,9 @@ the selected contributions, not that driver alone, establish exposure coverage."
                    (or (listp events) (vectorp events))
                    (member policy '(:observe :transform :observe-final)))
         (%runtime-reject :invalid-barrier-composition))
+      (when (and final-seen-p (eq policy :transform))
+        (%runtime-reject :unordered-barrier-final-validation))
+      (when (eq policy :observe-final) (setf final-seen-p t))
       ;; Every admitted event must name a driver entry this profile installs;
       ;; otherwise the rule composes and can never execute.
       (dolist (event (coerce events 'list))
@@ -83,8 +87,8 @@ the selected contributions, not that driver alone, establish exposure coverage."
           (required #'barrier-contribution-before-exposure 3)
           (required #'barrier-contribution-after-exposure 3)
           (required #'barrier-contribution-cancel)
-          (when (eq policy :transform)
-            (required #'barrier-contribution-transform 3))))))
+          (when (member policy '(:transform :observe-final))
+            (required #'barrier-contribution-transform 3)))))))
   (make-instance 'composed-barrier :model model
                  :contributions ordered-actuals
                  :facts ordered-facts))
@@ -212,22 +216,52 @@ the selected contributions, not that driver alone, establish exposure coverage."
             (:retry (return :retry))
             (otherwise (%runtime-reject :invalid-barrier-admit-result))))))))
 
+(defun %barrier-candidate-shape-p (event location candidate)
+  (or (not (eq event :bulk))
+      (and (typep candidate 'sequence)
+           (= (length candidate) (length location)))))
+
+(defun %barrier-final-candidate-equal-p (barrier event candidate checked)
+  ;; The object model owns exact reference encoding equality, including
+  ;; immediates. A bulk result has the same encodings in the same positions.
+  (if (eq event :bulk)
+      (and (typep checked 'sequence)
+           (= (length candidate) (length checked))
+           (let ((left-list-p (listp candidate)) (right-list-p (listp checked))
+                 (left candidate) (right checked))
+             (dotimes (index (length candidate) t)
+               (unless (reference-encoding-equal-p
+                        (%barrier-model barrier)
+                        (if left-list-p (pop left) (aref candidate index))
+                        (if right-list-p (pop right) (aref checked index)))
+                 (return nil)))))
+      (reference-encoding-equal-p (%barrier-model barrier) candidate checked)))
+
 (defun %transform-barrier-path (barrier context event location old candidate)
   (let ((reservations (%context-barrier-reservations context))
         (owned (%context-barrier-reserved-p context)))
     (dotimes (index (length owned) (values candidate :complete))
       (when (and (aref owned index)
                  (%barrier-event-p barrier index event)
-                 (eq :transform
-                     (getf (aref (%barrier-facts barrier) index)
-                           :replacement-policy)))
+                 (member (getf (aref (%barrier-facts barrier) index)
+                               :replacement-policy)
+                         '(:transform :observe-final)))
         (multiple-value-bind (next status)
             (barrier-contribution-transform
              (aref (%barrier-contributions barrier) index)
              (aref reservations index) context event location old candidate)
           (%check-barrier-still-open barrier context)
           (case status
-            (:complete (setf candidate next))
+            (:complete
+             (unless (%barrier-candidate-shape-p event location next)
+               (%runtime-reject :invalid-barrier-transform-result))
+             (if (eq :observe-final
+                     (getf (aref (%barrier-facts barrier) index)
+                           :replacement-policy))
+                 (unless (%barrier-final-candidate-equal-p barrier event candidate next)
+                   (%runtime-reject :invalid-barrier-final-result))
+                 (setf candidate next))
+             (%check-barrier-still-open barrier context))
             (:retry (return (values nil :retry)))
             (otherwise (%runtime-reject :invalid-barrier-transform-result))))))))
 

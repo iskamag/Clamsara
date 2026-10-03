@@ -329,12 +329,12 @@
                    "Participant staging consed ~D bytes over 64 warm cycles"
                    (- (sb-ext:get-bytes-consed) before))))))))
 
-(defun run-trace-staging-conses-nothing ()
-  ;; Warm claim/commit through the address-keyed source plane, and warm
-  ;; take-work/finish/replay through the address-keyed work plane, allocate
-  ;; nothing.  Each round re-begins the context so a fresh claim is :FIRST.
+(defun call-with-trace-staging-rounds (function &key configure-model)
+  ;; The adversarial non-interning owner deliberately allocates fresh wrappers
+  ;; at reconstruction. Semantic identity tests use it; a no-allocation test
+  ;; must select the ordinary host owner, rather than rely on counter rounding.
   (with-quality-world (world :algorithm :semispace :object-starts :packed
-                             :configure-model #'non-interning-configure)
+                             :configure-model configure-model)
     (let* ((object (allocate-node world 1))
            (cycle (clamsara::%plan-cycle (world-plan world))))
       (set-world-root world 0 object)
@@ -357,12 +357,40 @@
                                             (declare (ignore found-space
                                                              found-start))))
                    (trace-finish-work context cycle work-space work-start))))
-          (dotimes (index 16) (stage-round))
-          (let ((before (sb-ext:get-bytes-consed)))
-            (dotimes (index 64) (stage-round))
-            (check (zerop (- (sb-ext:get-bytes-consed) before))
-                   "Trace staging consed ~D bytes over 64 warm rounds"
-                   (- (sb-ext:get-bytes-consed) before))))))))
+          (flet ((rounds (n) (dotimes (index n) (stage-round))))
+            (funcall function #'rounds)))))))
+
+(defun run-trace-staging-conses-nothing ()
+  ;; Actual claim/commit, take-work/finish and discovery replay, with an owner
+  ;; whose reference reconstruction is nonallocating. The separate instrumented
+  ;; diagnostic supplies exact allocation and allocating-owner controls.
+  (call-with-trace-staging-rounds
+   (lambda (rounds)
+     (funcall rounds 16)
+     (let ((before (sb-ext:get-bytes-consed)))
+       (funcall rounds 64)
+       (check (zerop (- (sb-ext:get-bytes-consed) before))
+              "Trace staging consed ~D bytes over 64 warm rounds"
+              (- (sb-ext:get-bytes-consed) before))))))
+
+(defun run-trace-staging-allocation-rounds (non-interning-p)
+  ;; Called only by the diagnostic which recompiles this owner and the core
+  ;; with allocation instrumentation. Ordinary startup compilation is not an
+  ;; instrumented allocation measurement.
+  (call-with-trace-staging-rounds
+   (lambda (rounds)
+     (funcall rounds 2048)
+     #+sbcl
+     (progn
+       (sb-ext:gc :full t) (sb-kernel:run-pending-finalizers)
+       (sb-sys:without-gcing
+         (funcall rounds 2048)
+         (let ((bytes (sb-aprof:aprof-run (lambda () (funcall rounds 256)) :stream nil)))
+           (check (if non-interning-p (plusp bytes) (zerop bytes))
+                  "Trace owner allocation control failed: ~S/~D" non-interning-p bytes)
+           (format t "~&TRACE-IDENTITY-ALLOCATION owner=~S bytes=~D rounds=256~%"
+                   (if non-interning-p :non-interning :host) bytes)))))
+   :configure-model (and non-interning-p #'non-interning-configure)))
 
 (defun run-public-object-model-path ()
   ;; Poison compatibility entry points: a successful complete moving cycle,

@@ -192,6 +192,7 @@
                              (asdf:test-op :clamsara/quality/stateful/test)
                              (asdf:test-op :clamsara/quality/barrier-history/test)
                              (asdf:test-op :clamsara/quality/root-read/test)
+                             (asdf:test-op :clamsara/quality/barrier-final/test)
                              (asdf:test-op :clamsara/quality/barrier-admission/test)
                              (asdf:test-op :clamsara/quality/allocation/test)
                              (asdf:test-op :clamsara/quality/kind-snapshots/test)
@@ -219,6 +220,15 @@
                           (uiop:symbol-call :clamsara.runtime.checkpoint.test
                                            :run-checkpoint-tests))
                (error "Collector checkpoint protocol failed"))))
+
+(asdf:defsystem :clamsara/quality/barrier-final/test
+  :version "0.1.0"
+  :depends-on (:clamsara/quality/barrier-history/test)
+  :components ((:file "test/quality/barrier-final"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (unless (uiop:symbol-call :clamsara.quality.barrier-history :run-barrier-final-tests)
+               (error "Final-value barrier validation failed"))))
 
 (asdf:defsystem :clamsara/quality/root-read/test
   :version "0.1.0"

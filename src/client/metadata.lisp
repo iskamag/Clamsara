@@ -1,4 +1,4 @@
-;;;; src/client/metadata.lisp -- paper-v14 physical metadata offers.
+;;;; Logical metadata protocols and physical field offers; no representation.
 ;;;; Only the generic protocol is declared here.  Offers are opaque to users.
 
 (in-package #:clamsara)
@@ -12,3 +12,25 @@
 (defgeneric field-read (model field object-or-reference))
 (defgeneric field-write (model field object-or-reference value))
 (defgeneric field-cas (model field object-or-reference old new))
+
+;;; Logical metadata is independent of the supplied storage classes.
+(defgeneric metadata-bounds (metadata))
+(defgeneric metadata-default-value (metadata key))
+(defgeneric metadata-value-valid-p (metadata key value))
+(defgeneric metadata-value-equal-p (metadata key left right))
+(defgeneric metadata-ref (metadata key))
+(defgeneric metadata-set (metadata key value))
+(defgeneric metadata-cas (metadata key old new))
+(defgeneric metadata-reset (metadata key))
+(defgeneric metadata-set-bit (metadata key))
+(defgeneric metadata-clear-bit (metadata key))
+(defgeneric metadata-reset-range (metadata range))
+(defgeneric metadata-fold (metadata range function initial-value))
+(defgeneric metadata-map-present (metadata range function))
+(defgeneric metadata-project (source destination reducer))
+(defgeneric metadata-transfer
+    (source source-key destination destination-key)
+  (:argument-precedence-order destination destination-key source source-key))
+
+(defgeneric marks-retire (marks))
+(defgeneric marks-active-p (marks key))

@@ -93,24 +93,6 @@ an address interval. Other mappings need their own concrete storage methods."
   (funcall function (metadata-domain owner))
   (values))
 
-(defgeneric metadata-bounds (metadata))
-(defgeneric metadata-default-value (metadata key))
-(defgeneric metadata-value-valid-p (metadata key value))
-(defgeneric metadata-value-equal-p (metadata key left right))
-(defgeneric metadata-ref (metadata key))
-(defgeneric metadata-set (metadata key value))
-(defgeneric metadata-cas (metadata key old new))
-(defgeneric metadata-reset (metadata key))
-(defgeneric metadata-set-bit (metadata key))
-(defgeneric metadata-clear-bit (metadata key))
-(defgeneric metadata-reset-range (metadata range))
-(defgeneric metadata-fold (metadata range function initial-value))
-(defgeneric metadata-map-present (metadata range function))
-(defgeneric metadata-project (source destination reducer))
-(defgeneric metadata-transfer
-    (source source-key destination destination-key)
-  (:argument-precedence-order destination destination-key source source-key))
-
 ;;; Abstract methods signal rather than pretending a protocol is implemented.
 (defmethod metadata-bounds ((m metadata))
   (declare (ignore m))
@@ -173,8 +155,6 @@ an address interval. Other mappings need their own concrete storage methods."
 ;;; is a bounded counter advance and stale bits remain physically set but
 ;;; inactive (collectors.tex: "mark bits may remain physically set if logical
 ;;; epoch retirement makes them inactive").
-(defgeneric marks-retire (marks))
-(defgeneric marks-active-p (marks key))
 
 (defmethod marks-retire ((marks mark-map))
   ;; Bit-map retirement is its fresh epoch: clear the whole range.

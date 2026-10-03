@@ -49,6 +49,7 @@
     (map-ephemeron-descriptors (model start function))
     (conditional-descriptor-count (model source))
     (conditional-location-ordinal (model source location))
+    (describe-reference-location (model location))
     (load-reference (model location &optional order))
     (store-reference-raw (model location value &optional order))
     (cas-reference-raw (model location old new order))

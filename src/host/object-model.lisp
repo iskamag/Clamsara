@@ -1397,6 +1397,8 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
 ;; the caller already holds.
 (defun %host-location-object-address (model location)
   (%host-validate-location model location)
+  (when (host-reference-location-stage location)
+    (error "An unpublished staged location has no ordinary field address"))
   (let* ((descriptor (host-reference-location-descriptor location))
          (start (%host-descriptor-start model descriptor)))
     (unless (integerp start)
@@ -1408,6 +1410,20 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
 (defmethod reference-location-object-address
     ((model host-object-model) location)
   (%host-location-object-address model location))
+
+(defmethod describe-reference-location ((model host-object-model) location)
+  (%host-bound-model model)
+  (%host-validate-location model location)
+  (when (host-reference-location-stage location)
+    (error "An unpublished staged location has no ordinary source identity"))
+  (unless (member (host-reference-location-strength location)
+                  '(:strong :weak :ephemeron-key :ephemeron-value))
+    (error "Location is not a managed reference field"))
+  (values (%host-descriptor-start
+           model (host-reference-location-descriptor location))
+          (host-reference-location-generation location)
+          (host-reference-location-strength location)
+          (host-reference-location-identity location)))
 
 (defun %host-conditional-kind (model source)
   (if (typep source 'host-staged-object)

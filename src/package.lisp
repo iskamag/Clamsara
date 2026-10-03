@@ -226,6 +226,7 @@
    #:describe-metadata-field-offer
    #:describe-object-kind
    #:describe-object-start-binding
+   #:describe-reference-location
    #:describe-placement-request
    #:describe-resource-contribution
    #:describe-result-contribution

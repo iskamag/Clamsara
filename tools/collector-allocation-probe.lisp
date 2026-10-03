@@ -18,6 +18,7 @@
   (asdf:load-system :clamsara/runtime/conditionals/test :force t)
   (asdf:load-system :clamsara/quality/root-read/test :force t)
   (asdf:load-system :clamsara/quality/barrier-final/test :force t)
+  (asdf:load-system :clamsara/runtime/location-identity/test :force t)
   (asdf:load-system :clamsara/runtime/reference-identity/test :force t))
 
 (defvar *allocation-probe-positive-control* nil)
@@ -106,3 +107,7 @@
 
 (clamsara.runtime.reference-identity.test::run-trace-staging-allocation-rounds nil)
 (clamsara.runtime.reference-identity.test::run-trace-staging-allocation-rounds t)
+
+(clamsara.runtime.location-identity.test:run-location-query-allocation-rounds nil)
+(clamsara.runtime.location-identity.test:run-location-query-allocation-rounds
+ #'clamsara.runtime.location-identity.test::word-offer)

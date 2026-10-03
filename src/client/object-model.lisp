@@ -33,6 +33,15 @@ return its source-local dense descriptor ordinal and total descriptor count.
 Both ephemeron halves share one ordinal. Ordinals are stable under admitted
 protection and movement, independent of mapper order and opaque identities.
 Reject an expired, foreign, strong or substituted-source borrow."))
+(defgeneric describe-reference-location (model location)
+  (:documentation "During an admitted ordinary object-location borrow, return
+the source object's byte address, nonwrapping incarnation generation, descriptor
+strength and opaque non-nil EQL identity. Strength is :STRONG, :WEAK,
+:EPHEMERON-KEY or :EPHEMERON-VALUE; the halves share their pair identity.
+This bounded nonallocating query does not load the field, retain its location,
+root the source or admit a heap epoch. Reject foreign, expired, stale, root,
+numeric and unpublished staged locations. The caller still owns covering
+protection; the returned identity is not a checkpoint or directory event mark."))
 (defgeneric load-reference (model location &optional order))
 (defgeneric store-reference-raw (model location value &optional order))
 (defgeneric cas-reference-raw (model location old new order))
@@ -50,7 +59,8 @@ Reject an expired, foreign, strong or substituted-source borrow."))
 (defgeneric reference-encoding-equal-p (model left right))
 (defgeneric reference-equal (model left right))
 
-;;; Internal-only: the byte address of a validated borrowed object location,
+;;; Internal-only: the physical field byte address of a validated ordinary
+;;; borrowed object location, distinct from DESCRIBE-REFERENCE-LOCATION's source,
 ;;; derived from its owning descriptor's authoritative start.  Used by
 ;;; source-indexed components (cards, movement participants) under a stop; not
 ;;; a public client operation and not a second allocation map.

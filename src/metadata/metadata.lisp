@@ -1,27 +1,11 @@
-;;;; Metadata role and physical-storage protocols.
-;;;; This file depends only on the construction protocols and
-;;;; the client metadata protocol.  It intentionally does not use the
-;;;; legacy src/core/metadata implementation.
+;;;; Supplied finite physical stores for the independent metadata protocol.
+;;;; Concrete owners keep their geometry and lifecycle state here.
+;;;; No dependency on the legacy src/core/metadata implementation.
 
 (in-package #:clamsara)
 
 ;;; -------------------------------------------------------------------------
-;;; Conditions and immutable domain geometry.
-
-(define-condition metadata-error (error)
-  ((metadata :initarg :metadata :initform nil :reader metadata-error-metadata)
-   (key :initarg :key :initform nil :reader metadata-error-key)
-   (fact :initarg :fact :initform nil :reader metadata-error-fact))
-  (:report (lambda (condition stream)
-             (format stream "~A~@[ at key ~S~]: ~S"
-                     (type-of condition) (metadata-error-key condition)
-                     (metadata-error-fact condition)))))
-
-(define-condition metadata-invalid (metadata-error) ())
-(define-condition metadata-key-error (metadata-error) ())
-(define-condition metadata-capacity-error (metadata-error) ())
-(define-condition metadata-operation-error (metadata-error) ())
-(define-condition metadata-alias-error (metadata-error) ())
+;;; Immutable domain geometry.
 
 (defclass metadata-domain ()
   ((base :initarg :base :reader metadata-domain-base)
@@ -70,115 +54,15 @@ an address interval. Other mappings need their own concrete storage methods."
 
 
 ;;; -------------------------------------------------------------------------
-;;; Logical role protocols.  Role classes are behavioral protocols, not
-;;; constructor flags.  Storage classes below supply all physical methods.
+;;; Storage support.
 
-(defclass metadata (component)
+(defclass metadata-storage (metadata)
   ((domain :initarg :domain :reader metadata-domain)
    (initialized-p :initform nil :accessor metadata-initialized-p)
    (generation :initform 0 :accessor metadata-generation)
    (traversal-active-p :initform nil :accessor metadata-traversal-active-p)
-   (resource-handle :initform nil :accessor metadata-resource-handle)))
-
-(defclass bit-metadata (metadata) ())
-(defclass range-metadata (metadata) ())
-(defclass transferable-metadata (metadata) ())
-(defclass atomic-metadata (metadata) ())
-
-(defmethod map-construction-auxiliary-storage ((owner metadata) function)
-  (call-next-method)
-  ;; The immutable domain header is retained by every metadata component.
-  ;; Resource handles and their backing are registered through component
-  ;; resources and are intentionally not repeated here.
-  (funcall function (metadata-domain owner))
-  (values))
-
-;;; Abstract methods signal rather than pretending a protocol is implemented.
-(defmethod metadata-bounds ((m metadata))
-  (declare (ignore m))
-  (error 'metadata-operation-error :fact :metadata-bounds))
-(defmethod metadata-default-value ((m metadata) key)
-  (error 'metadata-operation-error :metadata m :key key
-         :fact :metadata-default-value))
-(defmethod metadata-value-valid-p ((m metadata) key value)
-  (declare (ignore value))
-  (error 'metadata-operation-error :metadata m :key key
-         :fact :metadata-value-valid-p))
-(defmethod metadata-value-equal-p ((m metadata) key left right)
-  (declare (ignore left right))
-  (error 'metadata-operation-error :metadata m :key key
-         :fact :metadata-value-equal-p))
-(defmethod metadata-ref ((m metadata) key)
-  (error 'metadata-operation-error :metadata m :key key :fact :metadata-ref))
-(defmethod metadata-set ((m metadata) key value)
-  (declare (ignore value))
-  (error 'metadata-operation-error :metadata m :key key :fact :metadata-set))
-(defmethod metadata-cas ((m metadata) key old new)
-  (declare (ignore old new))
-  (error 'metadata-operation-error :metadata m :key key :fact :metadata-cas))
-(defmethod metadata-reset ((m metadata) key)
-  (error 'metadata-operation-error :metadata m :key key :fact :metadata-reset))
-(defmethod metadata-set-bit ((m bit-metadata) key)
-  (let ((old (metadata-ref m key))) (metadata-set m key 1) old))
-(defmethod metadata-clear-bit ((m bit-metadata) key)
-  (let ((old (metadata-ref m key))) (metadata-set m key 0) old))
-(defmethod metadata-project ((source range-metadata) destination reducer)
-  (declare (ignore destination reducer))
-  (error 'metadata-operation-error :metadata source :fact :metadata-project))
-(defmethod metadata-transfer
-    ((source transferable-metadata) source-key
-     (destination transferable-metadata) destination-key)
-  (declare (ignore source source-key destination destination-key))
-  (error 'metadata-operation-error :fact :metadata-transfer))
-
-;;; Mark role: the logical meaning lives here and is independent of storage.
-(defclass mark-map (bit-metadata transferable-metadata) ())
-(defmethod metadata-default-value ((marks mark-map) key)
-  (declare (ignore marks key)) 0)
-(defmethod metadata-value-valid-p ((marks mark-map) key value)
-  (declare (ignore marks key))
-  (or (eql value 0) (eql value 1)))
-(defmethod metadata-value-equal-p ((marks mark-map) key left right)
-  (declare (ignore marks key))
-  (eql left right))
-(defmethod metadata-reset ((marks mark-map) key)
-  (metadata-set marks key 0))
-(defmethod metadata-transfer
-    ((source mark-map) source-key (destination mark-map) destination-key)
-  (metadata-set destination destination-key
-                (metadata-ref source source-key))
-  destination)
-
-;;; Logical mark epoch.  A cycle prepares a fresh epoch, marks cells, and
-;;; retires the epoch afterwards.  Physical bit maps implement retirement by
-;;; clearing; epoch maps instead store the marking epoch per cell, so retirement
-;;; is a bounded counter advance and stale bits remain physically set but
-;;; inactive (collectors.tex: "mark bits may remain physically set if logical
-;;; epoch retirement makes them inactive").
-
-(defmethod marks-retire ((marks mark-map))
-  ;; Bit-map retirement is its fresh epoch: clear the whole range.
-  (metadata-reset-range marks (%full-range marks))
-  marks)
-
-(defmethod marks-active-p ((marks mark-map) key)
-  (eql 1 (metadata-ref marks key)))
-
-;;; Additional logical roles used by moving spaces.
-(defclass object-start-map (mark-map) ())
-(defclass forwarding-metadata (range-metadata transferable-metadata) ())
-(defmethod metadata-default-value ((m forwarding-metadata) key) (declare (ignore m key)) nil)
-(defmethod metadata-value-valid-p ((m forwarding-metadata) key value) (declare (ignore m key value)) t)
-(defmethod metadata-value-equal-p ((m forwarding-metadata) key left right) (declare (ignore m key)) (eql left right))
-(defmethod metadata-reset ((m forwarding-metadata) key) (metadata-set m key nil))
-(defmethod metadata-transfer ((source forwarding-metadata) source-key (destination forwarding-metadata) destination-key)
-  (metadata-set destination destination-key (metadata-ref source source-key)) destination)
-
-;;; -------------------------------------------------------------------------
-;;; Storage support.
-
-(defclass metadata-storage (metadata)
-  ((base :initarg :base :initform nil :reader storage-base)
+   (resource-handle :initform nil :accessor metadata-resource-handle)
+   (base :initarg :base :initform nil :reader storage-base)
    (limit :initarg :limit :initform nil :reader storage-limit)
    (granularity :initarg :granularity :initform nil :reader storage-granularity)
    (storage-vector :initarg :vector :initform nil :accessor storage-vector)
@@ -190,11 +74,25 @@ an address interval. Other mappings need their own concrete storage methods."
    (model :initarg :model :initform nil :reader storage-model)
    (field :initarg :field :initform nil :reader storage-field)))
 
-(defclass packed-bit-storage (metadata-storage range-metadata) ())
+(defclass dense-metadata-storage (metadata-storage range-metadata) ())
+(defclass packed-bit-storage (dense-metadata-storage) ())
 (defclass ordinal-bit-storage (packed-bit-storage) ())
-(defclass scalar-bit-storage (metadata-storage range-metadata) ())
+(defclass scalar-bit-storage (dense-metadata-storage) ())
 (defclass offered-bit-storage (metadata-storage) ())
-(defclass enumerated-offered-bit-storage (offered-bit-storage range-metadata) ())
+(defclass enumerated-offered-bit-storage (offered-bit-storage dense-metadata-storage) ())
+
+(defmethod map-construction-auxiliary-storage ((owner metadata-storage) function)
+  (call-next-method)
+  ;; The immutable domain header is retained by this concrete storage owner.
+  ;; Resource handles and their backing are registered through component
+  ;; resources and are intentionally not repeated here.
+  (funcall function (metadata-domain owner))
+  (values))
+
+(defmethod marks-retire ((marks dense-metadata-storage))
+  ;; Bit-map retirement is its fresh epoch: clear the whole range.
+  (metadata-reset-range marks (%full-range marks))
+  marks)
 
 (defmethod map-construction-auxiliary-storage :after
     ((storage metadata-storage) function)
@@ -243,7 +141,7 @@ an address interval. Other mappings need their own concrete storage methods."
   (apply #'make-instance 'epoch-marks initargs))
 (defclass inline-marks (mark-map enumerated-offered-bit-storage) ())
 (defclass scalar-inline-marks (mark-map offered-bit-storage) ())
-(defclass side-forwarding (forwarding-metadata metadata-storage) ())
+(defclass side-forwarding (forwarding-metadata dense-metadata-storage) ())
 (defclass side-forwarding-storage (side-forwarding) ())
 (defclass object-start-marks (object-start-map packed-bit-storage) ())
 (defclass scalar-object-start-marks (object-start-map scalar-bit-storage) ())
@@ -588,7 +486,7 @@ runs BODY zero times."
 (defun %reset-cell (m key)
   (metadata-reset m key))
 
-(defmethod metadata-reset-range ((m range-metadata) range)
+(defmethod metadata-reset-range ((m dense-metadata-storage) range)
   (%ensure-initialized m)
   ;; Validate the complete range, role reset semantics, and all keys before
   ;; the first mutation.  Runtime reset is deliberately not a rollback.  Two
@@ -601,7 +499,7 @@ runs BODY zero times."
     (%reset-cell m key))
   m)
 
-(defmethod metadata-fold ((m range-metadata) range function initial-value)
+(defmethod metadata-fold ((m dense-metadata-storage) range function initial-value)
   (%ensure-initialized m)
   (unless (functionp function) (error 'metadata-invalid :metadata m :fact :fold-function))
   ;; Bounds are validated before the traversal begins, so an invalid range
@@ -617,7 +515,7 @@ runs BODY zero times."
            accumulator)
       (%end-traversal m))))
 
-(defmethod metadata-map-present ((m range-metadata) range function)
+(defmethod metadata-map-present ((m dense-metadata-storage) range function)
   (%ensure-initialized m)
   (unless (functionp function) (error 'metadata-invalid :metadata m :fact :map-function))
   (let ((generation (metadata-generation m)))
@@ -645,12 +543,21 @@ runs BODY zero times."
                    (storage-granularity source)))))
 
 (defun %storage-alias-p (left right)
-  (or (eq (storage-token left) (storage-token right))
-      (and (typep left 'offered-bit-storage) (typep right 'offered-bit-storage)
-           (eq (storage-model left) (storage-model right)) (eq (storage-field left) (storage-field right)))))
+  (or (eq left right)
+      (and (not (typep left 'offered-bit-storage))
+           (not (typep right 'offered-bit-storage))
+           (eq (storage-token left) (storage-token right)))
+      (and (plusp (storage-capacity left)) (plusp (storage-capacity right))
+           (multiple-value-bind (left-backing left-plane left-cell)
+               (metadata-cell-identity left (storage-base left))
+             (declare (ignore left-cell))
+             (multiple-value-bind (right-backing right-plane right-cell)
+                 (metadata-cell-identity right (storage-base right))
+               (declare (ignore right-cell))
+               (and (eq left-backing right-backing) (eql left-plane right-plane)))))))
 
-(defmethod metadata-project ((source range-metadata)
-                             (destination range-metadata) reducer)
+(defmethod metadata-project ((source dense-metadata-storage)
+                             (destination dense-metadata-storage) reducer)
   (%ensure-initialized source)
   (%ensure-initialized destination)
   (unless (functionp reducer)
@@ -681,26 +588,18 @@ runs BODY zero times."
 ;;; -------------------------------------------------------------------------
 ;;; Transfer preflight and role-specific primary methods.
 
-(defun %transfer-key-check (m key)
-  (%ensure-initialized m)
-  (%storage-cell-index m key)
-  key)
+(defmethod metadata-cell-identity ((storage metadata-storage) key)
+  ;; Whole-domain storage admission establishes neighbor preservation. This
+  ;; query checks the actual borrowed cell and lifetime before transfer.
+  (%ensure-initialized storage)
+  (%ensure-writable storage)
+  (values (storage-token storage) nil (%storage-cell-index storage key)))
 
-(defmethod metadata-transfer :around
-    ((source transferable-metadata) source-key
-     (destination transferable-metadata) destination-key)
-  (%transfer-key-check source source-key)
-  (%transfer-key-check destination destination-key)
-  (unless (or (and (typep source 'mark-map) (typep destination 'mark-map))
-              (and (typep source 'forwarding-metadata) (typep destination 'forwarding-metadata)))
-    (error 'metadata-operation-error :metadata source :fact :incompatible-transfer-role))
-  (when (and (%storage-alias-p source destination)
-             (= (%storage-cell-index source source-key)
-                (%storage-cell-index destination destination-key)))
-    (error 'metadata-alias-error :metadata source :fact :same-transfer-cell))
-  ;; A transfer is a bounded pair operation.  The primary method may only
-  ;; mutate the destination; source retention/retirement belongs to its owner.
-  (call-next-method))
+(defmethod metadata-cell-identity ((storage offered-bit-storage) key)
+  (%ensure-initialized storage)
+  (%ensure-writable storage)
+  (field-cell-identity (storage-model storage) (storage-field storage)
+                       (%offered-key storage key)))
 
 ;;; -------------------------------------------------------------------------
 ;;; Construction lifecycle and capacity declarations.
@@ -717,13 +616,18 @@ runs BODY zero times."
 (defgeneric %storage-handle-valid-p (storage handle))
 (defgeneric %initialize-storage (storage))
 
+(defun %initial-cell-value (storage key)
+  (%ensure-logical-value storage key (metadata-default-value storage key)))
+
 (defmethod %storage-bytes ((storage packed-bit-storage))
   (ceiling (storage-capacity storage) 8))
 (defmethod %storage-representation ((storage packed-bit-storage)) :packed-bit-vector)
 (defmethod %storage-handle-valid-p ((storage packed-bit-storage) handle)
   (typep handle 'simple-bit-vector))
 (defmethod %initialize-storage ((storage packed-bit-storage))
-  (fill (storage-vector storage) 0))
+  (dotimes (index (storage-capacity storage))
+    (setf (sbit (storage-vector storage) index)
+          (%initial-cell-value storage (%canonical-key storage index)))))
 
 (defmethod %storage-bytes ((storage scalar-bit-storage))
   (* (storage-capacity storage) 8))
@@ -731,7 +635,9 @@ runs BODY zero times."
 (defmethod %storage-handle-valid-p ((storage scalar-bit-storage) handle)
   (typep handle 'simple-vector))
 (defmethod %initialize-storage ((storage scalar-bit-storage))
-  (fill (storage-vector storage) 0))
+  (dotimes (index (storage-capacity storage))
+    (setf (aref (storage-vector storage) index)
+          (%initial-cell-value storage (%canonical-key storage index)))))
 
 (defmethod %storage-bytes ((storage side-forwarding))
   (* (storage-capacity storage) 8))
@@ -739,15 +645,19 @@ runs BODY zero times."
 (defmethod %storage-handle-valid-p ((storage side-forwarding) handle)
   (typep handle 'simple-vector))
 (defmethod %initialize-storage ((storage side-forwarding))
-  (fill (storage-vector storage) nil))
+  (dotimes (index (storage-capacity storage))
+    (setf (aref (storage-vector storage) index)
+          (%initial-cell-value storage (%canonical-key storage index)))))
 
 (defmethod %storage-bytes ((storage offered-bit-storage))
   (declare (ignore storage)) 0)
 (defmethod %initialize-storage ((storage offered-bit-storage))
   (dotimes (i (storage-capacity storage))
-    (%field-write storage (%canonical-key storage i) 0)))
+    (let ((key (%canonical-key storage i)))
+      (%field-write storage key (%initial-cell-value storage key)))))
 (defmethod %initialize-storage ((storage enumerated-offered-bit-storage))
-  (dolist (key (%offered-keys storage)) (%field-write storage key 0)))
+  (dolist (key (%offered-keys storage))
+    (%field-write storage key (%initial-cell-value storage key))))
 
 (defun %make-resource-contribution* (storage)
   (make-resource-contribution storage storage
@@ -795,6 +705,13 @@ runs BODY zero times."
 
 (defun %validate-field-description (storage)
   (when (and (storage-model storage) (storage-field storage))
+    (let ((model (storage-model storage))
+          (field (storage-field storage))
+          (key (make-instance '%metadata-admission-key)))
+      (%require-metadata-primary storage 'field-read (list model field key))
+      (%require-metadata-primary storage 'field-write (list model field key nil))
+      (%require-metadata-primary storage 'field-cas (list model field key nil nil))
+      (%require-metadata-primary storage 'field-cell-identity (list model field key)))
     (multiple-value-bind (identity width legal operations orders object-kinds overlaps copy-behavior checkpoint)
         (describe-metadata-field-offer (storage-model storage) (storage-field storage))
       (declare (ignore object-kinds overlaps))
@@ -803,18 +720,23 @@ runs BODY zero times."
   storage)
 
 (defun %validate-logical-role (storage)
-  (when (and (metadata-initialized-p storage)
-             (plusp (storage-capacity storage)))
-    (let ((key (%canonical-key storage 0)))
-      (handler-case
-          (let ((default (metadata-default-value storage key)))
-            (unless (metadata-value-valid-p storage key default)
-              (error 'metadata-invalid :metadata storage
-                     :fact :default-value-rejected))
-            (metadata-value-equal-p storage key default default))
-        (metadata-operation-error (condition)
-          (error 'metadata-invalid :metadata storage
-                 :fact (list :abstract-logical-role condition))))))
+  (when (metadata-initialized-p storage)
+    ;; These built-in stores own a finite dense domain. Check every canonical
+    ;; cell; the first address is not evidence for key-dependent logical methods.
+    (dotimes (index (storage-capacity storage))
+      (let ((key (%canonical-key storage index)))
+        (handler-case
+            (let ((default (metadata-default-value storage key)))
+              (unless (metadata-value-valid-p storage key default)
+                (error 'metadata-invalid :metadata storage
+                       :fact :default-value-rejected))
+              (metadata-value-equal-p storage key default default)
+              (unless (metadata-value-valid-p storage key (metadata-ref storage key))
+                (error 'metadata-invalid :metadata storage :key key
+                       :fact :stored-value-rejected)))
+          (metadata-operation-error (condition)
+            (error 'metadata-invalid :metadata storage
+                   :fact (list :abstract-logical-role condition)))))))
   storage)
 
 (defmethod validate-component :after ((storage metadata-storage) configuration)
@@ -842,17 +764,4 @@ runs BODY zero times."
   ;; Reject a concrete storage whose logical role has no concrete default /
   ;; validity / equality methods before publication.
   (%validate-logical-role storage)
-  t)
-
-(defmethod validate-component :after ((m metadata) configuration)
-  (declare (ignore configuration))
-  ;; Protocol validators reject abstract-only components.  Storage classes
-  ;; above establish concrete whole-domain coverage; this role check catches
-  ;; an accidental bare role instance before publication.
-  (when (and (not (typep m 'metadata-storage))
-             (or (typep m 'bit-metadata)
-                 (typep m 'range-metadata)
-                 (typep m 'transferable-metadata)
-                 (typep m 'atomic-metadata)))
-    (error 'metadata-invalid :metadata m :fact :role-without-storage))
   t)

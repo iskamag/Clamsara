@@ -85,6 +85,8 @@
 
 (defun %host-field-cell (model field key)
   (%host-bound-model model)
+  (unless (%simulator-layout-active-p (host-model-layout model))
+    (host-reject :released-layout))
   (%host-field model field)
   (let* ((address (if (valid-reference-p model key)
                       (reference-address model (normalize-reference model key))
@@ -106,6 +108,10 @@
   (let ((index (%host-field-cell model field key)))
     (if (logbitp (host-metadata-field-bit field)
                  (aref (host-model-header-bits model) index)) 1 0)))
+
+(defmethod field-cell-identity ((model host-object-model) field key)
+  (let ((index (%host-field-cell model field key)))
+    (values (host-model-header-bits model) (host-metadata-field-bit field) index)))
 
 (defmethod field-write ((model host-object-model) field key value)
   (%host-field-value value)

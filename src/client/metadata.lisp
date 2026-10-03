@@ -12,6 +12,7 @@
 (defgeneric field-read (model field object-or-reference))
 (defgeneric field-write (model field object-or-reference value))
 (defgeneric field-cas (model field object-or-reference old new))
+(defgeneric field-cell-identity (model field object-or-reference))
 
 ;;; Logical metadata is independent of the supplied storage classes.
 (defgeneric metadata-bounds (metadata))
@@ -31,6 +32,7 @@
 (defgeneric metadata-transfer
     (source source-key destination destination-key)
   (:argument-precedence-order destination destination-key source source-key))
+(defgeneric metadata-cell-identity (metadata key))
 
 (defgeneric marks-retire (marks))
 (defgeneric marks-active-p (marks key))

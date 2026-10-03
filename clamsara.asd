@@ -41,9 +41,14 @@
                 :components ((:file "records") (:file "graph")
                              (:file "validation") (:file "layout") (:file "build")))))
 
-(asdf:defsystem :clamsara/metadata
+(asdf:defsystem :clamsara/metadata/protocol
   :version "0.1.0"
   :depends-on (:clamsara/construction/protocol)
+  :components ((:file "src/metadata/protocol")))
+
+(asdf:defsystem :clamsara/metadata
+  :version "0.1.0"
+  :depends-on (:clamsara/metadata/protocol)
   :components ((:file "src/metadata/metadata")))
 
 (asdf:defsystem :clamsara/host-base
@@ -164,6 +169,8 @@
                              (asdf:test-op :clamsara/runtime/test)
                              (asdf:test-op :clamsara/runtime/lifecycle/test)
                              (asdf:test-op :clamsara/metadata/ordinal/test)
+                             (asdf:test-op :clamsara/metadata/protocol/test)
+                             (asdf:test-op :clamsara/metadata/protocol/construction/test)
                              (asdf:test-op :clamsara/runtime/participants/test)
                              (asdf:test-op :clamsara/runtime/reference-identity/test)
                              (asdf:test-op :clamsara/word-model/test)
@@ -280,6 +287,26 @@
                       :clamsara.runtime.reference-identity.test
                       :run-reference-identity-tests)
                (error "Reference-identity tests failed"))))
+
+(asdf:defsystem :clamsara/metadata/protocol/test
+  :version "0.1.0"
+  :depends-on (:clamsara/metadata/protocol)
+  :components ((:file "test/metadata/protocol"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (unless (uiop:symbol-call :clamsara.metadata.protocol.test
+                                      :run-metadata-protocol-tests)
+               (error "Metadata protocol tests failed"))))
+
+(asdf:defsystem :clamsara/metadata/protocol/construction/test
+  :version "0.1.0"
+  :depends-on (:clamsara :clamsara/metadata/protocol/test)
+  :components ((:file "test/metadata/protocol-construction"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (unless (uiop:symbol-call :clamsara.metadata.protocol.construction.test
+                                      :run-metadata-protocol-construction-tests)
+               (error "Metadata protocol construction tests failed"))))
 
 (asdf:defsystem :clamsara/metadata/ordinal/test
   :version "0.1.0"

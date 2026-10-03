@@ -71,6 +71,11 @@
    #:run-canonical-gabriel-tests
    #:make-metadata-domain
    #:metadata-domain
+   #:dense-metadata-storage
+   #:packed-bit-storage
+   #:scalar-bit-storage
+   #:offered-bit-storage
+   #:enumerated-offered-bit-storage
    #:ordinal-bit-storage
    #:ordinal-side-marks
    #:make-ordinal-side-marks
@@ -232,6 +237,7 @@
    #:fatal-diagnostic
    #:fence
    #:field-cas
+   #:field-cell-identity
    #:field-read
    #:field-write
    #:finish-movement-participant
@@ -286,6 +292,7 @@
    #:metadata
    #:metadata-bounds
    #:metadata-cas
+   #:metadata-cell-identity
    #:metadata-clear-bit
    #:metadata-default-value
    #:metadata-fold

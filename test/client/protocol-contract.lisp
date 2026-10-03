@@ -79,6 +79,8 @@
     (field-read (model field object-or-reference))
     (field-write (model field object-or-reference value))
     (field-cas (model field object-or-reference old new))
+    (field-cell-identity (model field object-or-reference))
+    (metadata-cell-identity (metadata key))
     (register-root-provider (root-client provider-id capacity provider))
     (map-provider-roots (provider function))
     (provider-root-kind (location))

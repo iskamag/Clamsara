@@ -11,6 +11,8 @@
           nil nil :preserve :preserve))
 (defmethod field-read ((model metadata-test-model) field key)
   (gethash (list field key) (slot-value model 'values) 0))
+(defmethod field-cell-identity ((model metadata-test-model) field key)
+  (values (slot-value model 'values) field key))
 (defmethod field-write ((model metadata-test-model) field key value)
   (setf (gethash (list field key) (slot-value model 'values)) value))
 (defmethod field-cas ((model metadata-test-model) field key old new)

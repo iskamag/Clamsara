@@ -15,7 +15,8 @@
   (asdf:load-system :clamsara/quality/generational/test :force :all)
   (asdf:load-system :clamsara/metadata/ordinal/test :force t)
   (asdf:load-system :clamsara/word-model/test :force t)
-  (asdf:load-system :clamsara/runtime/conditionals/test :force t))
+  (asdf:load-system :clamsara/runtime/conditionals/test :force t)
+  (asdf:load-system :clamsara/quality/root-read/test :force t))
 
 (defvar *allocation-probe-positive-control* nil)
 (defun allocation-probe-positive-control ()
@@ -96,3 +97,5 @@
 
 (dolist (owner '(:host :word))
   (clamsara.runtime.conditionals.test::run-conditional-allocation-rounds owner))
+
+(clamsara.quality.barrier-history::run-root-read-allocation-rounds)

@@ -193,7 +193,7 @@
 (defun event-for (operation)
   (ecase operation
     (:match :cas) (:mismatch :read) (:read :read)
-    (:store :store) (:root-store :root-store)))
+    (:store :store) (:root-store :root-store) (:root-read :root-read)))
 (defun clear-actions ()
   (dolist (r *rules*) (setf (rule-action r) nil (rule-phase r) nil)))
 (defun reset-observer ()
@@ -220,9 +220,14 @@
 (defun invoke (w source operation old new)
   (let ((*capture* t)
         (barrier (configuration-barrier (world-configuration w))))
-    (if (eq operation :root-store)
-        (root-provider-store (world-roots w) (world-context w) (world-root-token w)
-                             (simulator-root-location (world-root-provider w) 3) new)
+    (if (member operation '(:root-store :root-read))
+        (ecase operation
+          (:root-store
+           (root-provider-store (world-roots w) (world-context w) (world-root-token w)
+                                (simulator-root-location (world-root-provider w) 3) new))
+          (:root-read
+           (root-provider-read (world-roots w) (world-context w) (world-root-token w)
+                               (simulator-root-location (world-root-provider w) 3))))
         (let ((a nil) (b nil) (c nil) (found nil) (index 0))
           (map-reference-locations
            (world-model w) source
@@ -241,7 +246,7 @@
           (values a b c)))))
 (defun raw-slot (w source operation)
   ;; Oracle reads are outside the measured barrier and use a freshly mapped lease.
-  (if (eq operation :root-store)
+  (if (member operation '(:root-store :root-read))
       (read-world-root w 3)
       (let ((value nil) (index 0))
         (map-reference-locations
@@ -256,7 +261,7 @@
     (ecase operation
       (:match (check (and (eq a old) b (eq c :complete)) "Matched CAS result"))
       (:mismatch (check (and (eq a old) (null b) (eq c :complete)) "Mismatched CAS result"))
-      (:read (check (and (eq a old) (eq b :complete)) "Read result"))
+      ((:read :root-read) (check (and (eq a old) (eq b :complete)) "Read result"))
       ((:store :root-store) (check (and (eq a new) (eq b :stored)) "Store result"))))
   (check (= *raw-loads* 1) "Success raw-load count ~D" *raw-loads*)
   (check (= *raw-stores* (if (member operation '(:match :store :root-store)) 1 0))

@@ -413,11 +413,7 @@ by registration. Exhaustion rejects before publishing a record."
   ;; the active provider generation.  Runtime verifies the context-selected
   ;; root service and then uses the sole composed :ROOT-STORE exposure.
   (declare (ignore token))
-  (unless (and (eq client (%plan-root-client (%context-plan context)))
-               (eq (%context-configuration context)
-                   (%plan-configuration (%context-plan context)))
-               (eq (%context-state context) :bound))
-    (%runtime-reject :invalid-root-location))
+  (%validate-root-barrier-context client context)
   (%barrier-store-operation
    (configuration-barrier (%context-configuration context))
    context location reference :root-store))

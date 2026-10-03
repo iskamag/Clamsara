@@ -191,6 +191,7 @@
                              (asdf:test-op :clamsara/quality/driver-quiescence/test)
                              (asdf:test-op :clamsara/quality/stateful/test)
                              (asdf:test-op :clamsara/quality/barrier-history/test)
+                             (asdf:test-op :clamsara/quality/root-read/test)
                              (asdf:test-op :clamsara/quality/barrier-admission/test)
                              (asdf:test-op :clamsara/quality/allocation/test)
                              (asdf:test-op :clamsara/quality/kind-snapshots/test)
@@ -218,6 +219,15 @@
                           (uiop:symbol-call :clamsara.runtime.checkpoint.test
                                            :run-checkpoint-tests))
                (error "Collector checkpoint protocol failed"))))
+
+(asdf:defsystem :clamsara/quality/root-read/test
+  :version "0.1.0"
+  :depends-on (:clamsara/quality/barrier-history/test)
+  :components ((:file "test/quality/root-read"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (unless (uiop:symbol-call :clamsara.quality.barrier-history :run-root-read-tests)
+               (error "Guarded root reads failed"))))
 
 (asdf:defsystem :clamsara/quality/barrier-history/test
   :version "0.1.0"

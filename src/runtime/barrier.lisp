@@ -42,10 +42,9 @@
 
 (defun %barrier-event-driver-supported-p (event)
   "Which admitted barrier events this required sequential profile drives.
-:ROOT-READ is a declared event whose only driver, ROOT-PROVIDER-READ, belongs to
-the optional selective-exposure profile; admitting it here would compose a rule
-that never runs."
-  (member event '(:read :store :cas :root-store :bulk) :test #'eq))
+ROOT-PROVIDER-READ drives :ROOT-READ through the same admission/exposure path;
+the selected contributions, not that driver alone, establish exposure coverage."
+  (member event '(:read :store :cas :root-read :root-store :bulk) :test #'eq))
 
 (defun make-composed-barrier (ordered-actuals ordered-facts model)
   (unless (and (vectorp ordered-actuals) (vectorp ordered-facts)
@@ -241,7 +240,7 @@ that never runs."
     (dotimes (index (length owned))
       (when (aref owned index)
         (let* ((event (%barrier-operation-event barrier index operation))
-               (value (if (eq event :read) observed final))
+               (value (if (member event '(:read :root-read)) observed final))
                (actual (aref (%barrier-contributions barrier) index))
                (reservation (aref reservations index)))
           (if before-p
@@ -320,9 +319,11 @@ that never runs."
                                 (%barrier-model barrier) raw expected))
                (%check-barrier-still-open barrier context))
              (setf write-p (or matched-p (member operation '(:store :root-store))))
-             (when (member operation '(:read :cas))
+             (when (member operation '(:read :root-read :cas))
                (multiple-value-bind (value status)
-                   (%transform-barrier-path barrier context :read location raw raw)
+                   (%transform-barrier-path barrier context
+                                            (if (eq operation :root-read) :root-read :read)
+                                            location raw raw)
                  (when (eq status :retry) (retry))
                  (setf observed value)))
              (when write-p
@@ -342,7 +343,7 @@ that never runs."
              (%barrier-exposure-callbacks
               barrier context operation location raw observed final nil)
              (setf outcome :complete)
-             (values (if (member operation '(:read :cas)) observed final)
+             (values (if (member operation '(:read :root-read :cas)) observed final)
                      matched-p :complete)))
       (%finish-barrier-invocation barrier context outcome guard-owned-p))))
 
@@ -419,6 +420,27 @@ operation."
       (%execute-barrier-operation barrier context location :read nil nil)
     (declare (ignore matched-p))
     (values value status)))
+
+(defun %validate-root-barrier-context (client context)
+  (unless (and (typep context 'sequential-execution-context)
+               (typep (%context-plan context) 'sequential-runtime-plan)
+               (typep (%context-configuration context) '%configuration)
+               (eq client (%plan-root-client (%context-plan context)))
+               (eq (%context-configuration context)
+                   (%plan-configuration (%context-plan context)))
+               (eq (%context-state context) :bound))
+    (%runtime-reject :invalid-root-location))
+  (values))
+
+(defmethod root-provider-read ((client simulator-root-client) context token location)
+  (%with-provider-root-entry (client token location t)
+    (%validate-root-barrier-context client context)
+    (multiple-value-bind (value matched-p status)
+        (%execute-barrier-operation
+         (configuration-barrier (%context-configuration context))
+         context location :root-read nil nil)
+      (declare (ignore matched-p))
+      (values value status))))
 
 (defmethod barrier-compare-exchange
     ((barrier composed-barrier) (context sequential-execution-context)

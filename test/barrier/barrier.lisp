@@ -254,14 +254,13 @@
     t))
 
 (defun test-undeclared-driver-event-rejected ()
-  ;; :ROOT-READ is a declared event with no required-profile driver entry.
-  ;; Admitting it would compose a rule that never runs.
+  ;; Unsupported event admission cannot manufacture a driver entry.
   (let ((reason
           (handler-case
               (progn
                 (%barrier (make-instance 'test-barrier-model :value nil)
-                          (list (%make-contribution :root-read))
-                          (list (%facts '(:root-read) :observe)))
+                          (list (%make-contribution :unknown-read))
+                          (list (%facts '(:unknown-read) :observe)))
                 nil)
             (clamsara::runtime-rejection (condition)
               (clamsara::runtime-rejection-reason condition)))))

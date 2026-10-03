@@ -70,6 +70,8 @@
       (:unbound :already-unbound)
       (:bound
        (when (or (plusp (%context-finalizer-depth context))
+                 (and (%context-allocator context)
+                      (%allocator-last-valid-p (%context-allocator context)))
                  (%plan-admission-closed-p plan)
                  (not (eq (%context-barrier-state context) :idle))
                  (member (%plan-state plan)
@@ -118,31 +120,47 @@
          (allocator (%space-allocator space))
          (charged (%align-up bytes (%plan-packing-quantum plan))))
     (setf (%context-allocator context) allocator)
-    (multiple-value-bind (address success-p)
-        (allocate-raw allocator charged (%plan-packing-quantum plan) kind)
-      (unless success-p (return-from %attempt-object-allocation (values nil nil)))
-      (let ((start-set-p nil)
-            (reference nil))
-        (handler-case
-            (progn
-              (setf reference
-                    (initialize-object model address kind bytes descriptor))
-              (unless (and (valid-reference-p model reference)
-                           (= address (reference-address model reference)))
+    ;; A known pre-entry refusal owns no new effects. In particular, a nested
+    ;; busy request must not poison its enclosing successful reservation.
+    (%check-raw-allocation-barrier-boundary allocator)
+    (let ((settled-p nil))
+      (unwind-protect
+          (multiple-value-bind (address success-p)
+              (allocate-raw allocator charged (%plan-packing-quantum plan) kind)
+            (%require-ordinary-runtime-entry plan)
+            (unless success-p
+              (when (%allocator-last-valid-p allocator)
                 (%runtime-reject :fatal-invariant))
-              (metadata-set (%space-object-start-map space) address 1)
-              (setf start-set-p t)
-              ;; Other allocation metadata roles have zero/default state from
-              ;; space preparation.  The authoritative start publishes last.
-              (%commit-raw-allocation allocator)
-              (values reference t))
-          (error (condition)
-            (when start-set-p
-              (metadata-reset (%space-object-start-map space) address))
-            (when reference
-              (retire-object-representation model reference))
-            (%cancel-raw-allocation allocator)
-            (error condition)))))))
+              (setf settled-p t)
+              (return-from %attempt-object-allocation (values nil nil)))
+            (unless (%allocator-last-valid-p allocator)
+              (%runtime-reject :fatal-invariant))
+              (let ((reference
+                      (initialize-object model address kind bytes descriptor)))
+                (unless (and (valid-reference-p model reference)
+                             (= address (reference-address model reference)))
+                  (%runtime-reject :fatal-invariant))
+                ;; A nested callback may have closed admission and caught its
+                ;; own diagnostic. It cannot make this outer entry succeed.
+                (%require-ordinary-runtime-entry plan)
+                (metadata-set (%space-object-start-map space) address 1)
+                (unless (reference-value-valid-p model reference)
+                  (%runtime-reject :fatal-invariant))
+                (%require-ordinary-runtime-entry plan)
+                ;; Other allocation metadata roles have zero/default state
+                ;; from space preparation. The authoritative start is last.
+                (%commit-raw-allocation allocator)
+                (setf settled-p t)
+                (values reference t)))
+          (unless settled-p
+            ;; Callbacks may have effected reservation, initialization or publication
+            ;; before ERROR, THROW or another nonlocal exit. No returned
+            ;; receipt proves which effects happened. Keep the raw claim and
+            ;; all representations/facts; never guess rollback from locals
+            ;; assigned only after a callback returns. Preserve the original
+            ;; exit while closing every ordinary route.
+            (setf (%plan-state plan) :fatal)
+            (close-collector-admission plan :fatal-invariant))))))
 
 (defun %automatic-success-p (status outcome)
   (and (eq status :complete) (eq outcome :complete)))

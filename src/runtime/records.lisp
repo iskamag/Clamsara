@@ -50,6 +50,7 @@
     (:post-publication-failure . "Failure followed forwarding or commit publication")
     (:heap-exhausted . "No admitted allocation destination has capacity")
     (:collection-busy . "Another owner or retained cycle owns collection")
+    (:allocation-busy . "An unresolved raw reservation owns an affected allocator")
     (:unsupported-algorithm . "The requested algorithm is not bound")
     (:unsupported-cause . "The requested cause is not registered")
     (:foreign-result-record . "The result record belongs to another entry owner")

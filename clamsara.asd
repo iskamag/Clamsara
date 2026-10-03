@@ -245,6 +245,7 @@
                              (asdf:test-op :clamsara/quality/barrier-rejection/test)
                              (asdf:test-op :clamsara/quality/barrier-admission/test)
                              (asdf:test-op :clamsara/quality/allocation/test)
+                             (asdf:test-op :clamsara/quality/allocation-ownership/test)
                              (asdf:test-op :clamsara/quality/kind-snapshots/test)
                              (asdf:test-op :clamsara/quality/representation-capacity/test)
                              (asdf:test-op :clamsara/quality/reference-variants/test)
@@ -656,6 +657,16 @@
              (unless (uiop:symbol-call :clamsara.quality.allocation
                                       :run-allocation-admission-tests)
                (error "Allocation admission tests failed"))))
+
+(asdf:defsystem :clamsara/quality/allocation-ownership/test
+  :version "0.1.0"
+  :depends-on (:clamsara/quality/allocation/test)
+  :components ((:file "test/quality/allocation-ownership"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (unless (uiop:symbol-call :clamsara.quality.allocation-ownership
+                                      :run-allocation-ownership-tests)
+               (error "Allocation ownership tests failed"))))
 
 (asdf:defsystem :clamsara/quality/finalizers/test
   :version "0.1.0"

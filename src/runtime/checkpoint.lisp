@@ -20,6 +20,11 @@
 
 (defun %checkpoint-entry-idle-p (plan)
   (and (eql 0 (%plan-barrier-pin-count plan))
+       ;; :SETTLED carries the entire fixed profile, including allocator
+       ;; state. A raw receipt is an active owner even before a context has
+       ;; published an authoritative start. This is not a logical checkpoint
+       ;; mark or a requirement on future independently retained local views.
+       (%plan-raw-allocations-idle-p plan)
        (let ((context (%plan-contexts plan))
              (count (%plan-active-context-count plan)))
          (and (typep count 'fixnum) (<= 0 count)

@@ -20,6 +20,22 @@
       (%runtime-reject :invalid-collection-space-selection)))
   (values))
 
+(defun %plan-raw-allocations-idle-p (plan)
+  ;; Whole-profile retirement/capture owns every configured allocator.
+  (loop for space in (%plan-spaces plan)
+        always (not (%allocator-last-valid-p (%space-allocator space)))))
+
+(defgeneric %require-plan-allocation-admission (plan cycle scope))
+(defmethod %require-plan-allocation-admission
+    ((plan sequential-runtime-plan) cycle scope)
+  (declare (ignore plan scope))
+  ;; The default owns only the selected spaces. Compositions also admit any
+  ;; unselected allocator whose state their actual preparation/commit changes.
+  (loop for space across (%cycle-spaces cycle) while space do
+    (when (%allocator-last-valid-p (%space-allocator space))
+      (%runtime-reject :allocation-busy)))
+  (values))
+
 (defun %require-cycle-reuse (cycle)
   ;; A new operation cannot erase ownership left by the preceding one.
   (when (or (%cycle-retained-p cycle)
@@ -732,6 +748,8 @@
                ;; The callback may revoke admission. The existing guard checks
                ;; the state still owned here, coordinator admission and pins.
                (%require-ordinary-runtime-entry plan :admitting)
+               (%require-plan-allocation-admission plan cycle scope)
+               (%require-ordinary-runtime-entry plan :admitting)
                (%begin-cycle cycle configuration scope cause selected)
                (setf (%plan-state plan) :collecting begun-p t)
                (multiple-value-bind (status reason) (%execute-cycle cycle)
@@ -771,6 +789,9 @@
     (when (eq :open (%plan-state plan)) (%require-ordinary-runtime-entry plan))
     (when (plusp (%plan-active-context-count plan))
       (%runtime-reject :active-mutator-contexts))
+    (when (and (eq :open (%plan-state plan))
+               (not (%plan-raw-allocations-idle-p plan)))
+      (%runtime-reject :allocation-busy))
     (when (and (eq (%plan-state plan) :open)
                (%configuration-has-allocated-objects-p plan))
       (%runtime-reject :reachable-objects-not-discharged))

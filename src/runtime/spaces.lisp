@@ -160,6 +160,10 @@
           (%runtime-reject :collection-busy))
         (when (plusp (%plan-barrier-pin-count plan))
           (%runtime-reject :barrier-busy)))))
+  ;; A successful reservation owns the sole rollback receipt until its owner
+  ;; commits or cancels it. Even an exhausted nested request must not erase it.
+  (when (%allocator-last-valid-p allocator)
+    (%runtime-reject :allocation-busy))
   (values))
 
 (defmethod allocate-raw ((allocator bump-runtime-allocator) bytes alignment kind)

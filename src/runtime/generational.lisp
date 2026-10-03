@@ -417,6 +417,16 @@ rather than clearing the range (collectors.tex, MarkSweep mark epoch)."
     (and (<= 0 index) (< index (length (%gen-promotion-addresses plan)))
          index)))
 
+(defmethod %require-plan-allocation-admission ((plan generational-plan) cycle scope)
+  (call-next-method)
+  ;; Minor collection does not trace mature as a selected space, but its
+  ;; promotion provider replaces mature allocator state at commit. Its
+  ;; existing unpublished raw claim must settle before that owner is prepared.
+  (when (and (eq scope :minor)
+             (%allocator-last-valid-p (%space-allocator (%gen-mature plan))))
+    (%runtime-reject :allocation-busy))
+  (values))
+
 (defun %gen-reserve-nursery-start (plan address)
   (when (%gen-reservation-failure plan) (return-from %gen-reserve-nursery-start))
   (let* ((source (%gen-active-nursery plan))
@@ -439,7 +449,11 @@ rather than clearing the range (collectors.tex, MarkSweep mark epoch)."
         (return-from %gen-reserve-nursery-start))
       (setf (aref (%gen-promotion-addresses plan) cell) destination
             (aref (%gen-promotion-present plan) cell) 1
-            (%gen-promotion-count plan) (1+ (%gen-promotion-count plan)))))
+            (%gen-promotion-count plan) (1+ (%gen-promotion-count plan)))
+      ;; The address is now owned by the bounded plan journal. The shadow
+      ;; allocator is rolled back as a whole on preflight cancellation; its
+      ;; per-call raw receipt must settle before reserving the next address.
+      (%commit-raw-allocation (%space-promotion-allocator (%gen-mature plan)))))
   (values))
 
 (defun %gen-snapshot-mature-start (plan address)

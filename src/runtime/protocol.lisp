@@ -44,6 +44,7 @@
 (defgeneric barrier-contribution-cancel (contribution reservation))
 
 ;;; Space lifecycle, movement repair, and tracing.
+(defgeneric %plan-collection-space-p (plan scope space))
 (defgeneric prepare-space (space cycle))
 (defgeneric trace-reference (trace-context reference))
 (defgeneric trace-object (space trace-context start))

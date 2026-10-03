@@ -284,9 +284,37 @@
           (or (eq (%cycle-phase cycle) :preparing) (%cycle-retained-reason cycle))))
     (otherwise nil)))
 
+(defun %checkpoint-cycle-spaces-valid-p (plan cycle)
+  ;; Validate carried references without consulting the live selection owner.
+  (let ((selected (%cycle-spaces cycle))
+        (remaining (%plan-spaces plan))
+        (ended-p nil))
+    (and (%checkpoint-vector-p selected (length remaining))
+         (loop for space across selected always
+           (if (null space)
+               (progn (setf ended-p t) t)
+               (and (not ended-p)
+                    (progn
+                      (loop while (and remaining (not (eq space (car remaining))))
+                            do (setf remaining (cdr remaining)))
+                      (when remaining
+                        (setf remaining (cdr remaining)) t))))))))
+
+(defun %checkpoint-trace-states-valid-p (trace)
+  ;; Old generations are inert scratch. A future generation is not: it could
+  ;; become a false :seen claim after recovery advances the trace generation.
+  (and (%checkpoint-natural-p (%trace-generation trace)
+                              (%trace-maximum-generation trace))
+       (loop for encoded across (%trace-states trace) always
+         (or (null encoded)
+             (and (typep encoded '(integer 1 #.most-positive-fixnum))
+                  (<= 1 (floor encoded 4) (%trace-generation trace))
+                  (not (zerop (mod encoded 4))))))))
+
 (defun %checkpoint-cycle-idle-p (plan)
   (let* ((cycle (%plan-cycle plan)) (trace (%cycle-trace cycle)))
     (and (eq (%cycle-plan cycle) plan) (%checkpoint-cycle-history-phase-p cycle)
+         (%checkpoint-cycle-spaces-valid-p plan cycle)
          (null (%plan-retained-cycle plan))
          (not (%cycle-retained-p cycle)) (null (%cycle-stop-token cycle)) (null (%cycle-coverage cycle))
          (zerop (%plan-barrier-pin-count plan))
@@ -298,6 +326,7 @@
          (%checkpoint-vector-p (%trace-source-spaces trace) (%trace-capacity trace))
          (%checkpoint-vector-p (%trace-source-addresses trace) (%trace-capacity trace))
          (%checkpoint-vector-p (%trace-states trace) (%trace-capacity trace))
+         (%checkpoint-trace-states-valid-p trace)
          (%checkpoint-vector-p (%trace-work-spaces trace) (%trace-capacity trace))
          (%checkpoint-vector-p (%trace-work-addresses trace) (%trace-capacity trace))
          (%checkpoint-natural-p (%cycle-movement-count cycle) (%trace-capacity trace))
@@ -309,7 +338,6 @@
          (%checkpoint-vector-p (%cycle-movement-new cycle) (%trace-capacity trace))
          (%checkpoint-vector-p (%cycle-death-spaces cycle) (%trace-capacity trace))
          (%checkpoint-vector-p (%cycle-death-starts cycle) (%trace-capacity trace))
-         (%checkpoint-natural-p (%trace-generation trace))
          (<= 0 (%trace-take-index trace) (%trace-committed-count trace)
              (%trace-reserved-count trace) (%trace-capacity trace))
          ;; A failed precommit attempt leaves inactive scratch reset by Begin

@@ -14,24 +14,37 @@
   (and (eq (%cycle-scope cycle) :all)
        (%plan-trusts-space-in-cycle-p (%cycle-plan cycle) space)))
 
+(defun %trace-maximum-generation (context)
+  (min (floor (floor (- most-positive-fixnum 2) 2) (%trace-capacity context))
+       (floor most-positive-fixnum 4)))
+
+(defun %require-next-trace-generation (context)
+  (when (>= (%trace-generation context) (%trace-maximum-generation context))
+    (%runtime-reject :generation-exhausted))
+  (values))
+
+(defun %trace-cell-state (context index)
+  (let ((encoded (aref (%trace-states context) index)))
+    (cond ((null encoded) nil)
+          ((not (typep encoded '(integer 0 #.most-positive-fixnum))) :invalid)
+          ((/= (floor encoded 4) (%trace-generation context)) nil)
+          (t (case (mod encoded 4)
+               (1 :claimed) (2 :committed) (3 :abandoned) (otherwise :invalid))))))
+
+(defun (setf %trace-cell-state) (state context index)
+  (setf (aref (%trace-states context) index)
+        (+ (* 4 (%trace-generation context))
+           (ecase state (:claimed 1) (:committed 2) (:abandoned 3))))
+  state)
+
 (defun %reset-trace-context (context scope)
-  (let* ((capacity (%trace-capacity context))
-         (maximum-generation
-           (floor (floor (- most-positive-fixnum 2) 2) capacity)))
-    (when (>= (%trace-generation context) maximum-generation)
-      (%runtime-reject :generation-exhausted))
-    (incf (%trace-generation context)))
-  (setf (%trace-scope context) scope
-        (%trace-reserved-count context) 0
-        (%trace-committed-count context) 0
-        (%trace-take-index context) 0
-        (%trace-active-index context) nil
-        (%trace-failed-reason context) nil)
-  (fill (%trace-source-spaces context) nil)
-  (fill (%trace-source-addresses context) nil)
-  (fill (%trace-states context) nil)
-  (fill (%trace-work-spaces context) nil)
-  (fill (%trace-work-addresses context) nil)
+  (%require-next-trace-generation context)
+  (incf (%trace-generation context))
+  ;; The source state carries its generation. Work is a count-bounded prefix.
+  ;; Old addresses and plan-owned space references need no capacity-wide wipe.
+  (setf (%trace-scope context) scope (%trace-reserved-count context) 0
+        (%trace-committed-count context) 0 (%trace-take-index context) 0
+        (%trace-active-index context) nil (%trace-failed-reason context) nil)
   context)
 
 (defmethod begin-trace-context ((cycle sequential-cycle) scope work-capacity)
@@ -46,7 +59,9 @@
     (%reset-trace-context context scope)))
 
 (defmethod trace-scope-contains-p ((context sequential-trace-context) space start)
-  (%space-in-cycle-scope-p space (trace-context-cycle context) start))
+  (let ((cycle (trace-context-cycle context)))
+    (and (%cycle-space-selected-p cycle space)
+         (%space-in-cycle-scope-p space cycle start))))
 
 (defun %trace-direct-index (context space address)
   (let* ((cycle (trace-context-cycle context))
@@ -86,10 +101,10 @@
   (let* ((address (%trace-source-address context start))
          (index (%trace-direct-index context space address)))
     (when (and index
-               (aref (%trace-states context) index)
+               (%trace-cell-state context index)
                (eq space (aref (%trace-source-spaces context) index))
                (eql address (aref (%trace-source-addresses context) index))
-               (not (eq :abandoned (aref (%trace-states context) index))))
+               (not (eq :abandoned (%trace-cell-state context index))))
       index)))
 
 (defun %make-trace-capability (context index kind)
@@ -108,7 +123,7 @@
       (when (and (= kind expected-kind)
                  (= generation (%trace-generation context))
                  (< index capacity)
-                 (eq :claimed (aref (%trace-states context) index)))
+                 (eq :claimed (%trace-cell-state context index)))
         index))))
 
 (defmethod trace-claim-object ((context sequential-trace-context) space start)
@@ -119,7 +134,7 @@
     (unless direct-index
       (trace-fail context :fatal-invariant)
       (return-from trace-claim-object (values :failed nil nil)))
-    (let ((state (aref (%trace-states context) direct-index)))
+    (let ((state (%trace-cell-state context direct-index)))
       (when state
         (unless (and (eq space (aref (%trace-source-spaces context) direct-index))
                      (eql address
@@ -140,7 +155,7 @@
         (return-from trace-claim-object (values :failed nil nil)))
       (setf (aref (%trace-source-spaces context) direct-index) space
             (aref (%trace-source-addresses context) direct-index) address
-            (aref (%trace-states context) direct-index) :claimed)
+            (%trace-cell-state context direct-index) :claimed)
       (incf (%trace-reserved-count context))
       (values :first
               (%make-trace-capability context direct-index 0)
@@ -149,7 +164,7 @@
 (defmethod trace-await-claim ((context sequential-trace-context) space start)
   (let ((index (%trace-source-index context space start)))
     (cond ((null index) :failed)
-          ((eq :committed (aref (%trace-states context) index)) :complete)
+          ((eq :committed (%trace-cell-state context index)) :complete)
           (t :failed))))
 
 (defmethod trace-commit-object ((context sequential-trace-context)
@@ -169,7 +184,7 @@
       (setf (aref (%trace-work-spaces context) work-index) work-space
             (aref (%trace-work-addresses context) work-index)
             (%trace-source-address context work-start)
-            (aref (%trace-states context) claim-index) :committed)
+            (%trace-cell-state context claim-index) :committed)
       (incf (%trace-committed-count context))
       (%cycle-counter-incf (trace-context-cycle context) :objects-discovered)
       :complete)))
@@ -179,7 +194,7 @@
   (let ((claim-index (%decode-trace-capability context claim 0))
         (reservation-index (%decode-trace-capability context reservation 1)))
     (if (and claim-index reservation-index (= claim-index reservation-index))
-        (setf (aref (%trace-states context) claim-index) :abandoned)
+        (setf (%trace-cell-state context claim-index) :abandoned)
         (setf reason :fatal-invariant)))
   (trace-fail context reason)
   (values))

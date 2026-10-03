@@ -390,6 +390,13 @@ rather than clearing the range (collectors.tex, MarkSweep mark epoch)."
   (declare (ignore plan))
   (member scope '(:minor :all) :test #'eq))
 
+(defmethod %plan-collection-space-p ((plan generational-plan) scope space)
+  ;; Mature promotion has its separate provider lifecycle during a minor.
+  (or (eq scope :all)
+      (and (eq scope :minor)
+           (or (eq space (%gen-nursery-from plan))
+               (eq space (%gen-nursery-to plan))))))
+
 (defun %gen-active-nursery (plan)
   (let ((from (%gen-nursery-from plan)) (to (%gen-nursery-to plan)))
     (cond ((eq (%copying-role from) :allocation) from)
@@ -491,11 +498,7 @@ rather than clearing the range (collectors.tex, MarkSweep mark epoch)."
   (values :complete nil))
 
 (defmethod %prepare-cycle-spaces ((plan generational-plan) cycle)
-  (if (eq (%cycle-scope cycle) :all)
-      (dolist (space (%plan-spaces plan)) (prepare-space space cycle))
-      (progn
-        (prepare-space (%gen-nursery-from plan) cycle)
-        (prepare-space (%gen-nursery-to plan) cycle)))
+  (call-next-method)
   ;; Cards set by writers since the last cycle remain set for this cycle's scan;
   ;; a card clears only after the scan completes (see %finish-plan-reclamation).
   (unless (%gen-card-active-p plan)
@@ -629,11 +632,10 @@ rather than clearing the range (collectors.tex, MarkSweep mark epoch)."
 ;;; Reclamation and closed publication.
 
 (defun %gen-cancel-ready (plan cycle spaces participants)
-  (dotimes (index participants)
-    (cancel-movement-participant
-     (nth index (%plan-movement-participants plan)) cycle))
+  (loop for participant in (%plan-movement-participants plan)
+        repeat participants do (cancel-movement-participant participant cycle))
   (dotimes (index (min spaces 2))
-    (cancel-reclaim-space (nth index (%plan-spaces plan)) cycle))
+    (cancel-reclaim-space (aref (%cycle-spaces cycle) index) cycle))
   (when (eq (%cycle-scope cycle) :minor)
     (cancel-promotion-space (%gen-mature plan) cycle))
   (values))
@@ -646,14 +648,13 @@ rather than clearing the range (collectors.tex, MarkSweep mark epoch)."
       (return-from %prepare-plan-reclamation (values status reason))))
   (let ((ready-spaces 0)
         (ready-participants 0))
-    (dotimes (index 2)
-      (let ((space (nth index (%plan-spaces plan))))
-        (multiple-value-bind (status reason) (reclaim-space space cycle)
-          (unless (eq status :ready)
-            (%gen-cancel-ready plan cycle ready-spaces ready-participants)
-            (return-from %prepare-plan-reclamation
-              (values :failed (or reason :preflight-failed))))
-          (incf ready-spaces))))
+    (loop for space across (%cycle-spaces cycle) while space do
+      (multiple-value-bind (status reason) (reclaim-space space cycle)
+        (unless (eq status :ready)
+          (%gen-cancel-ready plan cycle ready-spaces ready-participants)
+          (return-from %prepare-plan-reclamation
+            (values :failed (or reason :preflight-failed))))
+        (incf ready-spaces)))
     (let ((mature (%gen-mature plan)))
       (multiple-value-bind (status reason)
           (reclaim-promotion-space mature cycle)
@@ -685,8 +686,8 @@ rather than clearing the range (collectors.tex, MarkSweep mark epoch)."
       (progn
         (dolist (participant (%plan-movement-participants plan))
           (finish-movement-participant participant cycle))
-        (finish-space (%gen-nursery-from plan) cycle)
-        (finish-space (%gen-nursery-to plan) cycle)
+        (loop for space across (%cycle-spaces cycle) while space do
+          (finish-space space cycle))
         (finish-promotion-space (%gen-mature plan) cycle)))
   (if (%gen-card-active-p plan)
       ;; A minor's scan is the complete rescan for every card it read, so the

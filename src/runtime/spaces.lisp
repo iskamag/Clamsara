@@ -302,9 +302,8 @@
   (%copying-partner space))
 
 (defmethod %space-in-cycle-scope-p ((space copying-space) cycle start)
-  (declare (ignore start))
-  (and (member (%cycle-scope cycle) '(:all :minor))
-       (eq (%copying-role space) :allocation)))
+  (declare (ignore cycle start))
+  (eq (%copying-role space) :allocation))
 
 (defmethod prepare-space ((space copying-space) cycle)
   (declare (ignore cycle))
@@ -587,9 +586,9 @@
   (append (call-next-method) (list (%space-marks space))))
 
 (defmethod %space-in-cycle-scope-p ((space marking-space) cycle start)
-  (declare (ignore space start))
-  ;; A nonmoving marking space is traced only under a full stop.
-  (eq (%cycle-scope cycle) :all))
+  ;; The trace owner already checked its frozen physical-space selection.
+  ;; Exact per-start policies may further narrow this judgment in a subclass.
+  (declare (ignore space cycle start)) t)
 
 (defmethod trace-object ((space marking-space)
                          (context sequential-trace-context) start)

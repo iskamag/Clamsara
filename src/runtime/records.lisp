@@ -42,6 +42,8 @@
   '((:complete . "Collection completed and published")
     (:preflight-failed . "A fallible preflight did not become ready")
     (:unsupported-scope . "The requested collection scope is not admitted")
+    (:invalid-collection-space-selection . "The admitted scope selected no spaces or returned a non-boolean")
+    (:generation-exhausted . "A nonwrapping runtime generation has no successor")
     (:capacity-exhausted . "A construction-bounded runtime capacity was exhausted")
     (:cancelled . "Collection was cancelled before publication")
     (:weak-storage-exhausted . "Conditional or finalizer staging capacity was exhausted")
@@ -106,6 +108,8 @@
 
 (defclass sequential-cycle ()
   ((plan :initarg :plan :reader %cycle-plan)
+   ;; Compact plan-ordered prefix, frozen before collection admission.
+   (spaces :initarg :spaces :reader %cycle-spaces)
    (configuration :initform nil :accessor %cycle-configuration)
    (scope :initform nil :accessor %cycle-scope)
    (algorithm :initform nil :accessor %cycle-algorithm)
@@ -186,10 +190,16 @@
    (conditional-match-p :initform nil :accessor %cycle-conditional-match-p)))
 
 
+(defun %cycle-space-selected-p (cycle space)
+  (loop for selected across (%cycle-spaces cycle)
+        while selected
+        when (eq selected space) return t
+        finally (return nil)))
+
 (defun %runtime-object-entry-count (trace-capacity conditional-capacity
-                                          finalizer-capacity)
+                                  finalizer-capacity space-count)
   (+ (* 10 trace-capacity) (* 8 conditional-capacity)
-     (* 5 finalizer-capacity)))
+     (* 5 finalizer-capacity) space-count))
 
 (defun %make-cycle (plan trace-capacity conditional-capacity finalizer-capacity
                     object-storage index-storage construction)
@@ -209,6 +219,7 @@
              (trace-work-addresses (objects trace-capacity))
              (cycle (make-instance
                      'sequential-cycle :plan plan :trace nil
+                     :spaces (objects (length (%plan-spaces plan)))
                      :movement-old (objects trace-capacity)
                      :movement-new (objects trace-capacity)
                      :death-spaces (objects trace-capacity)
@@ -295,6 +306,7 @@
         ;; one acquired vector without hiding their headers.
         (dolist (object
                   (list cycle (%cycle-trace cycle)
+                        (%cycle-spaces cycle)
                         trace-source-spaces trace-source-addresses trace-states
                         trace-work-spaces trace-work-addresses
                         (%cycle-movement-old cycle) (%cycle-movement-new cycle)
@@ -454,7 +466,8 @@ to the first space under a full (:ALL) scope."
   (let* ((objects (%runtime-object-entry-count
                    (%plan-trace-capacity plan)
                    (%plan-conditional-capacity plan)
-                   (%plan-finalizer-capacity plan)))
+                   (%plan-finalizer-capacity plan)
+                   (length (%plan-spaces plan))))
          (indices (length (%plan-counters plan)))
          ;; Capability records, displaced headers and the two callbacks are
          ;; ordinary construction allocations, but their bound is charged.
@@ -492,7 +505,8 @@ to the first space under a full (:ALL) scope."
     (let ((expected (%runtime-object-entry-count
                      (%plan-trace-capacity plan)
                      (%plan-conditional-capacity plan)
-                     (%plan-finalizer-capacity plan))))
+                     (%plan-finalizer-capacity plan)
+                     (length (%plan-spaces plan)))))
       (unless (and present-p (typep objects 'simple-vector)
                    (>= physical (+ 16 (* 8 expected)))
                    (>= auxiliary 16384)
@@ -664,12 +678,12 @@ its co-resident spaces and needs their sum."
       (%runtime-reject :unsupported-algorithm))
     plan))
 
-(defun %require-ordinary-runtime-entry (plan)
+(defun %require-ordinary-runtime-entry (plan &optional (owned-state :open))
   ;; Guard every ordinary route, not just subsequent barrier operations.
   (when (eq (%plan-state plan) :fatal)
     (%runtime-reject :fatal-invariant))
   (unless (and (not (%plan-admission-closed-p plan))
-               (eq (%plan-state plan) :open))
+               (eq (%plan-state plan) owned-state))
     (%runtime-reject :collection-busy))
   (when (and (%plan-coordinator plan)
              (not (collector-execution-admitted-p (%plan-coordinator plan) plan)))

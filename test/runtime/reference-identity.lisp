@@ -143,7 +143,8 @@
            (space (world-space world))
            (cycle (clamsara::%plan-cycle (world-plan world))))
       (set-world-root world 0 object)
-      (clamsara::%reset-cycle cycle (world-configuration world) :all
+      (clamsara::%select-cycle-spaces cycle :all)
+      (clamsara::%begin-cycle cycle (world-configuration world) :all
                               :explicit :semispace)
       (begin-trace-context cycle :all 128)
       (let* ((context (clamsara::%cycle-trace cycle))
@@ -338,7 +339,8 @@
     (let* ((object (allocate-node world 1))
            (cycle (clamsara::%plan-cycle (world-plan world))))
       (set-world-root world 0 object)
-      (clamsara::%reset-cycle cycle (world-configuration world) :all
+      (clamsara::%select-cycle-spaces cycle :all)
+      (clamsara::%begin-cycle cycle (world-configuration world) :all
                               :explicit :semispace)
       (let ((context (clamsara::%cycle-trace cycle))
             (space (world-space world)))

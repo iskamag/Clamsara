@@ -1,43 +1,79 @@
 ;;;; Full stopped sequential collection lifecycle, including conditionals.
 (in-package #:clamsara)
 
-(defun %reset-cycle (cycle configuration scope cause algorithm)
-  (setf (%cycle-configuration cycle) configuration
-        (%cycle-scope cycle) scope
-        (%cycle-cause cycle) cause
-        (%cycle-algorithm cycle) algorithm
-        (%cycle-phase cycle) :preparing
-        (%cycle-stop-token cycle) nil
-        (%cycle-coverage cycle) nil
-        (%cycle-forwarding-published-p cycle) nil
-        (%cycle-commit-started-p cycle) nil
-        (%cycle-retained-p cycle) nil
-        (%cycle-retained-reason cycle) nil
-        (%cycle-movement-count cycle) 0
-        (%cycle-death-count cycle) 0
-        (%cycle-retirement-count cycle) 0
-        (%cycle-current-retirement-space cycle) nil
-        (%conditional-count cycle) 0
-        (%finalizer-count cycle) 0
-        (%cycle-current-start cycle) nil
-        (%cycle-current-conditional-index cycle) 0
-        (%cycle-conditional-mode cycle) nil
+(defmethod %plan-collection-space-p ((plan sequential-runtime-plan) scope space)
+  (declare (ignore plan scope space)) t)
+
+(defun %select-cycle-spaces (cycle scope)
+  ;; Query the owner once per declared space. Later phases never reselect.
+  (let ((selected (%cycle-spaces cycle)) (count 0))
+    (fill selected nil)
+    (dolist (space (%plan-spaces (%cycle-plan cycle)))
+      (let ((answer (%plan-collection-space-p (%cycle-plan cycle) scope space)))
+        (unless (or (eq answer t) (null answer))
+          (fill selected nil)
+          (%runtime-reject :invalid-collection-space-selection))
+        (when answer
+          (setf (aref selected count) space)
+          (incf count))))
+    (when (zerop count)
+      (%runtime-reject :invalid-collection-space-selection)))
+  (values))
+
+(defun %require-cycle-reuse (cycle)
+  ;; A new operation cannot erase ownership left by the preceding one.
+  (when (or (%cycle-retained-p cycle)
+            (%plan-retained-cycle (%cycle-plan cycle))
+            (%cycle-stop-token cycle) (%cycle-coverage cycle))
+    (%runtime-reject :collection-busy))
+  (values))
+
+(defun %begin-reclamation-batch (cycle)
+  (fill (%cycle-movement-old cycle) nil :end (%cycle-movement-count cycle))
+  (fill (%cycle-movement-new cycle) nil :end (%cycle-movement-count cycle))
+  (fill (%cycle-death-spaces cycle) nil :end (%cycle-death-count cycle))
+  (fill (%cycle-death-starts cycle) nil :end (%cycle-death-count cycle))
+  (fill (%cycle-retirement-starts cycle) nil :end (%cycle-retirement-count cycle))
+  (setf (%cycle-movement-count cycle) 0 (%cycle-death-count cycle) 0
+        (%cycle-retirement-count cycle) 0 (%cycle-current-retirement-space cycle) nil)
+  (values))
+
+(defun %begin-conditional-batch (cycle)
+  ;; Only the preceding populated prefix holds descriptor payloads.
+  (let ((count (%conditional-count cycle)))
+    (fill (%conditional-source cycle) nil :end count)
+    (fill (%conditional-kind cycle) nil :end count)
+    (fill (%conditional-id cycle) nil :end count)
+    (fill (%conditional-original-key cycle) nil :end count)
+    (fill (%conditional-original-value cycle) nil :end count)
+    (fill (%conditional-new-key cycle) nil :end count)
+    (fill (%conditional-new-value cycle) nil :end count)
+    (fill (%conditional-clear-key-p cycle) nil :end count))
+  (setf (%conditional-count cycle) 0 (%cycle-current-start cycle) nil
+        (%cycle-current-conditional-index cycle) 0 (%cycle-conditional-mode cycle) nil
         (%cycle-conditional-match-p cycle) nil)
-  (fill (%cycle-counts cycle) 0)
-  (fill (%cycle-retirement-starts cycle) nil)
-  (fill (%conditional-source cycle) nil)
-  (fill (%conditional-kind cycle) nil)
-  (fill (%conditional-id cycle) nil)
-  (fill (%conditional-original-key cycle) nil)
-  (fill (%conditional-original-value cycle) nil)
-  (fill (%conditional-new-key cycle) nil)
-  (fill (%conditional-new-value cycle) nil)
-  (fill (%conditional-clear-key-p cycle) nil)
-  (fill (%finalizer-token cycle) nil)
-  (fill (%finalizer-original cycle) nil)
-  (fill (%finalizer-corrected cycle) nil)
-  (fill (%finalizer-candidate-p cycle) nil)
+  (values))
+
+(defun %begin-finalizer-batch (cycle)
+  (let ((count (%finalizer-count cycle)))
+    (fill (%finalizer-token cycle) nil :end count)
+    (fill (%finalizer-original cycle) nil :end count)
+    (fill (%finalizer-corrected cycle) nil :end count)
+    (fill (%finalizer-candidate-p cycle) nil :end count))
+  ;; Ordinals are sparse within the registry, not a stage-ordered prefix.
   (fill (%finalizer-index cycle) nil)
+  (setf (%finalizer-count cycle) 0)
+  (values))
+
+(defun %begin-cycle (cycle configuration scope cause algorithm)
+  (%require-cycle-reuse cycle)
+  (%begin-reclamation-batch cycle)
+  (setf (%cycle-configuration cycle) configuration
+        (%cycle-scope cycle) scope (%cycle-cause cycle) cause
+        (%cycle-algorithm cycle) algorithm (%cycle-phase cycle) :preparing
+        (%cycle-forwarding-published-p cycle) nil
+        (%cycle-commit-started-p cycle) nil (%cycle-retained-reason cycle) nil)
+  (fill (%cycle-counts cycle) 0)
   cycle)
 
 (defgeneric %plan-scope-supported-p (plan scope))
@@ -61,7 +97,8 @@
   (declare (ignore plan cycle))
   (values))
 (defmethod %prepare-cycle-spaces ((plan sequential-runtime-plan) cycle)
-  (dolist (space (%plan-spaces plan))
+  (declare (ignore plan))
+  (loop for space across (%cycle-spaces cycle) while space do
     (prepare-space space cycle))
   (values :complete nil))
 
@@ -174,7 +211,7 @@
 (defun %stage-finalizers-and-retain (cycle)
   ;; Enumeration fills the entire bounded vector before any dead candidate is
   ;; traced.  Thus exhaustion cannot select a partial finalizer batch.
-  (setf (%finalizer-count cycle) 0)
+  (%begin-finalizer-batch cycle)
   (map-finalizer-registrations (%plan-registry (%cycle-plan cycle))
                                (%cycle-finalizer-callback cycle))
   (when (%trace-failed-reason (%cycle-trace cycle))
@@ -354,7 +391,7 @@
   (values))
 
 (defun %stage-all-conditionals (cycle)
-  (setf (%conditional-count cycle) 0)
+  (%begin-conditional-batch cycle)
   (let ((initial (trace-discovery-count (%cycle-trace cycle))))
     (%map-plan-conditional-sources
      (%cycle-plan cycle) cycle (%cycle-stage-discovery-callback cycle))
@@ -453,18 +490,18 @@
     (values :complete nil)))
 
 (defun %cancel-ready (plan cycle ready-space-count ready-participant-count)
-  (dotimes (index ready-participant-count)
-    (cancel-movement-participant
-     (nth index (%plan-movement-participants plan)) cycle))
+  (loop for participant in (%plan-movement-participants plan)
+        repeat ready-participant-count do
+          (cancel-movement-participant participant cycle))
   (dotimes (index ready-space-count)
-    (cancel-reclaim-space (nth index (%plan-spaces plan)) cycle))
+    (cancel-reclaim-space (aref (%cycle-spaces cycle) index) cycle))
   (values))
 
 (defmethod %prepare-plan-reclamation
     ((plan sequential-runtime-plan) cycle)
   (let ((ready-spaces 0)
         (ready-participants 0))
-    (dolist (space (%plan-spaces plan))
+    (loop for space across (%cycle-spaces cycle) while space do
       (multiple-value-bind (status reason) (reclaim-space space cycle)
         (unless (eq status :ready)
           (%cancel-ready plan cycle ready-spaces ready-participants)
@@ -485,7 +522,7 @@
     ((plan sequential-runtime-plan) cycle)
   (dolist (participant (%plan-movement-participants plan))
     (finish-movement-participant participant cycle))
-  (dolist (space (%plan-spaces plan))
+  (loop for space across (%cycle-spaces cycle) while space do
     (finish-space space cycle))
   (values :complete nil))
 
@@ -683,10 +720,24 @@
       (%validate-collection-entry configuration scope cause record algorithm)
     ;; Admission changes private owner state only after every public rejection
     ;; above.  The caller record remains untouched until a terminal boundary.
-    (setf (%plan-state plan) :collecting)
-    (let ((cycle (%reset-cycle (%plan-cycle plan) configuration scope cause selected)))
-      (multiple-value-bind (status reason) (%execute-cycle cycle)
-        (%fill-result record cycle status reason)))))
+    (let ((cycle (%plan-cycle plan)))
+      (%require-cycle-reuse cycle)
+      (%require-next-trace-generation (%cycle-trace cycle))
+      ;; The owner query is a callback too. Guard reentry before invoking it.
+      (setf (%plan-state plan) :admitting)
+      (let ((begun-p nil))
+        (unwind-protect
+             (progn
+               (%select-cycle-spaces cycle scope)
+               ;; The callback may revoke admission. The existing guard checks
+               ;; the state still owned here, coordinator admission and pins.
+               (%require-ordinary-runtime-entry plan :admitting)
+               (%begin-cycle cycle configuration scope cause selected)
+               (setf (%plan-state plan) :collecting begun-p t)
+               (multiple-value-bind (status reason) (%execute-cycle cycle)
+                 (%fill-result record cycle status reason)))
+          (when (and (not begun-p) (eq (%plan-state plan) :admitting))
+            (setf (%plan-state plan) :open)))))))
 
 (defmethod automatic-collect (configuration scope cause)
   (let ((plan (%configuration-runtime-plan configuration)))

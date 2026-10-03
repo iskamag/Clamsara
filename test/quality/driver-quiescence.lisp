@@ -20,7 +20,8 @@
       (check (and (eq status :complete) (null reason))
              "Finished cycle's trace context was not quiescent: ~S/~S"
              status reason))
-    (check (not (find :claimed state))
+    (check (loop for index below (length state)
+                 never (eq :claimed (clamsara::%trace-cell-state context index)))
            "A trace claim survived into reclamation")))
 
 (defun run-driver-quiescence-tests ()

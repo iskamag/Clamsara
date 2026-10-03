@@ -105,6 +105,9 @@ that never runs."
     (%runtime-reject :fatal-invariant))
   (unless (eq (%plan-state (%context-plan context)) :open)
     (%runtime-reject :collection-busy))
+  (let* ((plan (%context-plan context)) (coordinator (%plan-coordinator plan)))
+    (when (and coordinator (not (collector-execution-admitted-p coordinator plan)))
+      (%runtime-reject :collection-busy)))
   (values))
 
 (defun %barrier-raw-load (barrier location operation)

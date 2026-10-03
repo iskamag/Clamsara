@@ -150,6 +150,16 @@
    #:barrier-bulk-store
    #:barrier-store
    #:begin-collector-checkpoint
+   #:activate-collector-checkpoint
+   #:checkpoint-actor-gated-p
+   #:checkpoint-actors-admitted-p
+   #:collector-execution-admitted-p
+   #:retain-checkpoint-actor-coverage
+   #:release-checkpoint-actor-coverage
+   #:object-model-checkpoint-supported-p
+   #:object-model-checkpoint-valid-p
+   #:object-model-checkpoint-root-valid-p
+   #:configuration-layout
    #:begin-trace-context
    #:bind-mutator
    #:bind-object-model

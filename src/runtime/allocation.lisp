@@ -22,6 +22,8 @@
     (unless route (%runtime-reject :invalid-kind))
     (when (= (%plan-next-context-generation plan) most-positive-fixnum)
       (%runtime-reject :generation-exhausted))
+    (when (= (%plan-active-context-count plan) most-positive-fixnum)
+      (%runtime-reject :insufficient-reserve))
     (let* ((barrier (configuration-barrier configuration))
            (barrier-count (length (%barrier-contributions barrier)))
            (space (%route-space plan route))
@@ -38,8 +40,25 @@
               :barrier-reserved-p
               (make-array barrier-count :initial-element nil))))
       ;; Publication follows complete context provisioning.
+      (setf (%context-next context) (%plan-contexts plan)
+            (%plan-contexts plan) context)
       (incf (%plan-active-context-count plan))
       context)))
+
+(defun %unlink-plan-context (plan context)
+  (let ((current (%plan-contexts plan)) (previous nil))
+    (dotimes (unused (%plan-active-context-count plan))
+      (declare (ignorable unused))
+      (unless (typep current 'sequential-execution-context)
+        (%runtime-reject :fatal-invariant))
+      (when (eq current context)
+        (if previous
+            (setf (%context-next previous) (%context-next current))
+            (setf (%plan-contexts plan) (%context-next current)))
+        (setf (%context-next current) nil)
+        (return-from %unlink-plan-context (values)))
+      (setf previous current current (%context-next current)))
+    (%runtime-reject :fatal-invariant)))
 
 (defmethod unbind-mutator (configuration
                            (context sequential-execution-context))
@@ -52,8 +71,12 @@
       (:bound
        (when (or (plusp (%context-finalizer-depth context))
                  (not (eq (%context-barrier-state context) :idle))
-                 (member (%plan-state plan) '(:collecting :retained :fatal)))
+                 (member (%plan-state plan)
+                         '(:collecting :retained :fatal :checkpoint :checkpoint-inactive))
+                 (and (%plan-coordinator plan)
+                      (not (collector-execution-admitted-p (%plan-coordinator plan) plan))))
          (return-from unbind-mutator :retry))
+       (%unlink-plan-context plan context)
        (setf (%context-state context) :unbound
              (%context-allocator context) nil
              (%context-cursor context) 0

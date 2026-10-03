@@ -35,6 +35,19 @@ inheritance. Real moving, marking, conditional, finalizer and generational tests
 run through it while hosted compatibility entries are disabled. Its fixed-size,
 sequential word profile remains separate from native target admission.
 
+The collector checkpoint interface admits `:settled` for supported built-in
+sequential owners. A cold lease freezes the supplied actor identities and closes
+ordinary entries. Preparation retains an actual host stop and validates its
+writable roots; these actors park. End drops the collector pin while the host
+stop stays closed. Restore validates carried starts, allocator claims, metadata,
+finalizer queues/history and model state without initialization; publication
+uses a separate owner entry at the host's activation barrier, after restored
+provider owners validate their selected roots under fresh coverage. Unsupported owners
+and the unfinished resumable `:epoch` mode reject admission. This interface does
+not serialize heap pages or provide a native image/continuation adapter.
+The [checkpoint chapter](paper-v16/chapters/persistence.tex) specifies ownership,
+abort and host binding rules.
+
 Metadata traversal and mark retirement reuse construction-owned
 state; their warmed hosted allocation checks run in the acceptance suite.
 Packed ordinal marks also support finite owner-defined cell keys, with ordinary
@@ -58,6 +71,16 @@ sbcl --no-sysinit --no-userinit --script tools/collector-allocation-probe.lisp
 
 This measures instrumented Clamsara code; target and uninstrumented native
 callees require their own admission evidence.
+
+The separate checkpoint diagnostic measures warmed stopped preparation, retained-root
+validation, repeated/rejected calls, End, inactive restore and owner publication:
+
+```sh
+sbcl --no-sysinit --no-userinit --script tools/checkpoint-allocation-probe.lisp
+```
+
+Hosted generic establishment runs before measurement. Native supervisor
+admission must supply prebound closed entries and validate their first invocation.
 
 `CLAMSARA_TEST_DEPENDENCIES` adds colon-separated dependency source trees, for
 example when running `clamsara/workload/test`. Compilation output stays in

@@ -629,6 +629,7 @@
       (%runtime-reject :fatal-invariant))
     (unless (member (%plan-state plan) '(:open :retained) :test #'eq)
       (%runtime-reject :collection-busy))
+    (when (eq :open (%plan-state plan)) (%require-ordinary-runtime-entry plan))
     (when (plusp (%plan-active-context-count plan))
       (%runtime-reject :active-mutator-contexts))
     (when (and (eq (%plan-state plan) :open)

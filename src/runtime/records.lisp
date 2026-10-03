@@ -344,6 +344,14 @@
    (state :initform :construction :accessor %plan-state)
    (retained-cycle :initform nil :accessor %plan-retained-cycle)
    (active-context-count :initform 0 :accessor %plan-active-context-count)
+   ;; Intrusive owner list: binding is cold, retirement changes no cons cells.
+   ;; Checkpoint membership comes from the host vector; this list validates
+   ;; that no existing owner claim has been omitted from that frozen vector.
+   (contexts :initform nil :accessor %plan-contexts)
+   ;; Live non-image interlock. A loader rebinds this to NIL; a lease is never
+   ;; a carried collector descriptor or a restart capability.
+   (checkpoint-lease :initform nil :accessor %plan-checkpoint-lease)
+   (checkpoint-restored-p :initform nil :accessor %plan-checkpoint-restored-p)
    ;; Includes unresolved fatal invocations. Never confuse these ownership pins
    ;; with a retained collector cycle or a coordinator stop token.
    (barrier-pin-count :initform 0 :accessor %plan-barrier-pin-count)
@@ -554,11 +562,18 @@ its co-resident spaces and needs their sum."
 
 (defmethod activate-component ((plan sequential-runtime-plan) context)
   (declare (ignore context))
+  ;; Construction activation cannot reopen a checkpoint or a restored image.
+  ;; The latter has a distinct validated owner publication entry.
+  (unless (eq (%plan-state plan) :initialized)
+    (%runtime-reject :collection-busy))
   (setf (%plan-state plan) :open)
   (values))
 
 (defmethod deactivate-component ((plan sequential-runtime-plan) context)
   (declare (ignore context))
+  (when (or (%plan-checkpoint-lease plan)
+            (eq (%plan-state plan) :checkpoint-inactive))
+    (%runtime-reject :collection-busy))
   (setf (%plan-state plan) :closed)
   (values))
 
@@ -619,6 +634,7 @@ its co-resident spaces and needs their sum."
    (cursor :initform 0 :accessor %context-cursor)
    (limit :initform 0 :accessor %context-limit)
    (generation :initarg :generation :reader %context-generation)
+   (next :initform nil :accessor %context-next)
    (refill-request :initarg :refill-request :reader %context-refill-request)
    (barrier-reservations :initarg :barrier-reservations
                          :reader %context-barrier-reservations)
@@ -642,6 +658,9 @@ its co-resident spaces and needs their sum."
   (when (eq (%plan-state plan) :fatal)
     (%runtime-reject :fatal-invariant))
   (unless (eq (%plan-state plan) :open)
+    (%runtime-reject :collection-busy))
+  (when (and (%plan-coordinator plan)
+             (not (collector-execution-admitted-p (%plan-coordinator plan) plan)))
     (%runtime-reject :collection-busy))
   (when (plusp (%plan-barrier-pin-count plan))
     (%runtime-reject :barrier-busy))

@@ -166,6 +166,60 @@
     (host-reject :coordinator-stop-retained))
   (setf (simulator-coordinator-retired-p coordinator) t))
 
+(defmethod retain-checkpoint-actor-coverage
+    ((coordinator simulator-coordinator) plan actor coverage)
+  ;; This serialized host binding certifies all registered writable roots at
+  ;; its actual stop, AND asks the plan for the actor's retained entry gate.
+  ;; It is not a native context/stack save and is never inferred from a token.
+  (let ((configuration (simulator-coordinator-configuration coordinator))
+        (roots (simulator-coordinator-roots coordinator)))
+    (unless (and configuration
+                 (eq plan (configuration-plan configuration))
+                 (not (simulator-coordinator-retired-p coordinator))
+                 (eq :covered (simulator-stop-state coordinator))
+                 (simulator-coverage-p coverage)
+                 (eq coordinator (simulator-coverage-coordinator coverage))
+                 (eq roots (simulator-coverage-roots coverage))
+                 (eql (simulator-current-stop coordinator)
+                      (simulator-coverage-token coverage))
+                 (eq coverage (%simulator-current-coverage coordinator))
+                 (simulator-coverage-protected-p coverage)
+                 (not (simulator-coverage-correction-failed-p coverage))
+                 (null (simulator-coverage-terminal-result coverage))
+                 (simulator-root-admission-closed-p roots)
+                 (eql (simulator-root-generation roots)
+                      (simulator-coverage-root-generation coverage))
+                 (typep (simulator-coverage-borrowers coverage)
+                        '(integer 0 #.(1- most-positive-fixnum)))
+                 (checkpoint-actor-gated-p plan actor))
+      (return-from retain-checkpoint-actor-coverage
+        (values nil :incomplete-coverage)))
+    (incf (simulator-coverage-borrowers coverage))
+    (values coverage nil)))
+
+(defmethod collector-execution-admitted-p ((coordinator simulator-coordinator) plan)
+  (let ((configuration (simulator-coordinator-configuration coordinator)))
+    (and configuration
+         (eq plan (configuration-plan configuration))
+         (eq :published (%configuration-state configuration))
+         (not (simulator-coordinator-retired-p coordinator))
+         (member (simulator-stop-state coordinator) '(:idle :released :cancelled)))))
+
+(defmethod release-checkpoint-actor-coverage
+    ((coordinator simulator-coordinator) pin)
+  (unless (and (simulator-coverage-p pin)
+               (eq coordinator (simulator-coverage-coordinator pin))
+               (eq :covered (simulator-stop-state coordinator))
+               (eql (simulator-current-stop coordinator)
+                    (simulator-coverage-token pin))
+               (simulator-coverage-protected-p pin)
+               (typep (simulator-coverage-borrowers pin)
+                      '(integer 1 #.most-positive-fixnum)))
+    (return-from release-checkpoint-actor-coverage
+      (values nil :invalid-checkpoint)))
+  (decf (simulator-coverage-borrowers pin))
+  (values t nil))
+
 (defclass simulator-diagnostics ()
   ((reason :initform nil :accessor simulator-fatal-reason)
    (escape :initarg :escape :reader simulator-fatal-escape)))

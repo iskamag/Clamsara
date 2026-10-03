@@ -8,7 +8,7 @@
   :components ((:file "src/package")
                (:module "src/client"
                 :serial t
-                :components ((:file "object-model")(:file "metadata")(:file "roots")(:file "finalizers")(:file "atomics")(:file "mapping")(:file "diagnostics")(:file "coordinator")))))
+                :components ((:file "object-model")(:file "metadata")(:file "roots")(:file "finalizers")(:file "atomics")(:file "mapping")(:file "diagnostics")(:file "coordinator")(:file "checkpoint")))))
 
 (asdf:defsystem :clamsara/construction/protocol
   :version "0.1.0"
@@ -19,7 +19,9 @@
   :version "0.1.0"
   :description "Independent fixed-word object ABI with construction-owned pools."
   :depends-on (:clamsara/construction/protocol)
-  :components ((:file "src/models/word-model")))
+  :serial t
+  :components ((:file "src/models/word-model")
+               (:file "src/models/word-checkpoint")))
 
 (asdf:defsystem :clamsara/protocol/test
   :version "0.1.0"
@@ -59,7 +61,8 @@
   :depends-on (:clamsara/host-base)
   :serial t
   :components ((:module "src/runtime" :serial t
-                :components ((:file "protocol") (:file "records") (:file "barrier") (:file "finalizers") (:file "trace") (:file "participants") (:file "spaces") (:file "nogc") (:file "immix") (:file "cycle") (:file "allocation") ))))
+                :components ((:file "protocol") (:file "records") (:file "barrier") (:file "finalizers") (:file "trace") (:file "participants") (:file "spaces") (:file "nogc") (:file "immix") (:file "cycle") (:file "allocation")
+                             (:file "checkpoint-state") (:file "checkpoint")))))
 
 (asdf:defsystem :clamsara/construction/test
   :version "0.1.0"
@@ -81,7 +84,8 @@
   :components ((:file "src/host/object-model")
                (:file "src/host/fields")
                (:file "src/host/atomics")
-               (:file "src/host/auxiliary")))
+               (:file "src/host/auxiliary")
+               (:file "src/host/checkpoint-state")))
 
 (asdf:defsystem :clamsara
   :version "0.1.0"
@@ -163,6 +167,7 @@
                              (asdf:test-op :clamsara/runtime/participants/test)
                              (asdf:test-op :clamsara/runtime/reference-identity/test)
                              (asdf:test-op :clamsara/word-model/test)
+                             (asdf:test-op :clamsara/runtime/checkpoint/test)
                              (asdf:test-op :clamsara/acceptance/test)
                              (asdf:test-op :clamsara/quality/driver-quiescence/test)
                              (asdf:test-op :clamsara/quality/stateful/test)
@@ -179,6 +184,21 @@
                              (asdf:test-op :clamsara/quality/generational/test)
                              (asdf:test-op :clamsara/tools/test)
                              (asdf:test-op :clamsara/quality/test))))
+
+(asdf:defsystem :clamsara/runtime/checkpoint/test
+  :version "0.1.0"
+  :description "Actual settled collector lease, coverage and inactive restart."
+  :depends-on (:clamsara/quality/generational/test :clamsara/word-model)
+  :serial t
+  :components ((:file "test/runtime/checkpoint-state")
+               (:file "test/runtime/checkpoint"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (unless (and (uiop:symbol-call :clamsara.runtime.checkpoint-state.test
+                                           :run-checkpoint-state-tests)
+                          (uiop:symbol-call :clamsara.runtime.checkpoint.test
+                                           :run-checkpoint-tests))
+               (error "Collector checkpoint protocol failed"))))
 
 (asdf:defsystem :clamsara/quality/barrier-history/test
   :version "0.1.0"

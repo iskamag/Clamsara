@@ -111,8 +111,11 @@
   (metadata-set marks key 0))
 (defmethod metadata-transfer
     ((source mark-map) source-key (destination mark-map) destination-key)
-  (metadata-set destination destination-key
-                (metadata-ref source source-key))
+  ;; Copy logical liveness, leaving each provider to encode its own epoch.
+  ;; A stale physical source mark must not become a live destination mark.
+  (if (marks-active-p source source-key)
+      (metadata-set-bit destination destination-key)
+      (metadata-reset destination destination-key))
   destination)
 
 ;;; Logical mark epoch.  A cycle prepares a fresh epoch, marks cells, and

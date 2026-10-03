@@ -24,7 +24,7 @@
 (defun make-generation-world (&key (object-starts :packed)
                                   (nursery-extent 512) (mature-extent 2048)
                                   (root-count 8) (stop-capacity 128) card-granularity
-                                  movement-participants mature-allocation-p)
+                                  movement-participants mature-allocation-p model-factory)
   (let* ((base 4096) (quantum 16)
          (total (+ (* 2 nursery-extent)
                    (* (if (eq *generation-mature-kind* :semispace) 2 1)
@@ -37,10 +37,11 @@
          (address-space (make-simulator-address-space
                          :base base :byte-extent total :alignment quantum
                          :page-size 16 :coordinator coordinator))
-         (model (make-host-object-model
+         (model (if model-factory (funcall model-factory)
+                    (make-host-object-model
                  :capacity capacity :kind-capacity 8 :slot-capacity 16
                  :variant-capacity 0 :location-capacity 16
-                 :handle-capacity 128 :stage-capacity 4 :max-object-bytes 32))
+                 :handle-capacity 128 :stage-capacity 4 :max-object-bytes 32)))
          (node (make-object-kind-description
                 model :quality-node :size-rule 32 :alignment-rule quantum
                 :strong-layout '(:quality-id :left :right)))
@@ -52,7 +53,7 @@
                 model :generation-weak :size-rule 32 :alignment-rule quantum
                 :weak-descriptions
                 (list (make-weak-location-description
-                       model '(:identity :weak :offset 0) :generation-leaf :weak-cleared))))
+                       model :weak :generation-leaf :weak-cleared))))
          (ephemeron (make-object-kind-description
                      model :generation-ephemeron :size-rule 32 :alignment-rule quantum
                      :ephemeron-descriptions

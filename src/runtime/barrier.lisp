@@ -109,12 +109,12 @@ that never runs."
 
 (defun %barrier-raw-load (barrier location operation)
   (if (member operation '(:root-read :root-store))
-      (host-root-value location)
+      (provider-root-load location)
       (load-reference (%barrier-model barrier) location :acquire)))
 
 (defun %barrier-raw-store (barrier location value operation)
   (if (member operation '(:root-read :root-store))
-      (setf (host-root-value location) value)
+      (provider-root-store location value)
       (store-reference-raw (%barrier-model barrier) location value :release)))
 
 (defun %barrier-fatal (barrier context reason)

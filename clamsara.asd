@@ -15,6 +15,12 @@
   :depends-on (:clamsara/protocol)
   :components ((:file "src/construction/protocol")))
 
+(asdf:defsystem :clamsara/word-model
+  :version "0.1.0"
+  :description "Independent fixed-word object ABI with construction-owned pools."
+  :depends-on (:clamsara/construction/protocol)
+  :components ((:file "src/models/word-model")))
+
 (asdf:defsystem :clamsara/protocol/test
   :version "0.1.0"
   :depends-on (:clamsara/protocol)
@@ -83,6 +89,16 @@
   :depends-on (:clamsara/runtime :clamsara/host)
   :in-order-to ((asdf:test-op (asdf:test-op :clamsara/test))))
 
+(asdf:defsystem :clamsara/word-model/test
+  :version "0.1.0"
+  :depends-on (:clamsara/word-model :clamsara/quality/generational/test)
+  :components ((:file "test/runtime/word-model"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (unless (uiop:symbol-call :clamsara.runtime.word-model.test
+                                      :run-word-model-tests)
+               (error "Independent word model failed"))))
+
 (asdf:defsystem :clamsara/runtime/test
   :version "0.1.0"
   :depends-on (:clamsara/runtime)
@@ -146,6 +162,7 @@
                              (asdf:test-op :clamsara/metadata/ordinal/test)
                              (asdf:test-op :clamsara/runtime/participants/test)
                              (asdf:test-op :clamsara/runtime/reference-identity/test)
+                             (asdf:test-op :clamsara/word-model/test)
                              (asdf:test-op :clamsara/acceptance/test)
                              (asdf:test-op :clamsara/quality/driver-quiescence/test)
                              (asdf:test-op :clamsara/quality/stateful/test)

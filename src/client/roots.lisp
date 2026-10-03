@@ -5,6 +5,11 @@
 
 (defgeneric register-root-provider (root-client provider-id capacity provider))
 (defgeneric map-provider-roots (provider function))
+;;; Provider-owned raw locations. The root service grants their generation
+;;; protection; these entries do not independently grant mutator access.
+(defgeneric provider-root-kind (location))
+(defgeneric provider-root-load (location))
+(defgeneric provider-root-store (location reference))
 (defgeneric unregister-root-provider (root-client provider-token))
 (defgeneric with-root-snapshot (root-client coverage function))
 (defgeneric map-root-locations (snapshot function))

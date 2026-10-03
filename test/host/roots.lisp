@@ -37,7 +37,7 @@
     (funcall function location))
   (values))
 (defclass malformed-location () ())
-(defmethod clamsara::host-root-kind ((location malformed-location))
+(defmethod clamsara:provider-root-kind ((location malformed-location))
   (declare (ignore location))
   :exact)
 

@@ -202,19 +202,19 @@ arguments; collector refresh never retargets or clears those tokens."
             :reason (list :unknown-source
                           (workload-location-source-kind location))))))
 
-;; HOST-ROOT-VALUE is the parent-owned host root integration generic.  These
+;; Provider-owned raw locations implement the portable root protocol.  These
 ;; methods intentionally do not expose a raw simulator store; root-provider-
 ;; store still routes through the configured runtime barrier before invoking
 ;; this committed host operation.
-(defmethod clamsara::host-root-value ((location workload-root-location))
+(defmethod clamsara:provider-root-load ((location workload-root-location))
   (%location-read location))
 
-(defmethod (setf clamsara::host-root-value)
-    (value (location workload-root-location))
+(defmethod clamsara:provider-root-store
+    ((location workload-root-location) value)
   (%location-write location value)
   value)
 
-(defmethod clamsara::host-root-kind ((location workload-root-location))
+(defmethod clamsara:provider-root-kind ((location workload-root-location))
   :exact)
 
 (defun %provider-clear-locations (provider)

@@ -888,6 +888,9 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
   (and (typep reference 'host-reference)
        (host-reference-address reference)))
 
+(defmethod bound-object-model-layout ((model host-bound-object-model))
+  (host-model-layout model))
+
 (defun %simulator-model-layout (model)
   (and (typep model 'host-bound-object-model)
        (host-model-layout model)))
@@ -1124,9 +1127,9 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
                        (<= (host-ephemeron-description-value-offset description)
                            (- size 8)))))))
 
-(defun runtime-object-allocation-rejection (model descriptor bytes alignment)
-  ;; Private hosted runtime bridge, like RUNTIME-START-REFERENCE.  Rule
-  ;; interpretation belongs to the model, not to the allocator or plan.
+(defmethod object-allocation-rejection
+    ((model host-object-model) descriptor bytes alignment)
+  ;; Rule interpretation belongs to the bound model.
   (%host-bound-model model)
   (let ((kind (%host-kind-description! model descriptor)))
     (unless (handler-case
@@ -1134,7 +1137,7 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
                      (%host-kind-size-count kind bytes)
                      (%host-kind-offsets-fit-p kind bytes))
               (error () nil))
-      (return-from runtime-object-allocation-rejection :invalid-size))
+      (return-from object-allocation-rejection :invalid-size))
     (unless (handler-case
                 (let ((required
                         (%host-positive-rule-value
@@ -1143,7 +1146,7 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
                   (and (%host-positive-power-of-two-p required)
                        (>= alignment required)))
               (error () nil))
-      (return-from runtime-object-allocation-rejection :invalid-alignment))
+      (return-from object-allocation-rejection :invalid-alignment))
     nil))
 
 (defun %host-clear-object-planes (model route address size)
@@ -2087,12 +2090,11 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
 
 ;;; Explicit resource manifest ------------------------------------------------
 
-(defun %register-bound-object-model-auxiliary (construction model identity)
-  "Register the complete persistent hosted model graph before manifest close."
-  (%host-bound-model model)
+(defmethod map-construction-auxiliary-storage :after
+    ((model host-bound-object-model) function)
+  "Enumerate every binding-owned fixed plane, pool and record."
   (labels ((register (object)
-             (when object
-               (%register-resource-auxiliary construction identity object)))
+             (when object (funcall function object)))
            (register-vector (vector &optional elements-p)
              (register vector)
              (when elements-p
@@ -2101,9 +2103,6 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
     (register model)
     (register-vector (host-model-bindings model) t)
     (register-vector (host-model-routes model) t)
-    ;; Tokens retain their original declarative graph even though execution
-    ;; selects private snapshots. Both graphs require explicit ownership.
-    (map-construction-auxiliary-storage model #'register)
     (register (host-model-arena model))
     (register (host-model-words model))
     (register (host-model-sizes model))
@@ -2124,3 +2123,14 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
         (register (host-staged-object-bytes stage))
         (register (host-staged-object-words stage)))))
   (values))
+
+(defun %register-bound-object-model-auxiliary (construction model identity)
+  "Compatibility registrar; the explicit owner mapper supplies the graph."
+  (map-construction-auxiliary-storage
+   model (lambda (object)
+           (%register-resource-auxiliary construction identity object)))
+  (values))
+
+(defun runtime-object-allocation-rejection (model descriptor bytes alignment)
+  "Compatibility entry; allocation rule interpretation is model-owned."
+  (object-allocation-rejection model descriptor bytes alignment))

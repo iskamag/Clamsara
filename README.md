@@ -28,7 +28,14 @@ storage; `make-host-inline-marks` binds real physical header fields during
 ordinary construction.
 
 Address reconstruction and representation retirement dispatch through the bound
-object model. Metadata traversal and mark retirement reuse construction-owned
+object model. The optional `clamsara/word-model` system supplies a separate fixed-word
+ABI with its own descriptors, integer reference encodings, borrowed locations,
+immutable generation handles and staging pools. It has no hosted object-model
+inheritance. Real moving, marking, conditional, finalizer and generational tests
+run through it while hosted compatibility entries are disabled. Its fixed-size,
+sequential word profile remains separate from native target admission.
+
+Metadata traversal and mark retirement reuse construction-owned
 state; their warmed hosted allocation checks run in the acceptance suite.
 Packed ordinal marks also support finite owner-defined cell keys, with ordinary
 construction, traversal, projection and explicit-key transfer. Address-bound
@@ -42,7 +49,8 @@ sbcl --no-sysinit --no-userinit --script tools/test-worktree.lisp clamsara
 
 The SBCL allocation diagnostic recompiles into a separate cache, verifies its
 profiler with an allocating control, and measures warmed ordinal traversal and
-minor/major rounds with all three mature providers:
+minor/major rounds with all three mature providers, plus collection/reclamation
+through the independent word model:
 
 ```sh
 sbcl --no-sysinit --no-userinit --script tools/collector-allocation-probe.lisp

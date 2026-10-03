@@ -153,6 +153,12 @@
    #:begin-trace-context
    #:bind-mutator
    #:bind-object-model
+   #:bound-object-model-layout
+   #:object-allocation-rejection
+   #:provider-root-kind
+   #:provider-root-load
+   #:provider-root-store
+   #:map-managed-layout-ranges
    #:bit-metadata
    #:call-with-allocation-heap
    #:call-with-reference-location

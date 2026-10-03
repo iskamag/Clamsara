@@ -6,17 +6,17 @@
    (index :initarg :index :reader %finalizer-location-index)
    (kind :initarg :kind :reader %finalizer-location-kind)))
 
-(defmethod host-root-kind ((location finalizer-root-location))
+(defmethod provider-root-kind ((location finalizer-root-location))
   (declare (ignore location)) :exact)
 
-(defmethod host-root-value ((location finalizer-root-location))
+(defmethod provider-root-load ((location finalizer-root-location))
   (let ((registry (%finalizer-location-registry location))
         (index (%finalizer-location-index location)))
     (ecase (%finalizer-location-kind location)
       (:referent (aref (%registry-referents registry) index))
       (:support (aref (%registry-supports registry) index)))))
 
-(defmethod (setf host-root-value) (value (location finalizer-root-location))
+(defmethod provider-root-store ((location finalizer-root-location) value)
   (let ((registry (%finalizer-location-registry location))
         (index (%finalizer-location-index location)))
     (ecase (%finalizer-location-kind location)
@@ -218,7 +218,7 @@ by registration. Exhaustion rejects before publishing a record."
                  (normalize-reference model referent)
                (declare (ignore descriptor))
                (let ((space (space-of-reference
-                             (configuration-layout configuration) start)))
+                             (configuration-layout configuration) model start)))
                  (and (member space (%plan-spaces
                                      (%configuration-runtime-plan configuration))
                               :test #'eq)

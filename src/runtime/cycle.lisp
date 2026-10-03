@@ -89,7 +89,7 @@
       (return-from %reference-status (values :immediate nil nil nil)))
     (multiple-value-bind (start descriptor) (normalize-reference model reference)
       (declare (ignore descriptor))
-      (let ((space (space-of-reference (configuration-layout configuration) start)))
+      (let ((space (space-of-reference (configuration-layout configuration) model start)))
         (unless space
           (trace-fail trace :fatal-invariant)
           (return-from %reference-status (values :in-scope nil nil start)))

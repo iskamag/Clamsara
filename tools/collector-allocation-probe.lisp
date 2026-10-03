@@ -13,7 +13,8 @@
      (t (,(merge-pathnames ".asdf-cache/allocation-probe/" root) :implementation))
      :ignore-inherited-configuration))
   (asdf:load-system :clamsara/quality/generational/test :force :all)
-  (asdf:load-system :clamsara/metadata/ordinal/test :force t))
+  (asdf:load-system :clamsara/metadata/ordinal/test :force t)
+  (asdf:load-system :clamsara/word-model/test :force t))
 
 (defvar *allocation-probe-positive-control* nil)
 (defun allocation-probe-positive-control ()
@@ -88,3 +89,6 @@
         (unless (eql bytes 0)
           (error "Ordinal metadata allocated ~S instrumented bytes" bytes))
         (format t "~&ALLOCATION-PROBE :ORDINAL-METADATA bytes=~D rounds=256~%" bytes)))))
+
+(dolist (algorithm '(:semispace :marksweep))
+  (clamsara.runtime.word-model.test:run-word-model-allocation-rounds algorithm))

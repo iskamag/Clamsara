@@ -82,7 +82,7 @@
           ((> bytes (- maximum (1- (%plan-packing-quantum plan))))
            :arithmetic-overflow)
           ((null (%allocation-route plan (%context-domain context))) :invalid-kind)
-          (t (runtime-object-allocation-rejection
+          (t (object-allocation-rejection
               model expected bytes alignment)))))
 
 (defun %attempt-object-allocation (context kind bytes descriptor)

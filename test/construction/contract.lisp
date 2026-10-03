@@ -161,8 +161,11 @@
   (%register-resource-auxiliary construction identity layout)
   (%register-resource-auxiliary construction identity (%ct-solution layout))
   (values))
-(defun %register-bound-object-model-auxiliary (construction model identity)
-  (%register-resource-auxiliary construction identity model)
+(defmethod map-construction-auxiliary-storage ((model %ct-bound-model) function)
+  (call-next-method)
+  (let ((bindings (slot-value model 'bindings)))
+    (funcall function bindings)
+    (map nil function bindings))
   (values))
 
 (defstruct (%ct-resource-release (:constructor %make-ct-resource-release))

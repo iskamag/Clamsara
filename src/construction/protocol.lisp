@@ -136,7 +136,8 @@
 (defgeneric validate-managed-layout (address-space-client layout))
 (defgeneric install-managed-layout (address-space-client layout))
 (defgeneric release-managed-layout (address-space-client release-capability))
-(defgeneric space-of-reference (layout start-reference))
+(defgeneric space-of-reference (layout bound-model start-reference))
+(defgeneric map-managed-layout-ranges (layout function))
 (defgeneric prepare-space-ownership-update (layout bound-model range owner))
 (defgeneric update-space-ownership (layout commit-capability))
 

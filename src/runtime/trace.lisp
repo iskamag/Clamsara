@@ -249,7 +249,7 @@
     (unless (valid-reference-p model reference)
       (return-from trace-reference reference))
     (multiple-value-bind (start descriptor) (normalize-reference model reference)
-      (let ((space (space-of-reference (configuration-layout configuration) start)))
+      (let ((space (space-of-reference (configuration-layout configuration) model start)))
         (unless space
           (trace-fail context :fatal-invariant)
           (return-from trace-reference reference))

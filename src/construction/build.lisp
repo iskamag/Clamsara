@@ -527,14 +527,13 @@ backing it.  Component/client/host objects are registered by their owners."
   (values))
 
 (defun %register-bound-model-storage (construction bound-model)
-  (let ((register
-          (%runtime-entry-point
-           '%register-bound-object-model-auxiliary
-           :bound-model-auxiliary-registrar-unavailable)))
-    (handler-case
-        (funcall register construction bound-model :configuration-auxiliary)
-      (error (condition)
-        (%reject :bound-model-auxiliary-registration-failed nil condition))))
+  (handler-case
+      (map-construction-auxiliary-storage
+       bound-model
+       (lambda (object)
+         (%register-configuration-auxiliary construction object)))
+    (error (condition)
+      (%reject :bound-model-auxiliary-registration-failed nil condition)))
   (values))
 
 (defun %validate-final-resource-state (state target-maximum)

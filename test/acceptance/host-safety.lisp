@@ -19,12 +19,12 @@
 
 (defclass acceptance-location ()
   ((value :initform nil :accessor acceptance-location-value)))
-(defmethod clamsara::host-root-value ((location acceptance-location))
+(defmethod clamsara:provider-root-load ((location acceptance-location))
   (acceptance-location-value location))
-(defmethod (setf clamsara::host-root-value)
-    (value (location acceptance-location))
+(defmethod clamsara:provider-root-store
+    ((location acceptance-location) value)
   (setf (acceptance-location-value location) value))
-(defmethod clamsara::host-root-kind ((location acceptance-location))
+(defmethod clamsara:provider-root-kind ((location acceptance-location))
   (declare (ignore location))
   :exact)
 

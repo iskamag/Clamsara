@@ -94,13 +94,13 @@
   (declare (ignore model location value order))
   (when *reference-operation-observer*
     (funcall *reference-operation-observer* :store)))
-(defmethod clamsara::host-root-value :before
+(defmethod provider-root-load :before
     ((location clamsara::simulator-root-location))
   (declare (ignore location))
   (when *reference-operation-observer*
     (funcall *reference-operation-observer* :load)))
-(defmethod (setf clamsara::host-root-value) :before
-    (value (location clamsara::simulator-root-location))
+(defmethod provider-root-store :before
+    ((location clamsara::simulator-root-location) value)
   (declare (ignore value location))
   (when *reference-operation-observer*
     (funcall *reference-operation-observer* :store)))
@@ -173,7 +173,7 @@
                              (stop-capacity 64)
                              (await-bound 32)
                              await-fail-after
-                             configure-model configure-plan
+                             configure-model configure-plan model-factory
                              movement-participants
                              (object-capacity 1024))
   "Construct a small real hosted collector world through the public builders.
@@ -202,11 +202,12 @@ ALGORITHM is :SEMISPACE or :MARKSWEEP.  OBJECT-STARTS is :PACKED or :SCALAR."
             :alignment packing-quantum :page-size 256
             :coordinator coordinator))
          (model
-           (make-host-object-model
+           (if model-factory (funcall model-factory)
+               (make-host-object-model
             :capacity object-capacity :kind-capacity 16 :slot-capacity 16
             :variant-capacity 0 :location-capacity 32
             :handle-capacity 256 :stage-capacity 16
-            :max-object-bytes 256))
+            :max-object-bytes 256)))
          ;; Slot zero is a managed immediate ID.  Slots one and two are the
          ;; actual managed graph edges.  The ID lets the host-side oracle name
          ;; objects without replacing their payload or edges with host data.

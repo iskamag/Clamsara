@@ -1,0 +1,67 @@
+;;;; SBCL diagnostic: exact allocations in instrumented Clamsara code.
+;;;; sbcl --no-sysinit --no-userinit --script tools/collector-allocation-probe.lisp
+;;;; Native/uninstrumented callees and profiler setup are outside this evidence.
+(require :asdf)
+(declaim (optimize (sb-c::instrument-consing 3)))
+
+(let ((root (uiop:pathname-parent-directory-pathname *load-truename*)))
+  (asdf:initialize-source-registry
+   `(:source-registry (:directory ,root) :inherit-configuration))
+  ;; Instrumented FASLs must never replace the ordinary test/build cache.
+  (asdf:initialize-output-translations
+   `(:output-translations
+     (t (,(merge-pathnames ".asdf-cache/allocation-probe/" root) :implementation))
+     :ignore-inherited-configuration))
+  (asdf:load-system :clamsara/quality/generational/test :force :all))
+
+(defvar *allocation-probe-positive-control* nil)
+(defun allocation-probe-positive-control ()
+  (setf *allocation-probe-positive-control* (make-array 4 :initial-element nil)))
+
+(let ((bytes (sb-aprof:aprof-run #'allocation-probe-positive-control :stream nil)))
+  (unless (and (integerp bytes) (plusp bytes))
+    (error "Allocation profiler failed its positive control: ~S" bytes))
+  (format t "~&ALLOCATION-PROBE positive-control=~D bytes~%" bytes))
+
+(dolist (kind '(:marksweep :immix :semispace))
+  (let* ((clamsara.quality.generational::*generation-mature-kind* kind)
+         (clamsara.quality.generational::*generation-nursery-kind* :semispace)
+         (world (clamsara.quality.generational::make-generation-world :stop-capacity 10000))
+         (record (clamsara:make-cycle-result-record
+                  (clamsara.quality.support:world-plan world)))
+         (location (clamsara.quality.support::%root-location world 0)))
+    (unwind-protect
+         (flet ((one-round ()
+                  (multiple-value-bind (leaf status reason)
+                      (clamsara:allocate-object
+                       (clamsara.quality.support:world-context world)
+                       :generation-leaf 32 16
+                       (clamsara.quality.generational::generation-leaf-kind world))
+                    (unless (eq status :allocated) (error "~S/~S" status reason))
+                    (clamsara:root-provider-store
+                     (clamsara.quality.support:world-roots world)
+                     (clamsara.quality.support:world-context world)
+                     (clamsara.quality.support:world-root-token world) location leaf)
+                    (clamsara:collect (clamsara.quality.support:world-configuration world)
+                                      :minor :explicit record)
+                    (unless (eq :complete (clamsara:cycle-result-status record))
+                      (error "Minor failed"))
+                    (clamsara:root-provider-store
+                     (clamsara.quality.support:world-roots world)
+                     (clamsara.quality.support:world-context world)
+                     (clamsara.quality.support:world-root-token world) location nil)
+                    (clamsara:collect (clamsara.quality.support:world-configuration world)
+                                      :all :explicit record)
+                    (unless (eq :complete (clamsara:cycle-result-status record))
+                      (error "Major failed")))))
+           (dotimes (i 2048) (one-round))
+           (sb-ext:gc :full t)
+           (sb-kernel:run-pending-finalizers)
+           (sb-sys:without-gcing
+             (dotimes (i 2048) (one-round))
+             (let ((bytes (sb-aprof:aprof-run
+                           (lambda () (dotimes (i 256) (one-round))) :stream nil)))
+               (unless (eql bytes 0)
+                 (error "~S collector allocated ~S instrumented bytes" kind bytes))
+               (format t "~&ALLOCATION-PROBE ~S bytes=~D rounds=256~%" kind bytes))))
+      (clamsara.quality.support:close-quality-world world))))

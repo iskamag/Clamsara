@@ -224,11 +224,15 @@
 ;;; SemiSpace class, so a new copying space (the generational nursery, or a
 ;;; host-supplied one) composes without editing the plan.
 
-(defclass copying-space (runtime-space)
+(defclass copying-space (promotion-space)
   ((partner :initform nil :accessor %copying-partner)
    (role :initarg :role :accessor %copying-role)
    (candidate-role :initform nil :accessor %copying-candidate-role)
-   (forwarding :initarg :forwarding :reader %space-forwarding)))
+   (forwarding :initarg :forwarding :reader %space-forwarding)
+   ;; Each source owns a span of the shared, preprovided retirement vector.
+   ;; Multiple copying pairs can participate in the same stopped cycle.
+   (retirement-begin :initform 0 :accessor %copying-retirement-begin)
+   (retirement-end :initform 0 :accessor %copying-retirement-end)))
 
 (defgeneric copying-partner (space))
 (defmethod copying-partner ((space copying-space)) (%copying-partner space))
@@ -238,6 +242,11 @@
 (defmethod %set-copying-pair ((space copying-space) partner)
   (setf (%copying-partner space) partner)
   (values))
+
+(defun %copying-pair-compatible-p (first second)
+  (and (not (eq first second))
+       (or (null (copying-partner first)) (eq (copying-partner first) second))
+       (or (null (copying-partner second)) (eq (copying-partner second) first))))
 
 (defclass semispace-space (copying-space) ())
 
@@ -258,6 +267,10 @@
           (%space-allocator space) allocator)
     (%register-resource-auxiliary context (%space-state-resource-id space)
                                   allocator))
+  (setf (%space-promotion-allocator space)
+        (make-instance 'bump-runtime-allocator :space space))
+  (%register-resource-auxiliary context (%space-state-resource-id space)
+                                (%space-promotion-allocator space))
   (metadata-reset-range (%space-object-start-map space) (%space-range space))
   (metadata-reset-range (%space-forwarding space) (%space-range space))
   (values))
@@ -289,7 +302,9 @@
 (defmethod prepare-space ((space copying-space) cycle)
   (declare (ignore cycle))
   (setf (%copying-candidate-role space)
-        (if (eq (%copying-role space) :allocation) :reserve :allocation))
+        (if (eq (%copying-role space) :allocation) :reserve :allocation)
+        (%copying-retirement-begin space) 0
+        (%copying-retirement-end space) 0)
   (when (eq (%copying-role space) :reserve)
     (let ((allocator (%space-allocator space)))
       (setf (%allocator-cursor allocator) (%space-base space)
@@ -433,10 +448,12 @@
   ;; exist.  The callback cannot mutate traversed metadata, so actual clear and
   ;; retirement remain a later closed commit obligation.
   (when (eq (%copying-role space) :allocation)
+    (setf (%copying-retirement-begin space) (%cycle-retirement-count cycle))
     (setf (%cycle-current-retirement-space cycle) space)
     (metadata-map-present (%space-object-start-map space) (%space-range space)
                           (%cycle-retirement-callback cycle))
     (setf (%cycle-current-retirement-space cycle) nil)
+    (setf (%copying-retirement-end space) (%cycle-retirement-count cycle))
     (when (%trace-failed-reason (%cycle-trace cycle))
       (return-from reclaim-space
         (values :failed (%trace-failed-reason (%cycle-trace cycle))))))
@@ -446,7 +463,9 @@
 
 (defmethod cancel-reclaim-space ((space copying-space) cycle)
   (declare (ignore cycle))
-  (setf (%copying-candidate-role space) nil)
+  (setf (%copying-candidate-role space) nil
+        (%copying-retirement-begin space) 0
+        (%copying-retirement-end space) 0)
   (values))
 
 (defmethod finish-space ((space copying-space) cycle)
@@ -454,8 +473,9 @@
     (metadata-reset-range (%space-object-start-map space) (%space-range space))
     ;; The authoritative clear precedes bounded retirement of every source
     ;; representation, not only live objects that have movement records.
-    (dotimes (index (%cycle-retirement-count cycle))
-      ;; The retirement batch belongs to the sole source role staged above.
+    (loop for index from (%copying-retirement-begin space)
+          below (%copying-retirement-end space)
+          do
       ;; Do not normalize or ask the public model for an address after the
       ;; authoritative start range has been cleared.
       (retire-object-representation
@@ -468,6 +488,40 @@
   (when (%copying-candidate-role space)
     (setf (%copying-role space) (%copying-candidate-role space)
           (%copying-candidate-role space) nil))
+  (values))
+
+(defmethod prepare-promotion-space ((space copying-space) cycle)
+  (unless (eq (%copying-role space) :allocation)
+    (%runtime-reject :fatal-invariant))
+  (let ((active (%space-allocator space))
+        (shadow (%space-promotion-allocator space)))
+    (setf (%allocator-cursor shadow) (%allocator-cursor active)
+          (%allocator-limit shadow) (%allocator-limit active)
+          (%allocator-last-valid-p shadow) nil
+          (%space-promotion-cycle space) cycle))
+  (values :complete nil))
+
+(defmethod promotion-reclamation-admitted-p
+    ((space copying-space) cycle population-bound)
+  (declare (ignore cycle))
+  (and (typep population-bound '(integer 0 *))
+       (<= population-bound (/ (%space-extent space)
+                               (%space-packing-quantum space)))))
+
+(defmethod reclaim-promotion-space ((space copying-space) cycle)
+  (unless (eq cycle (%space-promotion-cycle space))
+    (%runtime-reject :fatal-invariant))
+  ;; Reserved but unoccupied extents remain charged until the next full copy.
+  ;; A minor does not judge mature liveness or alter its source/destination role.
+  (values :ready nil))
+
+(defmethod finish-promotion-space ((space copying-space) cycle)
+  (unless (eq cycle (%space-promotion-cycle space))
+    (%runtime-reject :fatal-invariant))
+  (setf (%allocator-cursor (%space-allocator space))
+        (%allocator-cursor (%space-promotion-allocator space))
+        (%allocator-last-valid-p (%space-allocator space)) nil
+        (%space-promotion-cycle space) nil)
   (values))
 
 (defclass semispace-plan (sequential-runtime-plan) ())
@@ -485,24 +539,29 @@
                               conditional-capacity finalizer-capacity
                               packing-quantum allocation-routes
                               movement-participants)
-  (unless (and (typep from-space 'copying-space)
+  (unless (and (%positive-power-of-two-p packing-quantum)
+               (typep from-space 'copying-space)
                (typep to-space 'copying-space)
                (= (%space-extent from-space) (%space-extent to-space))
                (= (%space-packing-quantum from-space) packing-quantum)
                (= (%space-packing-quantum to-space) packing-quantum)
+               (%copying-pair-compatible-p from-space to-space)
                (eq (%copying-role from-space) :allocation)
                (eq (%copying-role to-space) :reserve))
     (%runtime-reject :invalid-semispace-pair))
-  (%set-copying-pair from-space to-space)
-  (%set-copying-pair to-space from-space)
-  (%make-space-plan
-   'semispace-plan :semispace :spaces (list from-space to-space)
-   :root-client root-client :coordinator coordinator :diagnostics diagnostics
-   :registry registry :trace-capacity trace-capacity
-   :conditional-capacity conditional-capacity
-   :finalizer-capacity finalizer-capacity :packing-quantum packing-quantum
-   :allocation-routes (or allocation-routes (list (list :default from-space :all)))
-   :movement-participants movement-participants))
+  (let ((plan
+          (%make-space-plan
+           'semispace-plan :semispace :spaces (list from-space to-space)
+           :root-client root-client :coordinator coordinator :diagnostics diagnostics
+           :registry registry :trace-capacity trace-capacity
+           :conditional-capacity conditional-capacity
+           :finalizer-capacity finalizer-capacity :packing-quantum packing-quantum
+           :allocation-routes (or allocation-routes
+                                  (list (list :default from-space :all)))
+           :movement-participants movement-participants)))
+    (%set-copying-pair from-space to-space)
+    (%set-copying-pair to-space from-space)
+    plan))
 
 ;;; ------------------------------------------------------------------
 ;;; Marking spaces.

@@ -264,10 +264,12 @@
 
 (defun select-copy-spaces (o mode)
   (let* ((w (copy-owner-world o)) (p (world-plan w))
-         (source (find-if (lambda (space)
+         (source (if (eq mode :mature-major)
+                     (clamsara::%gen-mature p)
+                     (find-if (lambda (space)
                            (and (typep space 'clamsara::copying-space)
                                 (eq :allocation (clamsara::%copying-role space))))
-                         (clamsara::%plan-spaces p)))
+                         (clamsara::%plan-spaces p))))
          (destination (if (eq mode :minor) (clamsara::%gen-mature p)
                           (clamsara::%copying-partner source))))
     (check source "Missing actual allocation source")
@@ -403,8 +405,13 @@
     (lambda () (new-world mode starts))
     (lambda (o)
       (let ((w (copy-owner-world o)))
+        (let ((graph (build-fault-cycle w)))
+          (when (eq mode :mature-major)
+            (let ((record (collect-world w :scope :minor)))
+              (check (eq :complete (cycle-result-status record))
+                     "Mature fault setup promotion failed")))
         (setf (copy-owner-fault-at o) ordinal
-              (copy-owner-before-graph o) (build-fault-cycle w))
+              (copy-owner-before-graph o) graph))
         (select-copy-spaces o mode)
         (check-graph w (copy-owner-before-graph o))
         (setf (copy-owner-before-allocators o) (allocation-snapshot w)
@@ -432,7 +439,7 @@
         (setf (copy-owner-phase o) :expected-copy-failure-owner-retained)))))
 
 (defun run-focused-copy-tests ()
-  ;; 22 small cases: 6 completed graph histories and 16 owned injected failures.
+  ;; 30 small cases: 6 completed graph histories and 24 owned injected failures.
   ;; This is copy-action semantics, NOT full lifecycle/protocol composition.
   (let ((before (length *copy-owners*)))
     (dolist (starts '(:packed :scalar))
@@ -445,8 +452,13 @@
       (dolist (starts '(:packed :scalar))
         (run-generational-graph starts)
         (dolist (ordinal '(1 2)) (run-copy-fault :minor starts ordinal))))
-    (check (= 22 (- (length *copy-owners*) before)) "Focused matrix incomplete")
-    (format t "~&COPY-ACTION-OBSERVED cases=22 completed=6 failed-cycle-owners-retained=16~%")
+    (let ((clamsara.quality.generational::*generation-mature-kind* :semispace)
+          (clamsara.quality.generational::*generation-nursery-kind* :semispace))
+      (dolist (starts '(:packed :scalar))
+        (dolist (mode '(:minor :mature-major))
+          (dolist (ordinal '(1 2)) (run-copy-fault mode starts ordinal)))))
+    (check (= 30 (- (length *copy-owners*) before)) "Focused matrix incomplete")
+    (format t "~&COPY-ACTION-OBSERVED cases=30 completed=6 failed-cycle-owners-retained=24~%")
     t))
 
 ;;; Permanent entry checks each newly created group without erasing prior owners.
@@ -454,14 +466,14 @@
   (let ((prior *copy-owners*))
     (run-focused-copy-tests)
     (let ((new (ldiff *copy-owners* prior)))
-      (check (= 22 (length new) (count-if #'copy-owner-world new))
-             "Copy-action group did not produce 22 real worlds")
+      (check (= 30 (length new) (count-if #'copy-owner-world new))
+             "Copy-action group did not produce 30 real worlds")
       (check (= 6 (count :complete new :key #'copy-owner-phase))
              "Copy-action graph configurations did not complete")
-      (check (= 16 (count :expected-copy-failure-owner-retained new
+      (check (= 24 (count :expected-copy-failure-owner-retained new
                           :key #'copy-owner-phase))
-             "Copy-action group did not retain its sixteen expected failed worlds")
+             "Copy-action group did not retain its twenty-four expected failed worlds")
       (check (zerop (count :unexpected-failure-retained new :key #'copy-owner-phase))
              "Copy-action group retained an unexpected failure")
-      (format t "~&COPY-ACTION-PERMANENT-PASS new-worlds=22 complete-configurations=6 expected-failed-worlds-retained=16~%"))
+      (format t "~&COPY-ACTION-PERMANENT-PASS new-worlds=30 complete-configurations=6 expected-failed-worlds-retained=24~%"))
     t))

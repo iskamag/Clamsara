@@ -375,6 +375,22 @@
   (%map-construction-cons-storage (%plan-counters plan) function)
   (values))
 
+(defun %checked-plan-allocation-routes (plan)
+  "Return a cold, private copy of admitted (domain space scope) routes."
+  (handler-case
+      (let ((domains (make-hash-table :test #'eql)))
+        (loop for route in (%proper-list-copy (%plan-allocation-routes plan)
+                                             :allocation-routes)
+              for copy = (%proper-list-copy route :allocation-route)
+              do (unless (and (= (length copy) 3)
+                              (member (second copy) (%plan-spaces plan) :test #'eq)
+                              (%plan-scope-supported-p plan (third copy))
+                              (not (gethash (first copy) domains)))
+                   (%runtime-reject :invalid-allocation-route))
+                 (setf (gethash (first copy) domains) t)
+              collect copy))
+    (construction-rejected () (%runtime-reject :invalid-allocation-route))))
+
 (defun %make-common-plan-instance (class &rest initargs &key
                                      root-client coordinator diagnostics registry
                                      spaces (movement-participants nil)
@@ -397,6 +413,7 @@
     (%runtime-reject :unsupported-algorithm))
   (let ((plan (apply #'make-instance class
                      :causes causes :reasons reasons :counters counters initargs)))
+    (setf (slot-value plan 'allocation-routes) (%checked-plan-allocation-routes plan))
     plan))
 
 (defun %make-space-plan (class algorithm &key spaces root-client coordinator
@@ -516,6 +533,7 @@ its co-resident spaces and needs their sum."
                          (%space-packing-quantum space)))))
 
 (defmethod validate-component ((plan sequential-runtime-plan) configuration)
+  (%checked-plan-allocation-routes plan)
   (unless (eq configuration (%plan-configuration plan))
     (%runtime-reject :foreign-configuration))
   (unless (eq (configuration-plan configuration) plan)

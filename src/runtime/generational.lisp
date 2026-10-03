@@ -7,7 +7,9 @@
 (defclass generational-plan (sequential-runtime-plan)
   ((nursery-from :initarg :nursery-from :reader %gen-nursery-from)
    (nursery-to :initarg :nursery-to :reader %gen-nursery-to)
-   (mature :initarg :mature :reader %gen-mature)
+   (mature :initarg :mature :accessor %gen-mature)
+   (mature-reserve :initarg :mature-reserve :initform nil
+                   :accessor %gen-mature-reserve)
    (state-resource-id :initform (gensym "GENERATIONAL-STATE-")
                       :reader %gen-state-resource-id)
    (source-resource-id :initform (gensym "GENERATIONAL-SOURCES-")
@@ -90,13 +92,21 @@ rather than clearing the range (collectors.tex, MarkSweep mark epoch)."
                  :descriptor-capacity descriptor-capacity))
 
 (defmethod component-constraints ((plan generational-plan))
-  (list (make-construction-constraint
+  (append
+   (list (make-construction-constraint
          plan :equal-extent
          (list (list :placement
                      (%space-placement-id (%gen-nursery-from plan)))
                (list :placement
                      (%space-placement-id (%gen-nursery-to plan))))
-         :description "Generational nursery ranges have equal Q capacity")))
+         :description "Generational nursery ranges have equal Q capacity"))
+   (when (%gen-mature-reserve plan)
+     (list (make-construction-constraint
+            plan :equal-extent
+            (list (list :placement (%space-placement-id (%gen-mature plan)))
+                  (list :placement
+                        (%space-placement-id (%gen-mature-reserve plan))))
+            :description "Generational mature copying ranges have equal Q capacity")))))
 
 (defmethod component-resources ((plan generational-plan))
   (let* ((trace-capacity (%plan-trace-capacity plan))
@@ -216,6 +226,28 @@ rather than clearing the range (collectors.tex, MarkSweep mark epoch)."
                                         vector)))))
   (values))
 
+(defun %valid-generational-spaces-p (from to mature reserve quantum)
+  (and (%positive-power-of-two-p quantum)
+       (typep from 'copying-space) (typep to 'copying-space)
+       (typep mature 'promotion-space)
+       (not (eq mature from)) (not (eq mature to))
+       (= (%space-extent from) (%space-extent to))
+       (= (%space-packing-quantum from) quantum)
+       (= (%space-packing-quantum to) quantum)
+       (= (%space-packing-quantum mature) quantum)
+       (eq (%copying-role from) :allocation)
+       (eq (%copying-role to) :reserve)
+       (%copying-pair-compatible-p from to)
+       (if (typep mature 'copying-space)
+           (and (typep reserve 'copying-space)
+                (not (eq reserve from)) (not (eq reserve to))
+                (= (%space-extent mature) (%space-extent reserve))
+                (= (%space-packing-quantum reserve) quantum)
+                (eq (%copying-role mature) :allocation)
+                (eq (%copying-role reserve) :reserve)
+                (%copying-pair-compatible-p mature reserve))
+           (null reserve))))
+
 (defmethod validate-component :after
     ((plan generational-plan) configuration)
   (declare (ignore configuration))
@@ -224,50 +256,41 @@ rather than clearing the range (collectors.tex, MarkSweep mark epoch)."
                  (%positive-power-of-two-p (%gen-card-granularity plan))
                  (%gen-card-marks plan))
       (%runtime-reject :invalid-generational-spaces)))
-  (let* ((from (%gen-nursery-from plan))
-         (to (%gen-nursery-to plan))
-         (mature (%gen-mature plan))
-         (q (%plan-packing-quantum plan)))
-    (unless (and (typep from 'copying-space)
-                 (typep to 'copying-space)
-                 (typep mature 'promotion-space)
-                 (= (%space-extent from) (%space-extent to))
-                 (= (%space-packing-quantum from) q)
-                 (= (%space-packing-quantum to) q)
-                 (= (%space-packing-quantum mature) q)
-                 (eq (%copying-role from) :allocation)
-                 (eq (%copying-role to) :reserve))
-      (%runtime-reject :invalid-generational-spaces)))
+  (unless (%valid-generational-spaces-p
+           (%gen-nursery-from plan) (%gen-nursery-to plan)
+           (%gen-mature plan) (%gen-mature-reserve plan)
+           (%plan-packing-quantum plan))
+    (%runtime-reject :invalid-generational-spaces))
+  (unless (and (eq (copying-partner (%gen-nursery-from plan)) (%gen-nursery-to plan))
+               (eq (copying-partner (%gen-nursery-to plan)) (%gen-nursery-from plan))
+               (or (null (%gen-mature-reserve plan))
+                   (and (eq (copying-partner (%gen-mature plan)) (%gen-mature-reserve plan))
+                        (eq (copying-partner (%gen-mature-reserve plan)) (%gen-mature plan)))))
+    (%runtime-reject :invalid-generational-spaces))
   (values))
 
 (defun make-generational-plan
-    (&key nursery-from nursery-to mature root-client coordinator diagnostics
+    (&key nursery-from nursery-to mature mature-reserve root-client coordinator diagnostics
           registry trace-capacity conditional-capacity finalizer-capacity
           packing-quantum allocation-routes card-granularity
           movement-participants)
-  (unless (and (typep nursery-from 'copying-space)
-               (typep nursery-to 'copying-space)
-               (typep mature 'promotion-space)
-               (= (%space-extent nursery-from) (%space-extent nursery-to))
-               (= (%space-packing-quantum nursery-from) packing-quantum)
-               (= (%space-packing-quantum nursery-to) packing-quantum)
-               (= (%space-packing-quantum mature) packing-quantum)
-               (eq (%copying-role nursery-from) :allocation)
-               (eq (%copying-role nursery-to) :reserve))
+  (unless (%valid-generational-spaces-p
+           nursery-from nursery-to mature mature-reserve packing-quantum)
     (%runtime-reject :invalid-generational-spaces))
   (when (and card-granularity
              (not (and (integerp card-granularity) (plusp card-granularity)
                        (zerop (mod (%space-extent mature) card-granularity)))))
     (%runtime-reject :invalid-card-granularity))
-  (%set-copying-pair nursery-from nursery-to)
-  (%set-copying-pair nursery-to nursery-from)
   (let ((plan
           (%make-common-plan-instance
            'generational-plan
            :nursery-from nursery-from :nursery-to nursery-to :mature mature
+           :mature-reserve mature-reserve
            :root-client root-client :coordinator coordinator
            :diagnostics diagnostics :registry registry
-           :spaces (list nursery-from nursery-to mature)
+           :spaces (if mature-reserve
+                       (list nursery-from nursery-to mature mature-reserve)
+                       (list nursery-from nursery-to mature))
            :trace-capacity trace-capacity
            :conditional-capacity conditional-capacity
            :finalizer-capacity finalizer-capacity
@@ -282,6 +305,11 @@ rather than clearing the range (collectors.tex, MarkSweep mark epoch)."
           (%gen-barrier-descriptions plan)
           (list (make-instance 'generational-remembered-contribution
                                :plan plan)))
+    (%set-copying-pair nursery-from nursery-to)
+    (%set-copying-pair nursery-to nursery-from)
+    (when mature-reserve
+      (%set-copying-pair mature mature-reserve)
+      (%set-copying-pair mature-reserve mature))
     plan))
 
 ;;; ------------------------------------------------------------------
@@ -367,6 +395,14 @@ rather than clearing the range (collectors.tex, MarkSweep mark epoch)."
     (cond ((eq (%copying-role from) :allocation) from)
           ((eq (%copying-role to) :allocation) to)
           (t (%runtime-reject :fatal-invariant)))))
+
+(defmethod %space-in-cycle-scope-p :around ((space copying-space) cycle start)
+  (let ((plan (%cycle-plan cycle)))
+    (if (and (typep plan 'generational-plan)
+             (eq (%cycle-scope cycle) :minor)
+             (not (eq space (%gen-active-nursery plan))))
+        nil
+        (call-next-method))))
 
 (defun %gen-reserve-cell-index (plan source address)
   (let ((index (floor (- address (%space-base source))
@@ -455,10 +491,11 @@ rather than clearing the range (collectors.tex, MarkSweep mark epoch)."
   (values :complete nil))
 
 (defmethod %prepare-cycle-spaces ((plan generational-plan) cycle)
-  (prepare-space (%gen-nursery-from plan) cycle)
-  (prepare-space (%gen-nursery-to plan) cycle)
-  (when (eq (%cycle-scope cycle) :all)
-    (prepare-space (%gen-mature plan) cycle))
+  (if (eq (%cycle-scope cycle) :all)
+      (dolist (space (%plan-spaces plan)) (prepare-space space cycle))
+      (progn
+        (prepare-space (%gen-nursery-from plan) cycle)
+        (prepare-space (%gen-nursery-to plan) cycle)))
   ;; Cards set by writers since the last cycle remain set for this cycle's scan;
   ;; a card clears only after the scan completes (see %finish-plan-reclamation).
   (unless (%gen-card-active-p plan)
@@ -595,28 +632,31 @@ rather than clearing the range (collectors.tex, MarkSweep mark epoch)."
   (dotimes (index participants)
     (cancel-movement-participant
      (nth index (%plan-movement-participants plan)) cycle))
-  (dotimes (index spaces)
+  (dotimes (index (min spaces 2))
     (cancel-reclaim-space (nth index (%plan-spaces plan)) cycle))
   (when (eq (%cycle-scope cycle) :minor)
     (cancel-promotion-space (%gen-mature plan) cycle))
   (values))
 
 (defmethod %prepare-plan-reclamation ((plan generational-plan) cycle)
+  (when (eq (%cycle-scope cycle) :all)
+    (multiple-value-bind (status reason) (call-next-method)
+      (unless (%gen-card-active-p plan)
+        (setf (%gen-remembered-candidate-p plan) (eq status :complete)))
+      (return-from %prepare-plan-reclamation (values status reason))))
   (let ((ready-spaces 0)
         (ready-participants 0))
-    (dolist (space (%plan-spaces plan))
-      (when (eq space (%gen-mature plan)) (return))
-      (multiple-value-bind (status reason) (reclaim-space space cycle)
-        (unless (eq status :ready)
-          (%gen-cancel-ready plan cycle ready-spaces ready-participants)
-          (return-from %prepare-plan-reclamation
-            (values :failed (or reason :preflight-failed))))
-        (incf ready-spaces)))
+    (dotimes (index 2)
+      (let ((space (nth index (%plan-spaces plan))))
+        (multiple-value-bind (status reason) (reclaim-space space cycle)
+          (unless (eq status :ready)
+            (%gen-cancel-ready plan cycle ready-spaces ready-participants)
+            (return-from %prepare-plan-reclamation
+              (values :failed (or reason :preflight-failed))))
+          (incf ready-spaces))))
     (let ((mature (%gen-mature plan)))
       (multiple-value-bind (status reason)
-          (if (eq (%cycle-scope cycle) :all)
-              (reclaim-space mature cycle)
-              (reclaim-promotion-space mature cycle))
+          (reclaim-promotion-space mature cycle)
         (unless (eq status :ready)
           (%gen-cancel-ready plan cycle ready-spaces ready-participants)
           (return-from %prepare-plan-reclamation
@@ -631,21 +671,23 @@ rather than clearing the range (collectors.tex, MarkSweep mark epoch)."
             (values :failed (or reason :preflight-failed))))
         (incf ready-participants)))
     ;; Minors promote every young survivor, leaving no nursery targets.
-    ;; Majors copy young survivors within the nursery, so corrected mature
-    ;; slots can still point into it. Keep the whole mature range remembered
-    ;; for the next minor rather than lose those surviving edges.
+    ;; The full-cycle arm above stages conservative remembered coverage.
     (unless (%gen-card-active-p plan)
-      (setf (%gen-remembered-candidate-p plan) (eq (%cycle-scope cycle) :all)))
+      (setf (%gen-remembered-candidate-p plan) nil))
     (values :complete nil)))
 
 (defmethod %finish-plan-reclamation ((plan generational-plan) cycle)
-  (dolist (participant (%plan-movement-participants plan))
-    (finish-movement-participant participant cycle))
-  (finish-space (%gen-nursery-from plan) cycle)
-  (finish-space (%gen-nursery-to plan) cycle)
   (if (eq (%cycle-scope cycle) :all)
-      (finish-space (%gen-mature plan) cycle)
-      (finish-promotion-space (%gen-mature plan) cycle))
+      (progn
+        (call-next-method)
+        (when (%gen-mature-reserve plan)
+          (rotatef (%gen-mature plan) (%gen-mature-reserve plan))))
+      (progn
+        (dolist (participant (%plan-movement-participants plan))
+          (finish-movement-participant participant cycle))
+        (finish-space (%gen-nursery-from plan) cycle)
+        (finish-space (%gen-nursery-to plan) cycle)
+        (finish-promotion-space (%gen-mature plan) cycle)))
   (if (%gen-card-active-p plan)
       ;; A minor's scan is the complete rescan for every card it read, so the
       ;; cards clear now.  A major leaves corrected mature slots pointing into

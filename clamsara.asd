@@ -397,6 +397,7 @@
   :serial t
   :components ((:file "test/quality/generational")
                (:file "test/quality/generational-history")
+               (:file "test/quality/generational-copying")
                (:file "test/quality/reference-variants-generational")
                (:file "test/quality/copy-action"))
   :perform (asdf:test-op (operation component)
@@ -409,6 +410,8 @@
                                            :run-generational-history-tests)
                           (uiop:symbol-call :clamsara.quality.generational
                                            :run-generational-immix-mature-tests)
+                          (uiop:symbol-call :clamsara.quality.generational
+                                           :run-generational-copying-mature-tests)
                           (uiop:symbol-call :clamsara.quality.generational
                                            :run-generational-promotion-allocation-test)
                           (uiop:symbol-call :clamsara.quality.reference-variants

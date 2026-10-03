@@ -3,12 +3,12 @@ Clamsara (pre-alpha)
 This is a composable framework for garbage collectors on Common Lisp. Similar to MMTK, but primarily targeting CL implementations.
 
 The sequential hosted engine implements NoGC, the SemiSpace moving baseline,
-MarkSweep, Immix, and generational compositions with MarkSweep or Immix mature
+MarkSweep, Immix, and generational compositions with MarkSweep, Immix or copying mature
 storage.
 The current specification is [v16](paper-v16/README.md), with
 [v15](paper-v15/README.md) retained as the preceding version. Optional profiles
-(Evha, Claimore, checkpoint persistence and concurrent tracing), copying mature
-providers and Mezzano target admission still have implementation work remaining.
+(Evha, Claimore, checkpoint persistence and concurrent tracing) and Mezzano
+target admission still have implementation work remaining.
 
 There is a paper documenting the specification, but it's not yet public.
 
@@ -36,6 +36,17 @@ For isolated worktree testing without native startup files:
 ```sh
 sbcl --no-sysinit --no-userinit --script tools/test-worktree.lisp clamsara
 ```
+
+The SBCL allocation diagnostic recompiles into a separate cache, verifies its
+profiler with an allocating control, and measures warmed minor/major rounds
+with all three mature providers:
+
+```sh
+sbcl --no-sysinit --no-userinit --script tools/collector-allocation-probe.lisp
+```
+
+This measures instrumented Clamsara code; target and uninstrumented native
+callees require their own admission evidence.
 
 `CLAMSARA_TEST_DEPENDENCIES` adds colon-separated dependency source trees, for
 example when running `clamsara/workload/test`. Compilation output stays in

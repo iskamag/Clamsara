@@ -24,9 +24,11 @@
 (defun make-generation-world (&key (object-starts :packed)
                                   (nursery-extent 512) (mature-extent 2048)
                                   (root-count 8) (stop-capacity 128) card-granularity
-                                  movement-participants)
+                                  movement-participants mature-allocation-p)
   (let* ((base 4096) (quantum 16)
-         (total (+ (* 2 nursery-extent) mature-extent))
+         (total (+ (* 2 nursery-extent)
+                   (* (if (eq *generation-mature-kind* :semispace) 2 1)
+                      mature-extent)))
          (capacity (/ total quantum))
          (roots (make-simulator-root-client :provider-capacity 8))
          (provider (make-simulator-root-provider root-count))
@@ -67,8 +69,13 @@
                                         :granularity quantum))
          (domain-1 (make-metadata-domain :base (+ base nursery-extent)
                                         :limit mature-base :granularity quantum))
-         (domain-m (make-metadata-domain :base mature-base :limit (+ base total)
-                                        :granularity quantum)))
+         (domain-m (make-metadata-domain :base mature-base
+                                        :limit (+ mature-base mature-extent)
+                                        :granularity quantum))
+         (domain-reserve
+           (when (eq *generation-mature-kind* :semispace)
+             (make-metadata-domain :base (+ mature-base mature-extent)
+                                   :limit (+ base total) :granularity quantum))))
     (flet ((starts (domain)
              (ecase object-starts
                (:packed (make-object-start-marks :domain domain))
@@ -97,13 +104,28 @@
                    :name :quality-mature :object-start-map (starts domain-m)
                    :marks (make-epoch-marks :domain domain-m)
                    :extent mature-extent :packing-quantum quantum
-                   :line-size 32 :block-size 128))))
+                   :line-size 32 :block-size 128))
+                 (:semispace
+                  (make-semispace-space
+                   :name :quality-mature-from :object-start-map (starts domain-m)
+                   :forwarding (make-side-forwarding :domain domain-m)
+                   :extent mature-extent :packing-quantum quantum :role :allocation))))
+             (mature-reserve
+               (when domain-reserve
+                 (make-semispace-space
+                  :name :quality-mature-to :object-start-map (starts domain-reserve)
+                  :forwarding (make-side-forwarding :domain domain-reserve)
+                  :extent mature-extent :packing-quantum quantum :role :reserve)))
              (plan (make-generational-plan
                     :nursery-from from :nursery-to to :mature mature
+                    :mature-reserve mature-reserve
                     :root-client roots :coordinator coordinator :diagnostics diagnostics
                     :registry registry :trace-capacity capacity :conditional-capacity capacity
                     :finalizer-capacity 8 :packing-quantum quantum
                     :card-granularity card-granularity
+                    :allocation-routes
+                    (when mature-allocation-p
+                      (list (list :default from :minor) (list :mature mature :all)))
                     :movement-participants movement-participants))
              (configuration (construct-plan plan clients))
              (context (bind-mutator configuration :generation-quality :default)))
@@ -479,7 +501,7 @@ Only requested old objects are allocated before the setup minor."
 
 (defun run-generational-promotion-allocation-test ()
   #+sbcl
-  (dolist (kind '(:marksweep :immix))
+  (dolist (kind '(:marksweep :immix :semispace))
     (let* ((*generation-mature-kind* kind)
            (*generation-nursery-kind* :semispace)
            ;; Stop identities are deliberately not reused. Reserve the whole

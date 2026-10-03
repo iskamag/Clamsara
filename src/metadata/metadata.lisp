@@ -61,25 +61,27 @@ an address interval. Other mappings need their own concrete storage methods."
    (initialized-p :initform nil :accessor metadata-initialized-p)
    (generation :initform 0 :accessor metadata-generation)
    (traversal-active-p :initform nil :accessor metadata-traversal-active-p)
-   (resource-handle :initform nil :accessor metadata-resource-handle)
    (base :initarg :base :initform nil :reader storage-base)
    (limit :initarg :limit :initform nil :reader storage-limit)
    (granularity :initarg :granularity :initform nil :reader storage-granularity)
-   (storage-vector :initarg :vector :initform nil :accessor storage-vector)
    (capacity :initform 0 :accessor storage-capacity)
-   (full-range :initform nil :accessor storage-full-range)
-   (storage-token :initform nil :accessor storage-token)
-   (enumerator :initarg :enumerator :initform nil :reader storage-enumerator)
-   (keys :initarg :keys :initform nil :reader storage-keys)
-   (model :initarg :model :initform nil :reader storage-model)
-   (field :initarg :field :initform nil :reader storage-field)))
+   (full-range :initform nil :accessor storage-full-range)))
+
+(defclass side-metadata-storage (metadata-storage)
+  ((resource-handle :initform nil :accessor metadata-resource-handle)
+   (storage-vector :initarg :vector :initform nil :accessor storage-vector)
+   (storage-token :initform nil :accessor storage-token)))
 
 (defclass dense-metadata-storage (metadata-storage range-metadata) ())
-(defclass packed-bit-storage (dense-metadata-storage) ())
+(defclass packed-bit-storage (side-metadata-storage dense-metadata-storage) ())
 (defclass ordinal-bit-storage (packed-bit-storage) ())
-(defclass scalar-bit-storage (dense-metadata-storage) ())
-(defclass offered-bit-storage (metadata-storage) ())
-(defclass enumerated-offered-bit-storage (offered-bit-storage dense-metadata-storage) ())
+(defclass scalar-bit-storage (side-metadata-storage dense-metadata-storage) ())
+(defclass offered-bit-storage (metadata-storage)
+  ((model :initarg :model :initform nil :reader storage-model)
+   (field :initarg :field :initform nil :reader storage-field)))
+(defclass enumerated-offered-bit-storage (offered-bit-storage dense-metadata-storage)
+  ((enumerator :initarg :enumerator :initform nil :reader storage-enumerator)
+   (keys :initarg :keys :initform nil :reader storage-keys)))
 
 (defmethod map-construction-auxiliary-storage ((owner metadata-storage) function)
   (call-next-method)
@@ -96,9 +98,12 @@ an address interval. Other mappings need their own concrete storage methods."
 
 (defmethod map-construction-auxiliary-storage :after
     ((storage metadata-storage) function)
-  (when (storage-enumerator storage) (funcall function (storage-enumerator storage)))
-  (%map-construction-cons-storage (storage-keys storage) function)
   (when (storage-full-range storage) (funcall function (storage-full-range storage))))
+
+(defmethod map-construction-auxiliary-storage :after
+    ((storage enumerated-offered-bit-storage) function)
+  (when (storage-enumerator storage) (funcall function (storage-enumerator storage)))
+  (%map-construction-cons-storage (storage-keys storage) function))
 (defclass side-marks (mark-map packed-bit-storage) ())
 (defclass ordinal-side-marks (mark-map ordinal-bit-storage) ())
 (defclass scalar-side-marks (mark-map scalar-bit-storage) ())
@@ -127,9 +132,13 @@ an address interval. Other mappings need their own concrete storage methods."
     old))
 
 (defmethod marks-retire ((marks epoch-marks))
+  (%ensure-initialized marks)
+  (%ensure-writable marks)
+  (%check-mutation-capacity marks)
   (when (>= (%marks-epoch marks) most-positive-fixnum)
     (error 'metadata-capacity-error :metadata marks :fact :epoch-exhausted))
   (incf (%marks-epoch marks))
+  (%bump-generation marks)
   marks)
 
 (defmethod marks-active-p ((marks epoch-marks) key)
@@ -141,7 +150,8 @@ an address interval. Other mappings need their own concrete storage methods."
   (apply #'make-instance 'epoch-marks initargs))
 (defclass inline-marks (mark-map enumerated-offered-bit-storage) ())
 (defclass scalar-inline-marks (mark-map offered-bit-storage) ())
-(defclass side-forwarding (forwarding-metadata dense-metadata-storage) ())
+(defclass side-forwarding
+    (forwarding-metadata side-metadata-storage dense-metadata-storage) ())
 (defclass side-forwarding-storage (side-forwarding) ())
 (defclass object-start-marks (object-start-map packed-bit-storage) ())
 (defclass scalar-object-start-marks (object-start-map scalar-bit-storage) ())
@@ -234,8 +244,11 @@ an address interval. Other mappings need their own concrete storage methods."
 (defmethod %storage-requires-resource-p ((storage metadata-storage)) t)
 (defmethod %storage-requires-resource-p ((storage offered-bit-storage)) nil)
 
-(defun %provision-storage (storage)
-  (unless (%install-geometry storage) (setf (storage-capacity storage) 0) (return-from %provision-storage storage))
+(defgeneric %provision-storage (storage))
+(defmethod %provision-storage ((storage metadata-storage))
+  (unless (%install-geometry storage)
+    (setf (storage-capacity storage) 0)
+    (return-from %provision-storage storage))
   (let ((n (%storage-cell-count storage)))
     (setf (storage-capacity storage) n)
     ;; Geometry can resolve during construction. Runtime keeps this one owned
@@ -245,11 +258,16 @@ an address interval. Other mappings need their own concrete storage methods."
                  (= (cdr (storage-full-range storage)) (storage-limit storage)))
       (setf (storage-full-range storage)
             (cons (storage-base storage) (storage-limit storage))))
-    (when (and (%storage-requires-resource-p storage) (storage-vector storage)
-               (or (not (arrayp (storage-vector storage))) (< (array-total-size (storage-vector storage)) n)))
-      (error 'metadata-capacity-error :metadata storage :fact :insufficient-resource-handle))
-    (unless (storage-token storage) (setf (storage-token storage) (or (storage-vector storage) storage)))
     storage))
+
+(defmethod %provision-storage :after ((storage side-metadata-storage))
+  (when (and (storage-base storage) (storage-limit storage))
+    (when (and (storage-vector storage)
+               (or (not (arrayp (storage-vector storage)))
+                   (< (array-total-size (storage-vector storage)) (storage-capacity storage))))
+      (error 'metadata-capacity-error :metadata storage :fact :insufficient-resource-handle))
+    (unless (storage-token storage)
+      (setf (storage-token storage) (or (storage-vector storage) storage)))))
 
 (defmethod initialize-instance :after ((storage metadata-storage) &key)
   ;; Provisioning is construction-time and all capacity is fixed.  Logical
@@ -337,6 +355,15 @@ runs BODY zero times."
            :fact (list :invalid-value value)))
   value)
 
+(defun %check-mutation-capacity (m &optional (count 1))
+  ;; The traversal stamp never wraps or becomes a bignum. Capacity is checked
+  ;; before any physical update, including a client's field write/CAS.
+  (let ((generation (metadata-generation m)))
+    (unless (and (typep generation 'fixnum) (<= 0 generation)
+                 (typep count 'fixnum) (<= 0 count)
+                 (<= count (- most-positive-fixnum generation)))
+      (error 'metadata-capacity-error :metadata m :fact :generation-exhausted))))
+
 (defun %bump-generation (m)
   (incf (metadata-generation m)))
 
@@ -350,6 +377,7 @@ runs BODY zero times."
   (%ensure-initialized storage) (%ensure-writable storage)
   (%ensure-logical-value storage key value)
   (let ((i (%storage-cell-index storage key)))
+    (%check-mutation-capacity storage)
     (setf (sbit (storage-vector storage) i) value)
     (%bump-generation storage)
     value))
@@ -358,6 +386,7 @@ runs BODY zero times."
   (%ensure-logical-value storage key new)
   (let* ((i (%storage-cell-index storage key))
          (observed (sbit (storage-vector storage) i)))
+    (%check-mutation-capacity storage)
     (if (metadata-value-equal-p storage key observed old)
         (progn (setf (sbit (storage-vector storage) i) new)
                (%bump-generation storage)
@@ -373,14 +402,17 @@ runs BODY zero times."
 (defun %scalar-set (storage key value)
   (%ensure-initialized storage) (%ensure-writable storage)
   (%ensure-logical-value storage key value)
-  (setf (aref (storage-vector storage) (%storage-cell-index storage key)) value)
-  (%bump-generation storage)
+  (let ((index (%storage-cell-index storage key)))
+    (%check-mutation-capacity storage)
+    (setf (aref (storage-vector storage) index) value)
+    (%bump-generation storage))
   value)
 (defun %scalar-cas (storage key old new)
   (%ensure-initialized storage) (%ensure-writable storage)
   (%ensure-logical-value storage key new)
   (let* ((i (%storage-cell-index storage key))
          (observed (aref (storage-vector storage) i)))
+    (%check-mutation-capacity storage)
     (if (metadata-value-equal-p storage key observed old)
         (progn (setf (aref (storage-vector storage) i) new)
                (%bump-generation storage)
@@ -421,22 +453,26 @@ runs BODY zero times."
 (defmethod metadata-set ((storage offered-bit-storage) key value)
   (%ensure-initialized storage) (%ensure-writable storage)
   (%ensure-logical-value storage key value)
-  (let ((result (%field-write storage (%offered-key storage key) value)))
-    (unless (eql result value)
-      (error 'metadata-operation-error :metadata storage :key key
-             :fact (list :field-write-result result value)))
-    (%bump-generation storage)
-    value))
+  (let ((cell (%offered-key storage key)))
+    (%check-mutation-capacity storage)
+    (let ((result (%field-write storage cell value)))
+      (unless (eql result value)
+        (error 'metadata-operation-error :metadata storage :key key
+               :fact (list :field-write-result result value)))
+      (%bump-generation storage)
+      value)))
 (defmethod metadata-cas ((storage offered-bit-storage) key old new)
   (%ensure-initialized storage) (%ensure-writable storage)
   (%ensure-logical-value storage key new)
-  (multiple-value-bind (observed success)
-      (%field-cas storage (%offered-key storage key) old new)
-    (unless (%valid-offered-value-p storage observed)
-      (error 'metadata-operation-error :metadata storage :key key
-             :fact (list :offered-cas-value-not-bit observed)))
-    (when success (%bump-generation storage))
-    (values observed (and success t))))
+  (let ((cell (%offered-key storage key)))
+    (%check-mutation-capacity storage)
+    (multiple-value-bind (observed success)
+        (%field-cas storage cell old new)
+      (unless (%valid-offered-value-p storage observed)
+        (error 'metadata-operation-error :metadata storage :key key
+               :fact (list :offered-cas-value-not-bit observed)))
+      (when success (%bump-generation storage))
+      (values observed (and success t)))))
 
 ;;; Enumerated offered storage supplies range semantics only when it has an
 ;;; explicit bounded enumerator.  Dense address geometry is the built-in
@@ -488,6 +524,9 @@ runs BODY zero times."
 
 (defmethod metadata-reset-range ((m dense-metadata-storage) range)
   (%ensure-initialized m)
+  (multiple-value-bind (start end count) (%check-range m range)
+    (declare (ignore start end))
+    (%check-mutation-capacity m count))
   ;; Validate the complete range, role reset semantics, and all keys before
   ;; the first mutation.  Runtime reset is deliberately not a rollback.  Two
   ;; index-iterating passes avoid materializing any per-cell list.
@@ -544,8 +583,8 @@ runs BODY zero times."
 
 (defun %storage-alias-p (left right)
   (or (eq left right)
-      (and (not (typep left 'offered-bit-storage))
-           (not (typep right 'offered-bit-storage))
+      (and (typep left 'side-metadata-storage)
+           (typep right 'side-metadata-storage)
            (eq (storage-token left) (storage-token right)))
       (and (plusp (storage-capacity left)) (plusp (storage-capacity right))
            (multiple-value-bind (left-backing left-plane left-cell)
@@ -566,6 +605,9 @@ runs BODY zero times."
     (error 'metadata-alias-error :metadata source :fact :projection-alias))
   (unless (%dense-domain-compatible-p source destination)
     (error 'metadata-key-error :metadata source :fact :incompatible-projection-domain))
+  ;; Fine source cells can repeatedly update one coarse destination cell.
+  ;; Reserve room for source visits, not merely distinct destination cells.
+  (%check-mutation-capacity destination (storage-capacity source))
   (let ((sgen (metadata-generation source))
         (dgen (metadata-generation destination))
         (base (storage-base source))
@@ -588,7 +630,7 @@ runs BODY zero times."
 ;;; -------------------------------------------------------------------------
 ;;; Transfer preflight and role-specific primary methods.
 
-(defmethod metadata-cell-identity ((storage metadata-storage) key)
+(defmethod metadata-cell-identity ((storage side-metadata-storage) key)
   ;; Whole-domain storage admission establishes neighbor preservation. This
   ;; query checks the actual borrowed cell and lifetime before transfer.
   (%ensure-initialized storage)
@@ -697,8 +739,12 @@ runs BODY zero times."
   (declare (ignore context))
   ;; Dependencies deactivate before their resource release. No later operation
   ;; may borrow the old handle, including after failed private construction.
-  (setf (metadata-initialized-p storage) nil
-        (metadata-resource-handle storage) nil
+  (setf (metadata-initialized-p storage) nil)
+  (values))
+
+(defmethod deactivate-component :after ((storage side-metadata-storage) context)
+  (declare (ignore context))
+  (setf (metadata-resource-handle storage) nil
         (storage-vector storage) nil
         (storage-token storage) nil)
   (values))
@@ -739,6 +785,18 @@ runs BODY zero times."
                    :fact (list :abstract-logical-role condition)))))))
   storage)
 
+(defgeneric %validate-storage-representation (storage))
+(defmethod %validate-storage-representation ((storage metadata-storage))
+  storage)
+(defmethod %validate-storage-representation ((storage offered-bit-storage))
+  (unless (and (storage-model storage) (storage-field storage))
+    (error 'metadata-invalid :metadata storage
+           :fact :offered-field-requires-model-and-field))
+  (%validate-field-description storage))
+(defmethod %validate-storage-representation ((storage enumerated-offered-bit-storage))
+  (%validate-enumerated-keys storage)
+  (call-next-method))
+
 (defmethod validate-component :after ((storage metadata-storage) configuration)
   (declare (ignore configuration))
   (%provision-storage storage)
@@ -748,13 +806,7 @@ runs BODY zero times."
                (<= 0 (storage-base storage) (storage-limit storage))
                (> (storage-granularity storage) 0))
     (error 'metadata-invalid :metadata storage :fact :unresolved-bounds))
-  (when (typep storage 'enumerated-offered-bit-storage)
-    (%validate-enumerated-keys storage))
-  (when (typep storage 'offered-bit-storage)
-    (%validate-field-description storage)
-    (unless (and (storage-model storage) (storage-field storage))
-      (error 'metadata-invalid :metadata storage
-             :fact :offered-field-requires-model-and-field)))
+  (%validate-storage-representation storage)
   (when (typep storage 'atomic-metadata)
     ;; These concrete classes do not provide atomic packed updates.  An
     ;; admitted concurrent composition must use a different storage class

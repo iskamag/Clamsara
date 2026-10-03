@@ -27,6 +27,23 @@
   (clamsara:metadata-map-present marks range #'values)
   (clamsara:metadata-clear-bit marks source-key)
   (clamsara:metadata-reset-range marks range))
+
+(defun stored-metadata-boundary-probe (marks key storage)
+  ;; Controlled boundary injection; production counters never rewind. Restore
+  ;; fixture state outside attribution so its normal collector cleanup can run.
+  (let ((generation (clamsara::metadata-generation marks)))
+    (unwind-protect
+         (progn
+           (setf (clamsara::metadata-generation marks) (- most-positive-fixnum 256))
+           (let ((bytes (sb-aprof:aprof-run
+                         (lambda () (dotimes (i 256) (clamsara:metadata-set marks key 1)))
+                         :stream nil)))
+             (assert (zerop bytes))
+             (assert (= most-positive-fixnum (clamsara::metadata-generation marks)))
+             (assert (typep (clamsara::metadata-generation marks) 'fixnum))
+             (format t "~&METADATA-BOUNDARY-ALLOCATION storage=~S rounds=256 bytes=~D~%"
+                     storage bytes)))
+      (setf (clamsara::metadata-generation marks) generation))))
 (dolist (storage '(:packed :inline))
   (clamsara.quality.support:with-quality-world (world :algorithm :marksweep :mark-storage storage)
     (let ((marks (clamsara:space-marks (clamsara.quality.support:world-space world))))
@@ -38,7 +55,8 @@
                         (lambda () (dotimes (i 256) (stored-metadata-round marks range base destination-key)))
                         :stream nil)))
             (assert (zerop bytes))
-            (format t "~&METADATA-STORED-ALLOCATION storage=~S rounds=256 bytes=~D~%" storage bytes)))))))
+            (format t "~&METADATA-STORED-ALLOCATION storage=~S rounds=256 bytes=~D~%" storage bytes))
+          (stored-metadata-boundary-probe marks base storage))))))
 (let* ((marks (clamsara:make-scalar-side-marks
                :domain (clamsara:make-metadata-domain :base 4096 :limit 4160 :granularity 16)))
        (range '(4096 . 4160)))
@@ -50,5 +68,24 @@
   (let ((bytes (sb-aprof:aprof-run
                 (lambda () (dotimes (i 256) (stored-metadata-round marks range 4096 4112))) :stream nil)))
     (assert (zerop bytes))
-    (format t "~&METADATA-STORED-ALLOCATION storage=:SCALAR rounds=256 bytes=~D~%" bytes)))
+    (format t "~&METADATA-STORED-ALLOCATION storage=:SCALAR rounds=256 bytes=~D~%" bytes))
+  (stored-metadata-boundary-probe marks 4096 :scalar))
+(let ((marks (clamsara:make-epoch-marks
+               :domain (clamsara:make-metadata-domain :base 4096 :limit 4160 :granularity 16))))
+  (clamsara:initialize-component
+   marks (make-instance 'clamsara.metadata.protocol.test::provider-context :provider marks
+                        :backing (make-array 4 :initial-element 0)))
+  (clamsara:validate-component marks nil)
+  (clamsara:metadata-set-bit marks 4096)
+  (dotimes (i 64) (clamsara:marks-retire marks))
+  (setf (clamsara::metadata-generation marks) (- most-positive-fixnum 256)
+        (clamsara::%marks-epoch marks) (- most-positive-fixnum 256))
+  (let ((bytes (sb-aprof:aprof-run
+                (lambda () (dotimes (i 256) (clamsara:marks-retire marks))) :stream nil)))
+    (assert (zerop bytes))
+    (assert (= most-positive-fixnum (clamsara::metadata-generation marks)
+               (clamsara::%marks-epoch marks)))
+    (assert (= 1 (clamsara:metadata-ref marks 4096)))
+    (assert (not (clamsara:marks-active-p marks 4096)))
+    (format t "~&METADATA-EPOCH-RETIREMENT-BOUNDARY-ALLOCATION rounds=256 bytes=~D~%" bytes)))
 (format t "~&METADATA-ALLOCATION-PASS~%")

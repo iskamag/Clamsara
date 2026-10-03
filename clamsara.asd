@@ -171,6 +171,7 @@
                              (asdf:test-op :clamsara/metadata/ordinal/test)
                              (asdf:test-op :clamsara/metadata/protocol/test)
                              (asdf:test-op :clamsara/metadata/protocol/construction/test)
+                             (asdf:test-op :clamsara/metadata/storage/test)
                              (asdf:test-op :clamsara/runtime/participants/test)
                              (asdf:test-op :clamsara/runtime/reference-identity/test)
                              (asdf:test-op :clamsara/word-model/test)
@@ -307,6 +308,16 @@
              (unless (uiop:symbol-call :clamsara.metadata.protocol.construction.test
                                       :run-metadata-protocol-construction-tests)
                (error "Metadata protocol construction tests failed"))))
+
+(asdf:defsystem :clamsara/metadata/storage/test
+  :version "0.1.0"
+  :depends-on (:clamsara/host/fields/test :clamsara/metadata/protocol/test)
+  :components ((:file "test/metadata/storage"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (unless (uiop:symbol-call :clamsara.metadata.storage.test
+                                      :run-metadata-storage-tests)
+               (error "Metadata storage tests failed"))))
 
 (asdf:defsystem :clamsara/metadata/ordinal/test
   :version "0.1.0"

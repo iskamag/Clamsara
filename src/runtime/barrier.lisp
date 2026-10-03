@@ -246,7 +246,7 @@ the selected contributions, not that driver alone, establish exposure coverage."
                  (member (getf (aref (%barrier-facts barrier) index)
                                :replacement-policy)
                          '(:transform :observe-final)))
-        (multiple-value-bind (next status)
+        (multiple-value-bind (next status rejection)
             (barrier-contribution-transform
              (aref (%barrier-contributions barrier) index)
              (aref reservations index) context event location old candidate)
@@ -263,6 +263,13 @@ the selected contributions, not that driver alone, establish exposure coverage."
                  (setf candidate next))
              (%check-barrier-still-open barrier context))
             (:retry (return (values nil :retry)))
+            (:rejected
+             ;; Only an explicit normal result certifies failure atomicity.
+             ;; Never infer it from a signalled condition's class or identity.
+             (unless (and (null next) (typep rejection 'error)
+                          (eq (%context-barrier-state context) :pre-effect))
+               (%runtime-reject :invalid-barrier-transform-result))
+             (return (values nil :rejected rejection)))
             (otherwise (%runtime-reject :invalid-barrier-transform-result))))))))
 
 (defun %barrier-exposure-callbacks (barrier context operation location old
@@ -292,7 +299,7 @@ the selected contributions, not that driver alone, establish exposure coverage."
 (defun %finish-barrier-invocation (barrier context outcome guard-owned-p)
   ;; This runs on *every* exit after scratch acquisition, including a reserve
   ;; which signals/throws before returning a token. Such an unknown violation
-  ;; cannot be relabeled :RETRY or assumed failure-atomic.
+  ;; cannot be relabeled :RETRY/:REJECTED or assumed failure-atomic.
   (unless (eq (%context-barrier-state context) :failed)
     (%check-barrier-still-open barrier context)
     (unless outcome
@@ -303,7 +310,7 @@ the selected contributions, not that driver alone, establish exposure coverage."
     (let ((settled-p nil))
       (unwind-protect
            (progn
-             (when (eq outcome :retry)
+             (when (member outcome '(:retry :rejected))
                (%cancel-barrier-reservations barrier context))
              (when (find t (%context-barrier-reserved-p context))
                (%barrier-fatal barrier context :fatal-invariant))
@@ -324,16 +331,22 @@ the selected contributions, not that driver alone, establish exposure coverage."
   (unless (eq (%context-barrier-state context) :idle)
     (return-from %execute-barrier-operation (values nil nil :retry)))
   (%check-context-barrier-storage context (length (%barrier-contributions barrier)))
-  (let ((outcome nil) (guard-owned-p nil))
+  (let ((outcome nil) (guard-owned-p nil) (rejection nil))
     (setf (%context-barrier-state context) :pre-effect)
     ;; Each admitted bound context owns at most one pin. Context generations
     ;; bound the total by MOST-POSITIVE-FIXNUM; no per-call history is consumed.
     (incf (%plan-barrier-pin-count (%context-plan context)))
-    (unwind-protect
+    (multiple-value-prog1
+      (block pre-exposure
+       (unwind-protect
          (macrolet ((retry ()
                       '(progn (setf outcome :retry)
                               (return-from %execute-barrier-operation
-                                (values nil nil :retry)))))
+                                (values nil nil :retry))))
+                    (rejected (condition)
+                      `(progn (setf outcome :rejected rejection ,condition)
+                              (return-from pre-exposure
+                                (values nil nil :rejected)))))
            (fill (%context-barrier-reservations context) nil)
            (fill (%context-barrier-reserved-p context) nil)
            (when (eq (%reserve-barrier-path barrier context operation location) :retry)
@@ -354,16 +367,18 @@ the selected contributions, not that driver alone, establish exposure coverage."
                (%check-barrier-still-open barrier context))
              (setf write-p (or matched-p (member operation '(:store :root-store))))
              (when (member operation '(:read :root-read :cas))
-               (multiple-value-bind (value status)
+               (multiple-value-bind (value status condition)
                    (%transform-barrier-path barrier context
                                             (if (eq operation :root-read) :root-read :read)
                                             location raw raw)
                  (when (eq status :retry) (retry))
+                 (when (eq status :rejected) (rejected condition))
                  (setf observed value)))
              (when write-p
-               (multiple-value-bind (value status)
+               (multiple-value-bind (value status condition)
                    (%transform-barrier-path barrier context operation location raw new)
                  (when (eq status :retry) (retry))
+                 (when (eq status :rejected) (rejected condition))
                  (setf final value)))
              (when (and (eq operation :cas) (not matched-p))
                (%cancel-barrier-reservations barrier context t))
@@ -379,7 +394,10 @@ the selected contributions, not that driver alone, establish exposure coverage."
              (setf outcome :complete)
              (values (if (member operation '(:read :root-read :cas)) observed final)
                      matched-p :complete)))
-      (%finish-barrier-invocation barrier context outcome guard-owned-p))))
+         (%finish-barrier-invocation barrier context outcome guard-owned-p)))
+      ;; ERROR invokes handlers before unwinding. Deliver only after driver
+      ;; ownership has settled, so handlers cannot observe live reservations.
+      (when rejection (error rejection)))))
 
 (defun %execute-barrier-bulk-operation (barrier context locations new-values)
   "One aggregate :BULK insertion over LOCATIONS with NEW-VALUES.
@@ -398,14 +416,19 @@ operation."
                  (typep new-values 'sequence) (= (length new-values) count))
       (%runtime-reject :invalid-bulk-operation)))
   (%check-context-barrier-storage context (length (%barrier-contributions barrier)))
-  (let ((outcome nil) (guard-owned-p nil) (count (length locations)))
+  (let ((outcome nil) (guard-owned-p nil) (count (length locations)) (rejection nil))
     (setf (%context-barrier-state context) :pre-effect)
     (incf (%plan-barrier-pin-count (%context-plan context)))
-    (unwind-protect
+    (multiple-value-prog1
+      (block pre-exposure
+       (unwind-protect
          (macrolet ((retry ()
                       '(progn (setf outcome :retry)
                               (return-from %execute-barrier-bulk-operation
-                                (values nil :retry)))))
+                                (values nil :retry))))
+                    (rejected (condition)
+                      `(progn (setf outcome :rejected rejection ,condition)
+                              (return-from pre-exposure (values nil :rejected)))))
            (fill (%context-barrier-reservations context) nil)
            (fill (%context-barrier-reserved-p context) nil)
            (when (eq (%reserve-barrier-path barrier context :bulk locations) :retry)
@@ -420,10 +443,11 @@ operation."
                            locations))
                  (final new-values))
              (%check-barrier-still-open barrier context)
-             (multiple-value-bind (value status)
+             (multiple-value-bind (value status condition)
                  (%transform-barrier-path barrier context :bulk locations
                                           old new-values)
                (when (eq status :retry) (retry))
+               (when (eq status :rejected) (rejected condition))
                (setf final value))
              (setf (%context-barrier-state context) :exposing)
              (%barrier-exposure-callbacks
@@ -436,7 +460,8 @@ operation."
               barrier context :bulk locations old old final nil))
            (setf outcome :complete)
            (values count :stored))
-      (%finish-barrier-invocation barrier context outcome guard-owned-p))))
+         (%finish-barrier-invocation barrier context outcome guard-owned-p)))
+      (when rejection (error rejection)))))
 
 (defun %barrier-store-operation (barrier context location new operation)
   (multiple-value-bind (value matched-p status)

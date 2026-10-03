@@ -215,6 +215,7 @@
                              (asdf:test-op :clamsara/quality/barrier-history/test)
                              (asdf:test-op :clamsara/quality/root-read/test)
                              (asdf:test-op :clamsara/quality/barrier-final/test)
+                             (asdf:test-op :clamsara/quality/barrier-rejection/test)
                              (asdf:test-op :clamsara/quality/barrier-admission/test)
                              (asdf:test-op :clamsara/quality/allocation/test)
                              (asdf:test-op :clamsara/quality/kind-snapshots/test)
@@ -251,6 +252,15 @@
              (declare (ignore operation component))
              (unless (uiop:symbol-call :clamsara.quality.barrier-history :run-barrier-final-tests)
                (error "Final-value barrier validation failed"))))
+
+(asdf:defsystem :clamsara/quality/barrier-rejection/test
+  :version "0.1.0"
+  :depends-on (:clamsara/quality/barrier-final/test)
+  :components ((:file "test/quality/barrier-rejection"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (unless (uiop:symbol-call :clamsara.quality.barrier-history :run-barrier-rejection-tests)
+               (error "Expected transform rejection failed"))))
 
 (asdf:defsystem :clamsara/quality/root-read/test
   :version "0.1.0"

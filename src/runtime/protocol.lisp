@@ -36,7 +36,12 @@
 (defgeneric barrier-contribution-admit
     (contribution reservation context operation location))
 (defgeneric barrier-contribution-transform
-    (contribution reservation context operation location old candidate))
+    (contribution reservation context operation location old candidate)
+  (:documentation "Return candidate/:COMPLETE, NIL/:RETRY, or NIL/:REJECTED and
+an owner-preallocated ERROR condition. A normal :REJECTED result certifies a
+failure-atomic refusal before exposure; all reservations remain cancelable.
+The driver cancels them and releases its guard/pin before signaling that exact
+condition. Signaling/throwing inside a callback remains an unknown fatal fault."))
 (defgeneric barrier-contribution-before-exposure
     (contribution reservation context operation location old final))
 (defgeneric barrier-contribution-after-exposure

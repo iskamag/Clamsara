@@ -76,11 +76,11 @@
 (defmethod barrier-contribution-transform :around
     ((r rule) reservation context operation location old candidate)
   (declare (ignore reservation operation old candidate))
-  (multiple-value-bind (value status) (call-next-method)
+  (multiple-value-bind (value status rejection) (call-next-method)
     (phase-hook r :transform context location)
     (values value (if (and *capture* (eq *mode* :invalid) (eq r *hook-rule*)
                            (eq context *hook-context*) (eq *hook-phase* :transform))
-                      :invalid-status status))))
+                      :invalid-status status) rejection)))
 (defmethod barrier-contribution-before-exposure :around
     ((r rule) reservation context operation location old final)
   (declare (ignore reservation operation old final))

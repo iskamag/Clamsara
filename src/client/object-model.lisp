@@ -23,6 +23,16 @@
 (defgeneric map-reference-locations (model start function))
 (defgeneric map-weak-descriptors (model start function))
 (defgeneric map-ephemeron-descriptors (model start function))
+(defgeneric conditional-descriptor-count (model source)
+  (:documentation "Return the actual protected ordinary or staged source's
+nonnegative fixnum count of weak descriptors plus ephemeron pairs. It covers
+the same dense set as CONDITIONAL-LOCATION-ORDINAL, including an empty set."))
+(defgeneric conditional-location-ordinal (model source location)
+  (:documentation "During an ordinary or staged conditional mapper callback,
+return its source-local dense descriptor ordinal and total descriptor count.
+Both ephemeron halves share one ordinal. Ordinals are stable under admitted
+protection and movement, independent of mapper order and opaque identities.
+Reject an expired, foreign, strong or substituted-source borrow."))
 (defgeneric load-reference (model location &optional order))
 (defgeneric store-reference-raw (model location value &optional order))
 (defgeneric cas-reference-raw (model location old new order))

@@ -118,6 +118,16 @@
                                       :run-v14-barrier-contracts)
                (error "Barrier contracts failed"))))
 
+(asdf:defsystem :clamsara/runtime/conditionals/test
+  :version "0.1.0"
+  :depends-on (:clamsara/quality/support :clamsara/word-model)
+  :components ((:file "test/runtime/conditionals"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (unless (uiop:symbol-call :clamsara.runtime.conditionals.test
+                                      :run-conditional-tests)
+               (error "Conditional replay failed"))))
+
 (asdf:defsystem :clamsara/host/test
   :version "0.1.0"
   :depends-on (:clamsara/host-base)
@@ -175,6 +185,7 @@
                              (asdf:test-op :clamsara/runtime/participants/test)
                              (asdf:test-op :clamsara/runtime/reference-identity/test)
                              (asdf:test-op :clamsara/word-model/test)
+                             (asdf:test-op :clamsara/runtime/conditionals/test)
                              (asdf:test-op :clamsara/runtime/checkpoint/test)
                              (asdf:test-op :clamsara/acceptance/test)
                              (asdf:test-op :clamsara/quality/driver-quiescence/test)

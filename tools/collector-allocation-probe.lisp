@@ -14,7 +14,8 @@
      :ignore-inherited-configuration))
   (asdf:load-system :clamsara/quality/generational/test :force :all)
   (asdf:load-system :clamsara/metadata/ordinal/test :force t)
-  (asdf:load-system :clamsara/word-model/test :force t))
+  (asdf:load-system :clamsara/word-model/test :force t)
+  (asdf:load-system :clamsara/runtime/conditionals/test :force t))
 
 (defvar *allocation-probe-positive-control* nil)
 (defun allocation-probe-positive-control ()
@@ -92,3 +93,6 @@
 
 (dolist (algorithm '(:semispace :marksweep))
   (clamsara.runtime.word-model.test:run-word-model-allocation-rounds algorithm))
+
+(dolist (owner '(:host :word))
+  (clamsara.runtime.conditionals.test::run-conditional-allocation-rounds owner))

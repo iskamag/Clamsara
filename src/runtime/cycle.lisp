@@ -235,12 +235,50 @@
                      (trace-reference (%cycle-trace cycle) original)
                      cleared-value)))))
 
-(defun %stage-conditional (cycle kind identity source original-key original-value
+(defun %conditional-replay-fail (cycle)
+  (setf (%cycle-conditional-match-p cycle) nil)
+  (when (eq (%cycle-conditional-mode cycle) :stage)
+    (trace-fail (%cycle-trace cycle) :weak-storage-exhausted))
+  nil)
+
+(defun %conditional-location-index (cycle location)
+  (unless (%cycle-conditional-match-p cycle)
+    (return-from %conditional-location-index nil))
+  (let* ((base (%cycle-current-conditional-index cycle))
+         (source (%cycle-current-start cycle))
+         (model (configuration-object-model (%cycle-configuration cycle))))
+    (multiple-value-bind (ordinal count)
+        (conditional-location-ordinal model source location)
+      (unless (and (typep ordinal 'fixnum) (typep count 'fixnum)
+                   (< -1 ordinal count))
+        (return-from %conditional-location-index (%conditional-replay-fail cycle)))
+      (if (eq (%cycle-conditional-mode cycle) :stage)
+          (unless (= count (- (%conditional-count cycle) base))
+            (return-from %conditional-location-index (%conditional-replay-fail cycle)))
+          (progn
+            (when (> count (- (%conditional-count cycle) base))
+              (return-from %conditional-location-index (%conditional-replay-fail cycle)))
+            ;; Cardinality must describe exactly this staged source span. No
+            ;; order or representation of the provider's EQL IDs is inferred.
+            (let ((end (+ base count)))
+              (unless (and (eq source (aref (%conditional-source cycle) (1- end)))
+                           (or (= end (%conditional-count cycle))
+                               (not (eq source (aref (%conditional-source cycle) end)))))
+                (return-from %conditional-location-index (%conditional-replay-fail cycle))))))
+      (+ base ordinal))))
+
+(defun %conditional-pair-index (cycle key-location value-location)
+  (let ((value-index (%conditional-location-index cycle value-location)))
+    (when value-index
+      (let ((key-index (%conditional-location-index cycle key-location)))
+        (if (eql key-index value-index) value-index
+            (%conditional-replay-fail cycle))))))
+
+(defun %stage-conditional (cycle index kind identity source original-key original-value
                            new-key new-value clear-key-p)
-  (let ((index (%conditional-count cycle)))
-    (when (>= index (length (%conditional-source cycle)))
-      (trace-fail (%cycle-trace cycle) :weak-storage-exhausted)
-      (return-from %stage-conditional nil))
+  (when index
+    (when (aref (%conditional-kind cycle) index)
+      (return-from %stage-conditional (%conditional-replay-fail cycle)))
     (setf (aref (%conditional-source cycle) index) source
           (aref (%conditional-kind cycle) index) kind
           (aref (%conditional-id cycle) index) identity
@@ -249,23 +287,26 @@
           (aref (%conditional-new-key cycle) index) new-key
           (aref (%conditional-new-value cycle) index) new-value
           (aref (%conditional-clear-key-p cycle) index) clear-key-p)
-    (incf (%conditional-count cycle))
     t))
 
 (defun %stage-weak-descriptor (cycle identity location cleared-value)
-  (let* ((model (configuration-object-model (%cycle-configuration cycle)))
-         (original (load-reference model location))
-         (corrected (%conditional-corrected-reference
-                     cycle original cleared-value)))
-    (%stage-conditional cycle :weak identity (%cycle-current-start cycle)
-                        nil original nil corrected nil))
+  (let* ((index (%conditional-location-index cycle location))
+         (model (configuration-object-model (%cycle-configuration cycle))))
+    (unless index (return-from %stage-weak-descriptor (values)))
+    (let* ((original (load-reference model location))
+           (corrected (%conditional-corrected-reference
+                       cycle original cleared-value)))
+      (%stage-conditional cycle index :weak identity (%cycle-current-start cycle)
+                          nil original nil corrected nil)))
   (values))
 
 (defun %stage-ephemeron-descriptor (cycle identity key-location value-location
                                     clear-key-p cleared-key cleared-value)
   (let* ((model (configuration-object-model (%cycle-configuration cycle)))
-         ;; Value-first preserves the inactive cleared-value rule.
-         (original-value (load-reference model value-location))
+         (index (%conditional-pair-index cycle key-location value-location)))
+    (unless index (return-from %stage-ephemeron-descriptor (values)))
+    ;; Value-first preserves the inactive cleared-value rule.
+    (let* ((original-value (load-reference model value-location))
          (original-key (load-reference model key-location))
          (inactive-p
            (reference-encoding-equal-p model original-value cleared-value))
@@ -283,17 +324,33 @@
                   (%conditional-corrected-reference
                    cycle original-value cleared-value))
                  (t cleared-value))))
-    (%stage-conditional cycle :ephemeron identity (%cycle-current-start cycle)
-                        original-key original-value new-key new-value clear-key-p))
+      (%stage-conditional cycle index :ephemeron identity (%cycle-current-start cycle)
+                          original-key original-value new-key new-value clear-key-p)))
   (values))
 
 (defun %stage-discovery-conditionals (cycle space start)
   (declare (ignore space))
-  (setf (%cycle-current-start cycle) start)
-  (let ((model (configuration-object-model (%cycle-configuration cycle))))
+  (setf (%cycle-current-start cycle) start
+        (%cycle-current-conditional-index cycle) (%conditional-count cycle)
+        (%cycle-conditional-mode cycle) :stage
+        (%cycle-conditional-match-p cycle) t)
+  (let* ((model (configuration-object-model (%cycle-configuration cycle)))
+         (base (%conditional-count cycle))
+         (count (conditional-descriptor-count model start)))
+    ;; Reserve before any callback, so an entirely omitted set cannot vanish.
+    (unless (and (typep count 'fixnum) (<= 0 count)
+                 (<= count (- (length (%conditional-source cycle)) base)))
+      (%conditional-replay-fail cycle)
+      (return-from %stage-discovery-conditionals (values)))
+    (incf (%conditional-count cycle) count)
+    (fill (%conditional-source cycle) start :start base :end (+ base count))
+    (fill (%conditional-kind cycle) nil :start base :end (+ base count))
     (map-weak-descriptors model start (%cycle-weak-callback cycle))
     (map-ephemeron-descriptors
      model start (%cycle-conditional-ephemeron-callback cycle)))
+  (loop for index from (%cycle-current-conditional-index cycle) below (%conditional-count cycle)
+        unless (aref (%conditional-kind cycle) index)
+          do (%conditional-replay-fail cycle))
   (values))
 
 (defun %stage-all-conditionals (cycle)
@@ -311,26 +368,35 @@
 
 (defun %conditional-check-or-commit-weak (cycle identity location cleared-value)
   (declare (ignore cleared-value))
-  (let* ((index (%cycle-current-conditional-index cycle))
+  (let* ((index (%conditional-location-index cycle location))
          (model (configuration-object-model (%cycle-configuration cycle))))
-    (when (eql identity (aref (%conditional-id cycle) index))
+    (unless index (return-from %conditional-check-or-commit-weak (values)))
+    (if (and (eql identity (aref (%conditional-id cycle) index))
+             (eq (aref (%conditional-kind cycle) index)
+                 (if (eq (%cycle-conditional-mode cycle) :commit) :validated-weak :weak)))
       (let ((observed (load-reference model location)))
         (unless (reference-encoding-equal-p
                  model observed (aref (%conditional-original-value cycle) index))
+          (%conditional-replay-fail cycle)
           (return-from %conditional-check-or-commit-weak (values)))
         (when (eq (%cycle-conditional-mode cycle) :commit)
           (store-reference-raw
            model location (aref (%conditional-new-value cycle) index)))
-        (setf (%cycle-conditional-match-p cycle) t))))
+        (setf (aref (%conditional-kind cycle) index)
+              (if (eq (%cycle-conditional-mode cycle) :commit) :committed-weak :validated-weak)))
+      (%conditional-replay-fail cycle)))
   (values))
 
 (defun %conditional-check-or-commit-ephemeron
     (cycle identity key-location value-location clear-key-p
      cleared-key cleared-value)
   (declare (ignore cleared-key cleared-value))
-  (let* ((index (%cycle-current-conditional-index cycle))
+  (let* ((index (%conditional-pair-index cycle key-location value-location))
          (model (configuration-object-model (%cycle-configuration cycle))))
-    (when (and (eql identity (aref (%conditional-id cycle) index))
+    (unless index (return-from %conditional-check-or-commit-ephemeron (values)))
+    (if (and (eql identity (aref (%conditional-id cycle) index))
+               (eq (aref (%conditional-kind cycle) index)
+                   (if (eq (%cycle-conditional-mode cycle) :commit) :validated-ephemeron :ephemeron))
                (eql (and clear-key-p t)
                     (and (aref (%conditional-clear-key-p cycle) index) t)))
       ;; Value first, as in every other ephemeron pass.
@@ -341,6 +407,7 @@
                   model value (aref (%conditional-original-value cycle) index))
                  (reference-encoding-equal-p
                   model key (aref (%conditional-original-key cycle) index)))
+          (%conditional-replay-fail cycle)
           (return-from %conditional-check-or-commit-ephemeron (values)))
         (when (eq (%cycle-conditional-mode cycle) :commit)
           (store-reference-raw
@@ -352,29 +419,38 @@
           (let ((new-key (aref (%conditional-new-key cycle) index)))
             (unless (reference-encoding-equal-p model key new-key)
               (store-reference-raw model key-location new-key))))
-        (setf (%cycle-conditional-match-p cycle) t))))
+        (setf (aref (%conditional-kind cycle) index)
+              (if (eq (%cycle-conditional-mode cycle) :commit) :committed-ephemeron :validated-ephemeron)))
+      (%conditional-replay-fail cycle)))
   (values))
 
 (defun %check-or-commit-conditionals (cycle mode)
   (let ((model (configuration-object-model (%cycle-configuration cycle))))
-    (dotimes (index (%conditional-count cycle) (values :complete nil))
+    (loop with index = 0 while (< index (%conditional-count cycle))
+          for source = (aref (%conditional-source cycle) index)
+          for end = (loop for next from (1+ index) below (%conditional-count cycle)
+                          while (eq source (aref (%conditional-source cycle) next))
+                          finally (return next)) do
       (setf (%cycle-current-conditional-index cycle) index
+            (%cycle-current-start cycle) source
             (%cycle-conditional-mode cycle) mode
-            (%cycle-conditional-match-p cycle) nil)
-      (let ((source (aref (%conditional-source cycle) index)))
-        (ecase (aref (%conditional-kind cycle) index)
-          (:weak
-           (map-weak-descriptors
-            model source (%cycle-conditional-weak-check-callback cycle)))
-          (:ephemeron
-           (map-ephemeron-descriptors
-            model source
-            (%cycle-conditional-ephemeron-check-callback cycle)))))
+            (%cycle-conditional-match-p cycle) t)
+      (unless (eql (conditional-descriptor-count model source) (- end index))
+        (return-from %check-or-commit-conditionals
+          (values :failed (if (eq mode :commit) :post-publication-failure :weak-storage-exhausted))))
+      (map-weak-descriptors model source (%cycle-conditional-weak-check-callback cycle))
+      (map-ephemeron-descriptors model source (%cycle-conditional-ephemeron-check-callback cycle))
+      (loop for row from index below end
+            unless (member (aref (%conditional-kind cycle) row)
+                           (if (eq mode :commit)
+                               '(:committed-weak :committed-ephemeron)
+                               '(:validated-weak :validated-ephemeron)))
+              do (%conditional-replay-fail cycle))
       (unless (%cycle-conditional-match-p cycle)
-        (return (values :failed
-                        (if (eq mode :commit)
-                            :post-publication-failure
-                            :weak-storage-exhausted)))))))
+        (return-from %check-or-commit-conditionals
+          (values :failed (if (eq mode :commit) :post-publication-failure :weak-storage-exhausted))))
+      (setf index end))
+    (values :complete nil)))
 
 (defun %cancel-ready (plan cycle ready-space-count ready-participant-count)
   (dotimes (index ready-participant-count)

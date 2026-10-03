@@ -285,6 +285,8 @@
    #:map-staged-weak-descriptors
    #:map-trace-discoveries
    #:map-weak-descriptors
+   #:conditional-descriptor-count
+   #:conditional-location-ordinal
    #:mark-consumer
    #:mark-demo-plan
    #:mark-map

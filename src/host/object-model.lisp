@@ -81,7 +81,7 @@ actual admitted element count; no per-object layout vector is made."
 (defstruct (host-reference-location
             (:constructor %make-host-location (&key model)))
   model descriptor generation word-index identity strength active
-  stage stage-generation)
+  stage stage-generation conditional-ordinal)
 
 (defstruct (host-location-handle
             (:constructor %make-host-handle ()))
@@ -1332,7 +1332,7 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
 
 (defun %host-borrow-location
     (model descriptor generation word-index identity strength
-     &optional stage stage-generation)
+     &optional stage stage-generation conditional-ordinal)
   (let ((location
           (loop for candidate across (host-model-locations model)
                 unless (host-reference-location-active candidate)
@@ -1345,12 +1345,14 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
           (host-reference-location-strength location) strength
           (host-reference-location-stage location) stage
           (host-reference-location-stage-generation location) stage-generation
+          (host-reference-location-conditional-ordinal location) conditional-ordinal
           (host-reference-location-active location) t)
     location))
 
 (defun %host-release-location (location)
   (setf (host-reference-location-active location) nil
-        (host-reference-location-stage location) nil)
+        (host-reference-location-stage location) nil
+        (host-reference-location-conditional-ordinal location) nil)
   (values))
 
 (defun %host-descriptor-published-p (model descriptor)
@@ -1406,6 +1408,40 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
 (defmethod reference-location-object-address
     ((model host-object-model) location)
   (%host-location-object-address model location))
+
+(defun %host-conditional-kind (model source)
+  (if (typep source 'host-staged-object)
+      (host-staged-object-kind (%host-validate-active-stage model source))
+      (aref (host-model-descriptor-kinds model)
+            (%host-normalized-descriptor-index model source))))
+
+(defun %host-conditional-count (kind)
+  (+ (length (host-object-kind-description-weak-descriptions kind))
+     (length (host-object-kind-description-ephemeron-descriptions kind))))
+
+(defmethod conditional-descriptor-count ((model host-object-model) source)
+  (%host-conditional-count (%host-conditional-kind model source)))
+
+(defmethod conditional-location-ordinal
+    ((model host-object-model) source location)
+  (%host-validate-location model location)
+  (let* ((stage (host-reference-location-stage location))
+         (descriptor (host-reference-location-descriptor location))
+         (kind (if stage
+                   (progn
+                     (unless (eq source stage) (error "Substituted conditional source"))
+                     (host-staged-object-kind stage))
+                   (progn
+                     (unless (= descriptor (%host-normalized-descriptor-index model source))
+                       (error "Substituted conditional source"))
+                     (aref (host-model-descriptor-kinds model) descriptor))))
+         (ordinal (host-reference-location-conditional-ordinal location))
+         (count (%host-conditional-count kind)))
+    (unless (and (member (host-reference-location-strength location)
+                         '(:weak :ephemeron-key :ephemeron-value))
+                 (typep ordinal 'fixnum) (<= 0 ordinal) (< ordinal count))
+      (error "Not a borrowed conditional descriptor"))
+    (values ordinal count)))
 
 (defun (setf %host-location-value) (value location)
   (let ((stage (host-reference-location-stage location))
@@ -1536,6 +1572,7 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
          (kind (aref (host-model-descriptor-kinds model) descriptor)))
     (loop for description across
           (host-object-kind-description-weak-descriptions kind)
+          for ordinal from 0
           do (let* ((identity
                       (host-weak-location-description-identity description))
                     (location
@@ -1545,7 +1582,7 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
                        (%host-object-word-index
                         model descriptor
                         (host-weak-location-description-offset description))
-                       identity :weak)))
+                       identity :weak nil nil ordinal)))
                (unwind-protect
                   (funcall function identity location
                            (host-weak-location-description-cleared-value
@@ -1563,6 +1600,7 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
            (aref (host-model-descriptor-generations model) descriptor)))
     (loop for description across
           (host-object-kind-description-ephemeron-descriptions kind)
+          for ordinal from (length (host-object-kind-description-weak-descriptions kind))
           do (let* ((identity
                       (host-ephemeron-description-identity description))
                     (key
@@ -1571,7 +1609,7 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
                        (%host-object-word-index
                         model descriptor
                         (host-ephemeron-description-key-offset description))
-                       identity :ephemeron-key))
+                       identity :ephemeron-key nil nil ordinal))
                     (value nil))
                (unwind-protect
                     (progn
@@ -1582,7 +1620,7 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
                               model descriptor
                               (host-ephemeron-description-value-offset
                                description))
-                             identity :ephemeron-value))
+                             identity :ephemeron-value nil nil ordinal))
                       (funcall
                        function identity key value
                        (host-ephemeron-description-clear-key-p description)
@@ -1836,6 +1874,7 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
   (loop for description across
         (host-object-kind-description-weak-descriptions
          (host-staged-object-kind stage))
+        for ordinal from 0
         do (let* ((identity
                     (host-weak-location-description-identity description))
                   (location
@@ -1844,7 +1883,7 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
                      (host-staged-object-descriptor-generation stage)
                      (floor (host-weak-location-description-offset description) 8)
                      identity :weak stage
-                     (host-staged-object-generation stage))))
+                     (host-staged-object-generation stage) ordinal)))
              (unwind-protect
                 (funcall function identity location
                          (host-weak-location-description-cleared-value
@@ -1861,6 +1900,8 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
   (loop for description across
         (host-object-kind-description-ephemeron-descriptions
          (host-staged-object-kind stage))
+        for ordinal from (length (host-object-kind-description-weak-descriptions
+                                  (host-staged-object-kind stage)))
         do (let* ((identity
                     (host-ephemeron-description-identity description))
                   (key
@@ -1870,7 +1911,7 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
                      (floor (host-ephemeron-description-key-offset description)
                             8)
                      identity :ephemeron-key stage
-                     (host-staged-object-generation stage)))
+                     (host-staged-object-generation stage) ordinal))
                   (value nil))
              (unwind-protect
                   (progn
@@ -1882,7 +1923,7 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
                             (host-ephemeron-description-value-offset description)
                             8)
                            identity :ephemeron-value stage
-                           (host-staged-object-generation stage)))
+                           (host-staged-object-generation stage) ordinal))
                     (funcall
                      function identity key value
                      (host-ephemeron-description-clear-key-p description)

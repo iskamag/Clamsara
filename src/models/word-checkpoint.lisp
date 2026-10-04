@@ -81,6 +81,7 @@
               (and (staged-object-p stage) (eq model (staged-object-owner stage))
                    (eql index (staged-object-index stage)) (eql 0 (staged-object-borrows stage))
                    (null (staged-object-future-address stage)) (null (staged-object-future-generation stage))
+                   (null (staged-object-scratch-address stage))
                    (member (staged-object-state stage) '(:free :active :installed))
                    (typep (staged-object-generation stage) '(integer 0 #.most-positive-fixnum))
                    (if (eq :free (staged-object-state stage))

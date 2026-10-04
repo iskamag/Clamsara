@@ -102,6 +102,10 @@
                    (eql 0 (host-staged-object-borrows stage))
                    (null (host-staged-object-future-address stage))
                    (null (host-staged-object-future-generation stage))
+                   ;; The reference physical codec waits for the shared
+                   ;; scratch owner's boundary; it cannot infer a resumable
+                   ;; transaction from an opaque buffer address alone.
+                   (null (host-staged-object-scratch-address stage))
                    (typep (host-staged-object-generation stage) '(integer 0 #.most-positive-fixnum))
                    (<= (host-staged-object-generation stage) (floor (- most-positive-fixnum index) limit))
                    (if (eq :free (host-staged-object-state stage))

@@ -22,6 +22,7 @@
   (asdf:load-system :clamsara/runtime/location-handle-lifecycle/test :force t)
   (asdf:load-system :clamsara/runtime/staging-ownership/test :force t)
   (asdf:load-system :clamsara/runtime/staging-destinations/test :force t)
+  (asdf:load-system :clamsara/runtime/staging-buffer/test :force t)
   (asdf:load-system :clamsara/runtime/space-selection/test :force t)
   (asdf:load-system :clamsara/runtime/unknown-exits/test :force t)
   (asdf:load-system :clamsara/runtime/root-identity/test :force t)
@@ -138,6 +139,11 @@
 
 (clamsara.runtime.root-identity.test:run-root-identity-allocation-rounds nil)
 (clamsara.runtime.root-identity.test:run-root-identity-allocation-rounds t)
+
+(clamsara.runtime.staging-buffer.test:run-staging-buffer-allocation-rounds
+ 'clamsara.runtime.staging-destinations.test::host-offer)
+(clamsara.runtime.staging-buffer.test:run-staging-buffer-allocation-rounds
+ 'clamsara.runtime.staging-destinations.test::word-offer)
 
 (dolist (owner '(:host :word))
   (dolist (scope '((:semispace :copy) (:marksweep :mark)

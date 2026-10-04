@@ -94,7 +94,7 @@ actual admitted element count; no per-object layout vector is made."
   (pool-index nil :read-only t) free-next (borrows 0)
   model (state :free) (generation 0) source destination size alignment kind
   descriptor descriptor-index descriptor-generation bytes words
-  future-address future-generation)
+  future-address future-generation scratch-address)
 
 (defclass host-object-model ()
   ((profile :initarg :profile :initform :sequential-host
@@ -1427,7 +1427,7 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
   (let ((stage (host-reference-location-stage location))
         (index (host-reference-location-word-index location)))
     (if stage
-        (aref (host-staged-object-words stage) index)
+        (aref (%host-stage-word-storage stage) (+ (%host-stage-word-offset stage) index))
         (aref (host-model-words (host-reference-location-model location))
               index))))
 
@@ -1550,7 +1550,7 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
   (let ((stage (host-reference-location-stage location))
         (index (host-reference-location-word-index location)))
     (if stage
-        (setf (aref (host-staged-object-words stage) index) value)
+        (setf (aref (%host-stage-word-storage stage) (+ (%host-stage-word-offset stage) index)) value)
         (setf (aref (host-model-words
                      (host-reference-location-model location)) index)
               value)))
@@ -1900,6 +1900,25 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
 
 ;;; Staged representation facility -------------------------------------------
 
+(defmethod make-object-staging-buffer ((model host-bound-object-model) capacity quantum)
+  (%host-bound-model model)
+  (%make-fixed-staging-buffer model capacity quantum))
+(defmethod object-staging-address ((model host-bound-object-model) buffer offset)
+  (%host-bound-model model)
+  (%fixed-staging-address model buffer offset))
+(defun %host-stage-byte-storage (stage)
+  (let ((address (host-staged-object-scratch-address stage)))
+    (if address (fixed-staging-buffer-bytes (fixed-staging-address-buffer address))
+        (host-staged-object-bytes stage))))
+(defun %host-stage-word-storage (stage)
+  (let ((address (host-staged-object-scratch-address stage)))
+    (if address (fixed-staging-buffer-words (fixed-staging-address-buffer address))
+        (host-staged-object-words stage))))
+(defun %host-stage-byte-offset (stage)
+  (let ((address (host-staged-object-scratch-address stage)))
+    (if address (fixed-staging-address-offset address) 0)))
+(defun %host-stage-word-offset (stage) (/ (%host-stage-byte-offset stage) 8))
+
 (defun %host-stage-receipt (model stage generation)
   (+ (* generation (length (host-model-stages model))) (host-staged-object-pool-index stage)))
 (defun %host-available-stage (model)
@@ -1910,10 +1929,14 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
   (%host-bound-model model)
   (let* ((descriptor (%host-normalized-descriptor-index model source))
          (size (aref (host-model-sizes model) descriptor))
+         (alignment (aref (host-model-alignments model) descriptor))
+         (scratch (and (fixed-staging-address-p address) address))
          (stage (%host-available-stage model)))
-    (unless (and stage (integerp address)
-                 (integerp byte-capacity) (>= byte-capacity size)
-                 (<= size (length (host-staged-object-bytes stage))))
+    (unless (and stage (integerp byte-capacity) (>= byte-capacity size)
+                 (if scratch
+                     (and (zerop (mod (fixed-staging-address-offset scratch) alignment))
+                          (%staging-interval-free-p model scratch size))
+                     (and (integerp address) (<= size (length (host-staged-object-bytes stage))))))
       (error "Staged representation capacity exhausted"))
     (when (>= (host-staged-object-generation stage)
               (floor (- most-positive-fixnum (host-staged-object-pool-index stage))
@@ -1922,29 +1945,25 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
     (let* ((start (%host-descriptor-start model descriptor))
            (byte-start (%host-arena-byte-index-at-address model start))
            (word-start (%host-arena-word-index-at-address model start)))
-      (dotimes (index size)
-        (setf (aref (host-staged-object-bytes stage) index)
-              (aref (host-model-arena model) (+ byte-start index))))
-      (dotimes (index (ceiling size 8))
-        (setf (aref (host-staged-object-words stage) index)
-              (aref (host-model-words model) (+ word-start index))))
-      (setf (host-staged-object-generation stage)
-            (1+ (host-staged-object-generation stage))
-            (host-staged-object-source stage) start
-            (host-staged-object-destination stage) address
-            (host-staged-object-size stage) size
-            (host-staged-object-alignment stage)
-            (aref (host-model-alignments model) descriptor)
-            (host-staged-object-kind stage)
-            (aref (host-model-descriptor-kinds model) descriptor)
-            (host-staged-object-descriptor stage)
-            (aref (host-model-descriptor-kinds model) descriptor)
+      ;; Capture the exclusive owner before copying any byte. An unknown exit
+      ;; cannot leave partially written scratch available for another copy.
+      (setf (host-staged-object-generation stage) (1+ (host-staged-object-generation stage))
+            (host-staged-object-source stage) start (host-staged-object-destination stage) address
+            (host-staged-object-size stage) size (host-staged-object-alignment stage) alignment
+            (host-staged-object-kind stage) (aref (host-model-descriptor-kinds model) descriptor)
+            (host-staged-object-descriptor stage) (aref (host-model-descriptor-kinds model) descriptor)
             (host-staged-object-descriptor-index stage) descriptor
-            (host-staged-object-descriptor-generation stage)
-            (aref (host-model-descriptor-generations model) descriptor)
-            (host-staged-object-state stage) :active
+            (host-staged-object-descriptor-generation stage) (aref (host-model-descriptor-generations model) descriptor)
+            (host-staged-object-scratch-address stage) scratch (host-staged-object-state stage) :active
             (host-model-free-stages model) (host-staged-object-free-next stage)
             (host-staged-object-free-next stage) nil)
+      (when scratch (%claim-staging-interval model scratch size stage))
+      (dotimes (index size)
+        (setf (aref (%host-stage-byte-storage stage) (+ (%host-stage-byte-offset stage) index))
+              (aref (host-model-arena model) (+ byte-start index))))
+      (dotimes (index (ceiling size 8))
+        (setf (aref (%host-stage-word-storage stage) (+ (%host-stage-word-offset stage) index))
+              (aref (host-model-words model) (+ word-start index))))
       (values stage size))))
 
 (defun %host-validate-active-stage (model stage)
@@ -1952,6 +1971,8 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
                (eq model (host-staged-object-model stage))
                (eq :active (host-staged-object-state stage)))
     (error "Foreign or inactive staged representation"))
+  (%require-staging-interval model (host-staged-object-scratch-address stage)
+                             (host-staged-object-size stage) stage)
   stage)
 
 (defmethod reserve-staged-object-destination ((model host-object-model) stage address)
@@ -1962,6 +1983,10 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
     (return-from reserve-staged-object-destination (values nil :failed :inactive-stage)))
   (unless (zerop (host-staged-object-borrows stage))
     (return-from reserve-staged-object-destination (values nil :failed :stage-borrowed)))
+  (when (and (host-staged-object-scratch-address stage)
+             (not (%staging-interval-owned-p model (host-staged-object-scratch-address stage)
+                                             (host-staged-object-size stage) stage)))
+    (return-from reserve-staged-object-destination (values nil :failed :reservation-lost)))
   (when (host-staged-object-future-address stage)
     (return-from reserve-staged-object-destination (values nil :failed :destination-reserved)))
   (let* ((route (and (typep address 'fixnum) (%host-route-at-address model address)))
@@ -2134,10 +2159,10 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
            (size (host-staged-object-size stage)))
       (dotimes (index size)
         (setf (aref (host-model-arena model) (+ byte-start index))
-              (aref (host-staged-object-bytes stage) index)))
+              (aref (%host-stage-byte-storage stage) (+ (%host-stage-byte-offset stage) index))))
       (dotimes (index (ceiling size 8))
         (setf (aref (host-model-words model) (+ word-start index))
-              (aref (host-staged-object-words stage) index)))
+              (aref (%host-stage-word-storage stage) (+ (%host-stage-word-offset stage) index))))
       (when reserved
         (multiple-value-bind (valid count) (%host-kind-size-count (host-staged-object-kind stage) size)
           (declare (ignore valid)) ; admitted immutable stage kind and size
@@ -2190,7 +2215,10 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
   (%host-bound-model model)
   (unless (and (typep staged-object 'host-staged-object)
                (eq model (host-staged-object-model staged-object))
-               (eq :active (host-staged-object-state staged-object)))
+               (eq :active (host-staged-object-state staged-object))
+               (or (null (host-staged-object-scratch-address staged-object))
+                   (%staging-interval-owned-p model (host-staged-object-scratch-address staged-object)
+                                               (host-staged-object-size staged-object) staged-object)))
     (return-from make-staged-reference-location-handle
       (values nil :failed :invalid-location)))
   (let* ((stage-generation (host-staged-object-generation staged-object))
@@ -2239,6 +2267,10 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
     (return-from release-staged-object (values nil :failed :released-stage)))
   (unless (zerop (host-staged-object-borrows stage))
     (return-from release-staged-object (values nil :failed :stage-borrowed)))
+  (when (and (host-staged-object-scratch-address stage)
+             (not (%staging-interval-owned-p model (host-staged-object-scratch-address stage)
+                                            (host-staged-object-size stage) stage)))
+    (return-from release-staged-object (values nil :failed :reservation-lost)))
   (when (host-staged-object-future-address stage)
     (let* ((address (host-staged-object-future-address stage))
            (route (%host-route-at-address model address)))
@@ -2247,10 +2279,15 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
       (let ((first (%host-descriptor-index-at-start route address)))
         (fill (host-model-future-stages model) nil :start first
               :end (+ first (ceiling (host-staged-object-size stage) (host-route-granularity route)))))))
-  (fill (host-staged-object-bytes stage) 0 :end (host-staged-object-size stage))
-  (fill (host-staged-object-words stage) nil :end (ceiling (host-staged-object-size stage) 8))
+  (if (host-staged-object-scratch-address stage)
+      (%release-staging-interval model (host-staged-object-scratch-address stage)
+                                 (host-staged-object-size stage) stage)
+      (progn
+        (fill (host-staged-object-bytes stage) 0 :end (host-staged-object-size stage))
+        (fill (host-staged-object-words stage) nil :end (ceiling (host-staged-object-size stage) 8))))
   (setf (host-staged-object-state stage) :free
         (host-staged-object-source stage) nil (host-staged-object-destination stage) nil
+        (host-staged-object-scratch-address stage) nil
         (host-staged-object-size stage) nil (host-staged-object-alignment stage) nil
         (host-staged-object-kind stage) nil (host-staged-object-descriptor stage) nil
         (host-staged-object-future-address stage) nil (host-staged-object-future-generation stage) nil

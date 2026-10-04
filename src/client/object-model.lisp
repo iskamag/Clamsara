@@ -75,6 +75,17 @@ The fresh borrow expires on every exit and cannot be retained."))
     (model staged-object descriptor-strength descriptor-identity future-start))
 (defgeneric initialize-object (model address kind size descriptor))
 (defgeneric copy-object-representation (model source destination))
+(defgeneric make-object-staging-buffer (model byte-capacity packing-quantum)
+  (:documentation "During construction, provision a fresh H-byte nonmanaged
+payload buffer owned by this object client, with fixed interval-address and
+reference backing. The construction owner must inventory and charge the entire
+returned buffer and backing before publication. Independent constructors cannot
+alias payload storage. This creates no heap allocation route or checkpoint view."))
+(defgeneric object-staging-address (model buffer byte-offset)
+  (:documentation "Return the existing opaque address for an aligned offset in
+this client's buffer, without allocation. It grants no interval ownership.
+COPY-OBJECT-TO-STAGING reserves the entire charged interval until stage release;
+foreign, out-of-range and unaligned queries reject before effects."))
 (defgeneric copy-object-to-staging (model source address byte-capacity))
 (defgeneric reserve-staged-object-destination (model staged-object address)
   (:documentation "Under covering movement and layout protection, reserve an

@@ -209,6 +209,10 @@
    #:copy-checkpoint-actor
    #:copy-object-representation
    #:copy-object-to-staging
+   #:make-object-staging-buffer
+   #:object-staging-address
+   #:staging-buffer-error
+   #:staging-buffer-error-reason
    #:correct-finalizer-referent
    #:cycle-cause-description
    #:cycle-cause-known-p

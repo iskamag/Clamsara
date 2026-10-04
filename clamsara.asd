@@ -15,10 +15,16 @@
   :depends-on (:clamsara/protocol)
   :components ((:file "src/construction/protocol")))
 
+(asdf:defsystem :clamsara/staging-buffer
+  :version "0.1.0"
+  :description "Construction-owned bounded payload scratch for reference clients."
+  :depends-on (:clamsara/construction/protocol)
+  :components ((:file "src/models/staging-buffer")))
+
 (asdf:defsystem :clamsara/word-model
   :version "0.1.0"
   :description "Independent fixed-word object ABI with construction-owned pools."
-  :depends-on (:clamsara/construction/protocol)
+  :depends-on (:clamsara/staging-buffer)
   :serial t
   :components ((:file "src/models/word-model")
                (:file "src/models/word-checkpoint")))
@@ -84,7 +90,7 @@
 (asdf:defsystem :clamsara/host
   :version "0.1.0"
   :description "Hosted object representation and atomic-place client."
-  :depends-on (:clamsara/host-base)
+  :depends-on (:clamsara/host-base :clamsara/staging-buffer)
   :serial t
   :components ((:file "src/host/object-model")
                (:file "src/host/fields")
@@ -297,6 +303,7 @@
                              (asdf:test-op :clamsara/runtime/participants/test)
                              (asdf:test-op :clamsara/runtime/unknown-exits/test)
                              (asdf:test-op :clamsara/runtime/root-identity/test)
+                             (asdf:test-op :clamsara/runtime/staging-buffer/test)
                              (asdf:test-op :clamsara/runtime/reference-identity/test)
                              (asdf:test-op :clamsara/word-model/test)
                              (asdf:test-op :clamsara/runtime/location-identity/test)
@@ -459,6 +466,17 @@
              (unless (uiop:symbol-call :clamsara.runtime.root-identity.test
                                       :run-root-identity-tests)
                (error "Root identity histories failed"))))
+
+(asdf:defsystem :clamsara/runtime/staging-buffer/test
+  :version "0.1.0"
+  :description "Actual bounded shared scratch through copy, correction and installation."
+  :depends-on (:clamsara/runtime/staging-destinations/test)
+  :components ((:file "test/runtime/staging-buffer"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (unless (uiop:symbol-call :clamsara.runtime.staging-buffer.test
+                                      :run-staging-buffer-tests)
+               (error "Shared staging buffer histories failed"))))
 
 (asdf:defsystem :clamsara/runtime/reference-identity/test
   :version "0.1.0"

@@ -305,17 +305,10 @@
           (trace-take-work context cycle)
         (case status
           (:work
-           (handler-case
-               (progn
-                 (map-reference-locations model start
-                                          (%cycle-strong-callback cycle))
-                 (trace-finish-work context cycle space start))
-             (error ()
-               ;; The active item deliberately remains active.  A failed scan
-               ;; is not quiescent or reclaimable.  Report the first published
-               ;; reason when a callback already recorded one.
-               (trace-fail context :fatal-invariant)
-               (return (values :failed (%trace-failed-reason context))))))
+           ;; Unknown client exits belong to the outer cycle owner.  An active
+           ;; scan or raw store has no effect-free cancellation receipt.
+           (map-reference-locations model start (%cycle-strong-callback cycle))
+           (trace-finish-work context cycle space start))
           (:quiescent (return (values :complete nil)))
           (:failed (return (values :failed (%trace-failed-reason context))))
           (:wait

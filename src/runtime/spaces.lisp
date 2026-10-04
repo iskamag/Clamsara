@@ -365,59 +365,34 @@
       (:first
        (let* ((cycle (trace-context-cycle context))
               (model (%space-model space)))
-         ;; Geometry/address selection and reservation errors retain their
-         ;; original condition path.  The copy handler starts only after a
-         ;; destination was obtained; it never guesses allocator ownership.
+         ;; A known reservation refusal can abandon this exact claim.  Any
+         ;; unknown exit, including after initialization or start publication,
+         ;; escapes to the cycle owner with its destination/receipt intact.
          (multiple-value-bind (destination address bytes owned-allocator reason)
              (funcall reserve-destination space cycle start model)
            (when reason
              (trace-abandon-object context claim reservation reason)
              (return-from %trace-copy-object start))
-           (let ((new nil)
-                 (destination-start-p nil))
-             (handler-case
-                 (let* ((kind (object-kind model start))
-                        (descriptor (object-kind-descriptor model kind)))
-                   (setf new
-                         (initialize-object model address kind bytes descriptor))
-                   (copy-object-representation model start new)
-                   (metadata-set (%space-object-start-map destination) address 1)
-                   (setf destination-start-p t)
-                   ;; Forwarding becomes visible only after the destination
-                   ;; ABI and authoritative object-start fact exist.
-                   (metadata-set (%space-forwarding space)
-                                 (%forwarding-key space start) new)
-                   (setf (%cycle-forwarding-published-p cycle) t)
-                   (when owned-allocator
-                     (%commit-raw-allocation owned-allocator))
-                   (unless (%record-cycle-movement cycle start new)
-                     (trace-fail context :post-publication-failure)
-                     (return-from %trace-copy-object start))
-                   (%cycle-counter-incf cycle :bytes-moved bytes)
-                   (unless (eq :complete
-                               (trace-commit-object context claim reservation
-                                                    destination new))
-                     (trace-fail context :post-publication-failure)
-                     (return-from %trace-copy-object start))
-                   new)
-               (error ()
-                 ;; The cycle-wide flag is deliberate: even an unpublished
-                 ;; candidate cannot reopen a cycle with an earlier forwarding.
-                 (if (%cycle-forwarding-published-p cycle)
-                     (trace-fail context :post-publication-failure)
-                     (progn
-                       ;; Clear the authoritative fact before retiring the
-                       ;; exact representation; use no post-clear lookup.
-                       (when destination-start-p
-                         (metadata-reset (%space-object-start-map destination)
-                                         address))
-                       (when new
-                         (retire-object-representation model new))
-                       (when owned-allocator
-                         (%cancel-raw-allocation owned-allocator))
-                       (trace-abandon-object context claim reservation
-                                             :preflight-failed)))
-                 start)))))))))
+           (let* ((kind (object-kind model start))
+                  (descriptor (object-kind-descriptor model kind))
+                  (new (initialize-object model address kind bytes descriptor)))
+             (copy-object-representation model start new)
+             (metadata-set (%space-object-start-map destination) address 1)
+             ;; Forwarding becomes visible only after the destination ABI and
+             ;; authoritative object-start fact exist.
+             (metadata-set (%space-forwarding space)
+                           (%forwarding-key space start) new)
+             (setf (%cycle-forwarding-published-p cycle) t)
+             (when owned-allocator (%commit-raw-allocation owned-allocator))
+             (unless (%record-cycle-movement cycle start new)
+               (trace-fail context :post-publication-failure)
+               (return-from %trace-copy-object start))
+             (%cycle-counter-incf cycle :bytes-moved bytes)
+             (unless (eq :complete
+                         (trace-commit-object context claim reservation destination new))
+               (trace-fail context :post-publication-failure)
+               (return-from %trace-copy-object start))
+             new)))))))
 
 (defmethod reserve-copy-destination
     ((plan sequential-runtime-plan) source-space cycle start model)
@@ -607,19 +582,13 @@
       (:seen start)
       (:failed start)
       (:first
-       (handler-case
-           (progn
-             ;; Marking the object is the liveness fact; publication is
-             ;; ordered through the context commit.
-             (metadata-set-bit (%space-marks space)
-                               (reference-address (%space-model space) start))
-             (if (eq :complete
-                     (trace-commit-object context claim reservation space start))
-                 start
-                 (progn (trace-fail context :fatal-invariant) start)))
-         (error ()
-           (trace-abandon-object context claim reservation :preflight-failed)
-           start))))))
+       ;; The claim and mark remain owned if a client operation escapes.
+       ;; A signalled error is not evidence that publication can be undone.
+       (metadata-set-bit (%space-marks space)
+                         (reference-address (%space-model space) start))
+       (if (eq :complete (trace-commit-object context claim reservation space start))
+           start
+           (progn (trace-fail context :fatal-invariant) start))))))
 
 (defmethod object-live-p ((space marking-space) cycle reference)
   (declare (ignore cycle))

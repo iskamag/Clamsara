@@ -295,6 +295,7 @@
                              (asdf:test-op :clamsara/metadata/protocol/construction/test)
                              (asdf:test-op :clamsara/metadata/storage/test)
                              (asdf:test-op :clamsara/runtime/participants/test)
+                             (asdf:test-op :clamsara/runtime/unknown-exits/test)
                              (asdf:test-op :clamsara/runtime/reference-identity/test)
                              (asdf:test-op :clamsara/word-model/test)
                              (asdf:test-op :clamsara/runtime/location-identity/test)
@@ -435,6 +436,17 @@
              (unless (uiop:symbol-call :clamsara.runtime.participants.test
                                        :run-movement-participant-tests)
                (error "Movement participant tests failed"))))
+
+(asdf:defsystem :clamsara/runtime/unknown-exits/test
+  :version "0.1.0"
+  :description "Actual precise cycle callback effects retain covering ownership."
+  :depends-on (:clamsara/quality/support :clamsara/word-model)
+  :components ((:file "test/runtime/unknown-exits"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (unless (uiop:symbol-call :clamsara.runtime.unknown-exits.test
+                                      :run-unknown-exit-tests)
+               (error "Unknown cycle exit histories failed"))))
 
 (asdf:defsystem :clamsara/runtime/reference-identity/test
   :version "0.1.0"

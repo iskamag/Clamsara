@@ -208,20 +208,16 @@ reserved extent."
   (setf (%immix-current-cycle space) cycle
         (%immix-preserve-all-p space) preserve-all-p
         (%immix-candidate-ready-p space) nil)
-  (handler-case
-      (progn
-        ;; Start from complete freedom; only a live object occupies lines.
-        (fill (%immix-candidate-free-lines space) 1)
-        (metadata-map-present (%space-object-start-map space) (%space-range space)
-                              (%immix-occupy-callback space))
-        (unless preserve-all-p
-          (metadata-map-present (%space-object-start-map space) (%space-range space)
-                                (%immix-judge-callback space)))
-        (setf (%immix-candidate-ready-p space) t)
-        (values :ready nil))
-    (error ()
-      (setf (%immix-candidate-ready-p space) nil)
-      (values :retained :preflight-failed))))
+  ;; Readiness is published only after both real enumeration passes finish.
+  ;; Unknown callbacks retain the partial candidate under the cycle's stop.
+  (fill (%immix-candidate-free-lines space) 1)
+  (metadata-map-present (%space-object-start-map space) (%space-range space)
+                        (%immix-occupy-callback space))
+  (unless preserve-all-p
+    (metadata-map-present (%space-object-start-map space) (%space-range space)
+                          (%immix-judge-callback space)))
+  (setf (%immix-candidate-ready-p space) t)
+  (values :ready nil))
 
 (defmethod reclaim-space ((space immix-space) cycle)
   (%immix-build-free-candidate space cycle nil))

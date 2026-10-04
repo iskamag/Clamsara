@@ -23,6 +23,7 @@
   (asdf:load-system :clamsara/runtime/staging-ownership/test :force t)
   (asdf:load-system :clamsara/runtime/staging-destinations/test :force t)
   (asdf:load-system :clamsara/runtime/space-selection/test :force t)
+  (asdf:load-system :clamsara/runtime/unknown-exits/test :force t)
   (asdf:load-system :clamsara/runtime/reference-identity/test :force t))
 
 (asdf:load-system :clamsara/claimore/peel/test :force :all)
@@ -133,6 +134,12 @@
 (clamsara.claimore.incoming.test:run-incoming-allocation-rounds)
 
 (clamsara.claimore.mgc.test:run-mgc-allocation-rounds)
+
+(dolist (owner '(:host :word))
+  (dolist (scope '((:semispace :copy) (:marksweep :mark)
+                   (:marksweep :strong-store) (:immix :candidate-map)))
+    (clamsara.runtime.unknown-exits.test:run-unknown-exit-allocation-rounds
+     owner (first scope) (second scope))))
 
 (clamsara.runtime.staging-ownership.test:run-staging-allocation-rounds
  #'clamsara.runtime.staging-ownership.test::host-offer)

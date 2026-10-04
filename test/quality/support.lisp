@@ -177,8 +177,8 @@
                              movement-participants
                              (object-capacity 1024))
   "Construct a small real hosted collector world through the public builders.
-ALGORITHM is :SEMISPACE or :MARKSWEEP.  OBJECT-STARTS is :PACKED or :SCALAR."
-  (check (member algorithm '(:semispace :marksweep) :test #'eq)
+ALGORITHM is :SEMISPACE, :MARKSWEEP or :IMMIX.  OBJECT-STARTS is :PACKED or :SCALAR."
+  (check (member algorithm '(:semispace :marksweep :immix) :test #'eq)
          "Unknown quality algorithm ~S" algorithm)
   (check (member object-starts '(:packed :scalar) :test #'eq)
          "Unknown object-start representation ~S" object-starts)
@@ -275,19 +275,26 @@ ALGORITHM is :SEMISPACE or :MARKSWEEP.  OBJECT-STARTS is :PACKED or :SCALAR."
                  :finalizer-capacity finalizer-capacity
                  :packing-quantum packing-quantum
                  :movement-participants movement-participants)))
-             (:marksweep
-              (let ((marksweep
-                      (make-marksweep-space
+             ((:marksweep :immix)
+              (let ((marking
+                      (apply (if (eq algorithm :immix)
+                                   #'make-immix-space #'make-marksweep-space)
                        :name :quality-marksweep :object-start-map map-0
                        :marks (ecase mark-storage
                                 (:packed (make-side-marks :domain control-domain-0))
                                 (:inline (make-host-inline-marks
                                           :domain control-domain-0 :model model)))
                        :extent extent :packing-quantum packing-quantum
-                       :descriptor-capacity object-capacity)))
-                (setf space marksweep)
-                (make-marksweep-plan
-                 :space marksweep :root-client roots
+                       ;; Small Immix geometry still uses real line ownership.
+                       ;; MarkSweep instead reserves its exact interval table.
+                       (if (eq algorithm :immix)
+                           (list :line-size packing-quantum
+                                 :block-size (* 4 packing-quantum))
+                           (list :descriptor-capacity object-capacity)))))
+                (setf space marking)
+                (funcall (if (eq algorithm :immix)
+                             #'make-immix-plan #'make-marksweep-plan)
+                 :space marking :root-client roots
                  :coordinator coordinator :diagnostics diagnostics
                  :registry registry :trace-capacity trace-capacity
                  :conditional-capacity conditional-capacity

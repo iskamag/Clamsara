@@ -59,6 +59,14 @@ condition. Signaling/throwing inside a callback remains an unknown fatal fault."
 (defgeneric reclaim-space (space cycle))
 (defgeneric cancel-reclaim-space (space cycle))
 (defgeneric finish-space (space cycle))
+(defgeneric %establish-plan-liveness (plan cycle)
+  (:documentation "Supply this algorithm's liveness and conditional/finalizer
+staging under the admitted coverage. Return :COMPLETE/NIL or :FAILED/reason.
+The common driver owns trace begin/finish, reclaim preflight, closed commit and
+stop release. A precise binding may already publish forwarding/root repair;
+unknown exits retain that ownership. Never change algorithms after effects."))
+(defgeneric %plan-conditional-corrected-reference (plan cycle original cleared-value))
+(defgeneric %cycle-counter-measured-p (plan cycle counter))
 
 ;;; Mature providers own reservation geometry and preserve out-of-scope starts.
 (defgeneric prepare-promotion-space (space cycle))

@@ -239,7 +239,7 @@
                      :finalizer-corrected (objects finalizer-capacity)
                      :finalizer-candidate-p (objects finalizer-capacity)
                      :finalizer-index (objects finalizer-capacity)
-                     :counts (make-array (length +sequential-core-counters+)
+                     :counts (make-array (length (%plan-counters plan))
                                          :displaced-to index-storage))))
         (setf (%cycle-trace cycle)
               (make-instance 'sequential-trace-context
@@ -610,6 +610,9 @@ its co-resident spaces and needs their sum."
                  :known (make-array (length (%plan-counters plan))
                                     :initial-element nil)))
 
+(defmethod make-cycle-result-record ((configuration %configuration))
+  (make-cycle-result-record (%configuration-runtime-plan configuration)))
+
 (defun %schema-find (key schema)
   (position key schema :key #'car :test #'eq))
 
@@ -639,6 +642,9 @@ its co-resident spaces and needs their sum."
     (unless index (%runtime-reject :unknown-counter))
     (incf (aref (%cycle-counts cycle) index) delta)))
 
+(defmethod %cycle-counter-measured-p ((plan sequential-runtime-plan) cycle counter)
+  (declare (ignore plan cycle counter)) t)
+
 (defun %fill-result (record cycle status reason)
   (setf (%result-status record) status
         (%result-phase record) (%cycle-phase cycle)
@@ -646,9 +652,12 @@ its co-resident spaces and needs their sum."
         (%result-algorithm record) (%cycle-algorithm cycle)
         (%result-cause record) (%cycle-cause cycle)
         (%result-reason record) reason)
-  (dotimes (index (length (%result-counts record)))
-    (setf (aref (%result-counts record) index) (aref (%cycle-counts cycle) index)
-          (aref (%result-known record) index) t))
+  (loop for entry in (%plan-counters (%cycle-plan cycle)) for index from 0 do
+    (let ((known (%cycle-counter-measured-p
+                  (%cycle-plan cycle) cycle (car entry))))
+      (setf (aref (%result-counts record) index)
+            (when known (aref (%cycle-counts cycle) index))
+            (aref (%result-known record) index) known)))
   record)
 
 (defclass sequential-execution-context ()

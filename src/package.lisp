@@ -129,6 +129,7 @@
    #:make-nursery-relations
    #:make-claimore-nursery-space
    #:make-nursery-incoming-directory
+   #:make-claimore-reference-plan
    #:map-nursery-incoming-locations
    #:make-immix-space
    #:make-immix-plan

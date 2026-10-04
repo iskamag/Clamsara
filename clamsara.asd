@@ -137,10 +137,25 @@
              (unless (uiop:symbol-call :clamsara.claimore.incoming.test :run-incoming-tests)
                (error "Claimore incoming leases failed"))))
 
+(asdf:defsystem :clamsara/claimore/mgc
+  :version "0.1.0"
+  :description "Actual descending nonmoving nursery MGC under covering-stop reference coordination."
+  :depends-on (:clamsara/claimore/incoming)
+  :components ((:file "src/claimore/mgc")))
+
+(asdf:defsystem :clamsara/claimore/mgc/test
+  :version "0.1.0"
+  :depends-on (:clamsara/claimore/mgc :clamsara/claimore/relations/test)
+  :components ((:file "test/claimore/mgc"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (unless (uiop:symbol-call :clamsara.claimore.mgc.test :run-mgc-tests)
+               (error "Claimore MGC binding failed"))))
+
 (asdf:defsystem :clamsara
   :version "0.1.0"
   :description "Clamsara: sequential hosted v16 collector framework."
-  :depends-on (:clamsara/runtime :clamsara/host :clamsara/claimore/incoming)
+  :depends-on (:clamsara/runtime :clamsara/host :clamsara/claimore/mgc)
   :in-order-to ((asdf:test-op (asdf:test-op :clamsara/test))))
 
 (asdf:defsystem :clamsara/word-model/test
@@ -250,6 +265,7 @@
                              (asdf:test-op :clamsara/claimore/peel/test)
                              (asdf:test-op :clamsara/claimore/relations/test)
                              (asdf:test-op :clamsara/claimore/incoming/test)
+                             (asdf:test-op :clamsara/claimore/mgc/test)
                              (asdf:test-op :clamsara/construction/test)
                              (asdf:test-op :clamsara/host/test)
                              (asdf:test-op :clamsara/host/atomics/test)

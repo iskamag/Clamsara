@@ -734,6 +734,8 @@
   (values))
 
 (defun %marksweep-add-free (space start limit)
+  (when (minusp (%marksweep-candidate-count space))
+    (return-from %marksweep-add-free nil))
   (when (< start limit)
     (let ((index (%marksweep-candidate-count space)))
       (when (>= index (%marksweep-descriptor-capacity space))
@@ -772,6 +774,10 @@
   (values))
 
 (defun %marksweep-visit-start (space address)
+  ;; A negative count is this owner's private capacity-refusal receipt. Skip
+  ;; later callbacks, without guessing whether an arbitrary ERROR was clean.
+  (when (minusp (%marksweep-candidate-count space))
+    (return-from %marksweep-visit-start (values)))
   (let* ((cycle (%marksweep-reclaim-cycle space))
          (model (%space-model space))
          ;; Canonical start encodings in the reference host are rebuilt by
@@ -783,32 +789,32 @@
                  (> end address) (<= end (%space-limit space)))
       (%runtime-reject :fatal-invariant))
     (if (or (%marksweep-preserve-all-p space)
-            (marks-active-p (%space-marks space) address))
+            (object-live-p space cycle start))
         (progn
           (unless (%marksweep-add-free space
                                        (%marksweep-reclaim-free-start space)
                                        address)
-            (%runtime-reject :capacity-exhausted))
+            (setf (%marksweep-candidate-count space) -1)
+            (return-from %marksweep-visit-start (values)))
           (setf (%marksweep-reclaim-free-start space) end))
         (unless (%record-cycle-death cycle space start)
-          (%runtime-reject :capacity-exhausted)))
+          (setf (%marksweep-candidate-count space) -1)
+          (return-from %marksweep-visit-start (values))))
     (setf (%marksweep-reclaim-cursor space) end)))
 
 (defun %marksweep-build-free-candidate (space cycle preserve-all-p)
   (%marksweep-reset-free-candidate space cycle)
   (setf (%marksweep-preserve-all-p space) preserve-all-p)
-  (handler-case
-      (progn
-        (metadata-map-present (%space-object-start-map space)
-                              (%space-range space)
-                              (%marksweep-reclaim-callback space))
-        (unless (%marksweep-close-free-candidate space)
-          (return-from %marksweep-build-free-candidate
-            (values :retained :capacity-exhausted)))
-        (values :ready nil))
-    (error ()
-      (setf (%marksweep-candidate-ready-p space) nil)
-      (values :retained :preflight-failed))))
+  (metadata-map-present (%space-object-start-map space)
+                        (%space-range space)
+                        (%marksweep-reclaim-callback space))
+  (unless (%marksweep-close-free-candidate space)
+    (setf (%marksweep-candidate-count space) 0)
+    (return-from %marksweep-build-free-candidate
+      (values :retained :capacity-exhausted)))
+  ;; Unknown ERROR/THROW propagates to the cycle owner, which retains coverage
+  ;; and all private candidates. It is not a capacity-refusal certificate.
+  (values :ready nil))
 
 (defmethod reclaim-space ((space marksweep-space) cycle)
   (%marksweep-build-free-candidate space cycle nil))

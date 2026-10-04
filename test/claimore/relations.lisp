@@ -14,7 +14,7 @@
     ((space clamsara::claimore-nursery-space) context reference)
   (when *observer* (funcall *observer* :finish space context reference nil)))
 
-(defun fixture (abi starts &optional (extent 256) (granule 32) incoming-factory copying-outside-p (handle-capacity 64))
+(defun fixture (abi starts &optional (extent 256) (granule 32) incoming-factory copying-outside-p (handle-capacity 64) plan-factory (descriptor-capacity 32))
   (let* ((base 4096) (q 16) (space-count (if copying-outside-p 3 2))
          (roots (make-simulator-root-client :provider-capacity 4))
          (provider (make-simulator-root-provider 4))
@@ -40,7 +40,7 @@
                      (cond ((zerop i)
                          (make-claimore-nursery-space :name :nursery :object-start-map map
                            :marks (make-epoch-marks :domain domain) :extent extent
-                           :packing-quantum q :descriptor-capacity 32 :relations facts))
+                           :packing-quantum q :descriptor-capacity descriptor-capacity :relations facts))
                          (copying-outside-p
                           (make-semispace-space :name (if (= i 1) :outside-from :outside-to)
                             :object-start-map map :forwarding (make-side-forwarding :domain domain)
@@ -54,13 +54,15 @@
                        (clamsara::%set-copying-pair (second spaces) (third spaces))
                        (clamsara::%set-copying-pair (third spaces) (second spaces)))
                      (when incoming-factory (funcall incoming-factory (first spaces)))))
-         (plan (clamsara::%make-space-plan 'clamsara::sequential-runtime-plan :marksweep
+         (plan (if plan-factory
+                   (funcall plan-factory (first spaces) incoming spaces roots coordinator registry q)
+                   (clamsara::%make-space-plan 'clamsara::sequential-runtime-plan :marksweep
                  :spaces spaces :root-client roots :coordinator coordinator
                  :diagnostics (make-simulator-diagnostics) :registry registry
                  :trace-capacity (if copying-outside-p 64 32) :conditional-capacity 32 :finalizer-capacity 8
                  :packing-quantum q :movement-participants (when incoming (list incoming))
                  :allocation-routes
-                 (list (list :nursery (first spaces) :all) (list :outside (second spaces) :all)))))
+                 (list (list :nursery (first spaces) :all) (list :outside (second spaces) :all))))))
     (make-object-kind-description model :small :size-rule 16 :alignment-rule q :strong-layout '(:next))
     ;; 40 payload bytes charge 48 bytes: the final packing granule belongs to
     ;; the allocation even though it contains padding, not a reference field.

@@ -234,12 +234,14 @@ retains its precise liveness; these facts do not relabel that collector as MGC."
                 (fill (aref (%nr-planes facts) 0) 0 :start (* row n) :end (* (1+ row) n))
                 (setf (sbit (aref (%nr-planes facts) 1) row) 0)))))))) (values))
 
-(defun %query-nursery-relations (facts root-pins pass-limit)
+(defun %query-nursery-relations (facts root-pins pass-limit &key (observed-external-p t))
   "Query real nursery facts into reused scratch under caller-owned exclusion.
 ROOT-PINS must cover the selected protected root/conditional/finalizer view;
 this helper cannot establish that coverage or admit reclamation. External
 strong pins and stale rows/unions remain conservative until complete deletion
-reconciliation. Result scratch cannot survive another query or facts mutation."
+reconciliation. Only a binding with complete protected exact incoming coverage
+may omit observed external pins. This does not erase their stored facts.
+Result scratch cannot survive another query or facts mutation."
   (let* ((n (%nr-nodes facts)) (planes (%nr-planes facts)) (indices (%nr-indices facts)))
     (unless (and (typep root-pins 'simple-bit-vector) (>= (length root-pins) n)
                  (typep pass-limit 'fixnum) (<= 0 pass-limit (floor most-positive-fixnum (* n n))))
@@ -247,7 +249,8 @@ reconciliation. Result scratch cannot survive another query or facts mutation."
     (when (find root-pins planes :test #'eq)
       (return-from %query-nursery-relations (values nil 0 nil 0 :scratch-alias)))
     (dotimes (row n)
-      (setf (sbit (aref planes 3) row) (logior (sbit root-pins row) (sbit (aref planes 4) row))
+      (setf (sbit (aref planes 3) row)
+            (logior (sbit root-pins row) (if observed-external-p (sbit (aref planes 4) row) 0))
             (aref (%nr-representatives facts) row) (%nr-find indices row)))
     (%peel-retained-granules (aref planes 0) (aref planes 3) (%nr-representatives facts)
                            (aref planes 2) (aref planes 5) (aref planes 6) pass-limit n)))

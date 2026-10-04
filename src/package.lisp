@@ -358,6 +358,7 @@
    #:runtime-rejection
    #:runtime-rejection-reason
    #:root-location-kind
+   #:root-location-identity
    #:root-provider-load
    #:root-provider-read
    #:root-provider-store

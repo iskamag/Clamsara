@@ -24,6 +24,7 @@
   (asdf:load-system :clamsara/runtime/staging-destinations/test :force t)
   (asdf:load-system :clamsara/runtime/space-selection/test :force t)
   (asdf:load-system :clamsara/runtime/unknown-exits/test :force t)
+  (asdf:load-system :clamsara/runtime/root-identity/test :force t)
   (asdf:load-system :clamsara/runtime/reference-identity/test :force t))
 
 (asdf:load-system :clamsara/claimore/peel/test :force :all)
@@ -134,6 +135,9 @@
 (clamsara.claimore.incoming.test:run-incoming-allocation-rounds)
 
 (clamsara.claimore.mgc.test:run-mgc-allocation-rounds)
+
+(clamsara.runtime.root-identity.test:run-root-identity-allocation-rounds nil)
+(clamsara.runtime.root-identity.test:run-root-identity-allocation-rounds t)
 
 (dolist (owner '(:host :word))
   (dolist (scope '((:semispace :copy) (:marksweep :mark)

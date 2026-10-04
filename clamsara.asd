@@ -296,6 +296,7 @@
                              (asdf:test-op :clamsara/metadata/storage/test)
                              (asdf:test-op :clamsara/runtime/participants/test)
                              (asdf:test-op :clamsara/runtime/unknown-exits/test)
+                             (asdf:test-op :clamsara/runtime/root-identity/test)
                              (asdf:test-op :clamsara/runtime/reference-identity/test)
                              (asdf:test-op :clamsara/word-model/test)
                              (asdf:test-op :clamsara/runtime/location-identity/test)
@@ -447,6 +448,17 @@
              (unless (uiop:symbol-call :clamsara.runtime.unknown-exits.test
                                       :run-unknown-exit-tests)
                (error "Unknown cycle exit histories failed"))))
+
+(asdf:defsystem :clamsara/runtime/root-identity/test
+  :version "0.1.0"
+  :description "Protected root identity under reordering, borrow reuse and slot reuse."
+  :depends-on (:clamsara/quality/support)
+  :components ((:file "test/runtime/root-identity"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (unless (uiop:symbol-call :clamsara.runtime.root-identity.test
+                                      :run-root-identity-tests)
+               (error "Root identity histories failed"))))
 
 (asdf:defsystem :clamsara/runtime/reference-identity/test
   :version "0.1.0"

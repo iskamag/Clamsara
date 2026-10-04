@@ -16,6 +16,10 @@
 (defgeneric load-root (root-client location))
 (defgeneric store-root (root-client location reference))
 (defgeneric root-location-kind (root-client location))
+;;; Optional bounded identity projection for staged root correction. Called only
+;;; during a live snapshot borrow; returns ordinal, fixed domain bound, and
+;;; interpretation generation. Retaining these values never retains a location.
+(defgeneric root-location-identity (root-client location))
 (defgeneric root-provider-load (root-client provider-token location))
 (defgeneric root-provider-read (root-client context provider-token location))
 (defgeneric root-provider-store

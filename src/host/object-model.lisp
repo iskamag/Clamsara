@@ -90,7 +90,8 @@ actual admitted element count; no per-object layout vector is made."
 
 (defstruct (host-staged-object
             (:constructor %make-host-stage
-                (&key model bytes words)))
+                (&key model bytes words pool-index free-next)))
+  (pool-index nil :read-only t) free-next (borrows 0)
   model (state :free) (generation 0) source destination size alignment kind
   descriptor descriptor-index descriptor-generation bytes words)
 
@@ -166,6 +167,9 @@ actual admitted element count; no per-object layout vector is made."
    (handle-count :initform 0 :accessor host-model-handle-count)
    (free-handles :initform nil :accessor host-model-free-handles)
    (stages :initarg :stages :initform nil :reader host-model-stages)
+   (free-stages :initform nil :accessor host-model-free-stages)
+   ;; Exact packed installation token per possible start, not scratch's state.
+   (stage-receipts :initarg :stage-receipts :initform nil :reader host-model-stage-receipts)
    (bound-p :initarg :bound-p :initform nil :reader host-model-bound-p)))
 
 (defclass host-bound-object-model (host-object-model) ())
@@ -725,6 +729,7 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
                  :variant-code-keys code-keys
                  :variant-code-rows code-rows
                  :locations locations :handles handles :stages stages
+                 :stage-receipts (make-array total-cells :initial-element 0)
                  :bound-p t)))
         (replace kinds (host-model-kinds model) :end2 kind-count)
         (dotimes (index (length variants))
@@ -741,13 +746,14 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
         (dotimes (index (length stages))
           (setf (aref stages index)
                 (%make-host-stage
-                 :model bound
+                 :model bound :pool-index index :free-next (host-model-free-stages bound)
                  :bytes (make-array (host-model-max-object-bytes bound)
                                     :element-type '(unsigned-byte 8)
                                     :initial-element 0)
                  :words (make-array
                          (ceiling (host-model-max-object-bytes bound) 8)
-                         :initial-element nil))))
+                         :initial-element nil)))
+          (setf (host-model-free-stages bound) (aref stages index)))
         (let ((routes (make-array (length parent-ranges)))
               (descriptor-offset 0) (arena-offset 0))
           (dotimes (index (length parent-ranges))
@@ -1230,7 +1236,8 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
           (error "Hosted object generation exhausted"))
         ;; All failure checks precede these bounded non-failing writes.
         (%host-clear-object-planes model route address size)
-        (setf (aref (host-model-header-bits model) descriptor-index) 0
+        (setf (aref (host-model-stage-receipts model) descriptor-index) 0
+              (aref (host-model-header-bits model) descriptor-index) 0
               (aref (host-model-alignments model) descriptor-index) alignment
               (aref (host-model-descriptor-kinds model) descriptor-index)
               kind-description
@@ -1356,9 +1363,12 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
           (host-reference-location-stage-generation location) stage-generation
           (host-reference-location-conditional-ordinal location) conditional-ordinal
           (host-reference-location-active location) t)
+    (when stage (incf (host-staged-object-borrows stage)))
     location))
 
 (defun %host-release-location (location)
+  (when (host-reference-location-stage location)
+    (decf (host-staged-object-borrows (host-reference-location-stage location))))
   (setf (host-reference-location-active location) nil
         (host-reference-location-stage location) nil
         (host-reference-location-conditional-ordinal location) nil)
@@ -1823,9 +1833,8 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
                 (host-location-handle-descriptor handle)))
        (let ((stage (host-location-handle-stage handle)))
          (or (null stage)
-             (and (eq (host-staged-object-state stage) :installed)
-                  (= (host-location-handle-stage-generation handle)
-                     (host-staged-object-generation stage)))))))
+             (= (aref (host-model-stage-receipts model) (host-location-handle-descriptor handle))
+                (%host-stage-receipt model stage (host-location-handle-stage-generation handle)))))))
 
 (defmethod call-with-reference-location
     ((model host-object-model) handle function)
@@ -1869,10 +1878,10 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
 
 ;;; Staged representation facility -------------------------------------------
 
+(defun %host-stage-receipt (model stage generation)
+  (+ (* generation (length (host-model-stages model))) (host-staged-object-pool-index stage)))
 (defun %host-available-stage (model)
-  (loop for stage across (host-model-stages model)
-        unless (eq (host-staged-object-state stage) :active)
-          do (return stage)))
+  (host-model-free-stages model))
 
 (defmethod copy-object-to-staging
     ((model host-object-model) source address byte-capacity)
@@ -1884,7 +1893,9 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
                  (integerp byte-capacity) (>= byte-capacity size)
                  (<= size (length (host-staged-object-bytes stage))))
       (error "Staged representation capacity exhausted"))
-    (when (= (host-staged-object-generation stage) most-positive-fixnum)
+    (when (>= (host-staged-object-generation stage)
+              (floor (- most-positive-fixnum (host-staged-object-pool-index stage))
+                     (length (host-model-stages model))))
       (error "Staged representation generation exhausted"))
     (let* ((start (%host-descriptor-start model descriptor))
            (byte-start (%host-arena-byte-index-at-address model start))
@@ -1909,7 +1920,9 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
             (host-staged-object-descriptor-index stage) descriptor
             (host-staged-object-descriptor-generation stage)
             (aref (host-model-descriptor-generations model) descriptor)
-            (host-staged-object-state stage) :active)
+            (host-staged-object-state stage) :active
+            (host-model-free-stages model) (host-staged-object-free-next stage)
+            (host-staged-object-free-next stage) nil)
       (values stage size))))
 
 (defun %host-validate-active-stage (model stage)
@@ -2034,6 +2047,7 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
     ((model host-object-model) stage destination)
   (%host-bound-model model)
   (%host-validate-active-stage model stage)
+  (unless (zerop (host-staged-object-borrows stage)) (error "Staged install during a borrow"))
   (let ((descriptor (%host-active-destination-descriptor model destination)))
     (unless descriptor (error "Invalid staged install destination"))
     (unless (and (= (aref (host-model-sizes model) descriptor)
@@ -2052,7 +2066,9 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
       (dotimes (index (ceiling size 8))
         (setf (aref (host-model-words model) (+ word-start index))
               (aref (host-staged-object-words stage) index)))
-      (setf (host-staged-object-destination stage) start
+      (setf (aref (host-model-stage-receipts model) descriptor)
+            (%host-stage-receipt model stage (host-staged-object-generation stage))
+            (host-staged-object-destination stage) start
             (host-staged-object-state stage) :installed)
       (values))))
 
@@ -2129,6 +2145,25 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
             (host-staged-object-generation staged-object)
             (host-location-handle-conditional-ordinal handle) ordinal)
       (values handle :complete nil)))))
+
+(defmethod release-staged-object ((model host-object-model) stage)
+  (%host-bound-model model)
+  (unless (and (host-staged-object-p stage) (eq model (host-staged-object-model stage)))
+    (return-from release-staged-object (values nil :failed :foreign-stage)))
+  (when (eq :free (host-staged-object-state stage))
+    (return-from release-staged-object (values nil :failed :released-stage)))
+  (unless (zerop (host-staged-object-borrows stage))
+    (return-from release-staged-object (values nil :failed :stage-borrowed)))
+  (fill (host-staged-object-bytes stage) 0 :end (host-staged-object-size stage))
+  (fill (host-staged-object-words stage) nil :end (ceiling (host-staged-object-size stage) 8))
+  (setf (host-staged-object-state stage) :free
+        (host-staged-object-source stage) nil (host-staged-object-destination stage) nil
+        (host-staged-object-size stage) nil (host-staged-object-alignment stage) nil
+        (host-staged-object-kind stage) nil (host-staged-object-descriptor stage) nil
+        (host-staged-object-descriptor-index stage) nil (host-staged-object-descriptor-generation stage) nil
+        (host-staged-object-free-next stage) (host-model-free-stages model)
+        (host-model-free-stages model) stage)
+  (values :released :complete nil))
 
 ;;; Runtime publication/retirement seams -------------------------------------
 
@@ -2250,6 +2285,7 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
     (register (host-model-alignments model))
     (register (host-model-descriptor-kinds model))
     (register (host-model-descriptor-generations model))
+    (register (host-model-stage-receipts model))
     (register (host-model-descriptor-counts model))
     (register (host-model-header-bits model))
     (register-vector (host-model-base-references model) t)

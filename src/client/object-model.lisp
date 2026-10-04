@@ -80,6 +80,14 @@ The fresh borrow expires on every exit and cannot be retained."))
 (defgeneric map-staged-weak-descriptors (model staged-object function))
 (defgeneric map-staged-ephemeron-descriptors (model staged-object function))
 (defgeneric install-staged-object (model staged-object destination))
+(defgeneric release-staged-object (model staged-object)
+  (:documentation "Release exclusively owned active or installed scratch, returning
+:RELEASED/:COMPLETE/NIL. Refuse foreign, already released or currently borrowed
+stages with NIL/:FAILED and :FOREIGN-STAGE, :RELEASED-STAGE or :STAGE-BORROWED,
+without effects. Release cancels uninstalled future leases; installed location
+leases remain tied to the exact destination installation and incarnation,
+independently of scratch reuse. Drop all aliases to this stage before its backing
+is reacquired. No release is inferred after an unknown copy/install exit."))
 (defgeneric reference-encoding-equal-p (model left right))
 (defgeneric reference-equal (model left right))
 

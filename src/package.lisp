@@ -259,6 +259,7 @@
    #:initialize-object
    #:inline-marks
    #:install-managed-layout
+   #:release-staged-object
    #:install-staged-object
    #:load-reference
    #:load-root

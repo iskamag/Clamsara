@@ -64,6 +64,7 @@
     (map-staged-weak-descriptors (model staged-object function))
     (map-staged-ephemeron-descriptors (model staged-object function))
     (install-staged-object (model staged-object destination))
+    (release-staged-object (model staged-object))
     (reference-encoding-equal-p (model left right))
     (reference-equal (model left right))
     (make-object-kind-description

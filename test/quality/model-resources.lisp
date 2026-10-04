@@ -434,7 +434,8 @@
                  (lambda (location)
                    (check (= 1 (load-reference model location))
                           "installed staged handle names wrong payload"))))
-            "installed staged handle did not resolve")))
+            "installed staged handle did not resolve")
+           (check (eq :released (release-staged-object model stage)) "Installed scratch did not release")))
        ;; Same-kind but different-size arrays force an install rejection.  It
        ;; must happen before any destination byte/word changes.
        (let* ((array-kind (model-world-reference-array-kind world))

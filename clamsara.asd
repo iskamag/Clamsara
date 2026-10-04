@@ -168,6 +168,15 @@
                                       :run-word-model-tests)
                (error "Independent word model failed"))))
 
+(asdf:defsystem :clamsara/runtime/staging-ownership/test
+  :version "0.1.0"
+  :depends-on (:clamsara/runtime/location-handle-lifecycle/test)
+  :components ((:file "test/runtime/staging-ownership"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (unless (uiop:symbol-call :clamsara.runtime.staging-ownership.test :run-staging-ownership-tests)
+               (error "Staged ownership failed"))))
+
 (asdf:defsystem :clamsara/runtime/test
   :version "0.1.0"
   :depends-on (:clamsara/runtime)
@@ -281,6 +290,7 @@
                              (asdf:test-op :clamsara/word-model/test)
                              (asdf:test-op :clamsara/runtime/location-identity/test)
                              (asdf:test-op :clamsara/runtime/location-handle-lifecycle/test)
+                             (asdf:test-op :clamsara/runtime/staging-ownership/test)
                              (asdf:test-op :clamsara/runtime/space-selection/test)
                              (asdf:test-op :clamsara/runtime/conditionals/test)
                              (asdf:test-op :clamsara/runtime/checkpoint/test)

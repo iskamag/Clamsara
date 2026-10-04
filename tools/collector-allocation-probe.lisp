@@ -20,6 +20,7 @@
   (asdf:load-system :clamsara/quality/barrier-final/test :force t)
   (asdf:load-system :clamsara/runtime/location-identity/test :force t)
   (asdf:load-system :clamsara/runtime/location-handle-lifecycle/test :force t)
+  (asdf:load-system :clamsara/runtime/staging-ownership/test :force t)
   (asdf:load-system :clamsara/runtime/space-selection/test :force t)
   (asdf:load-system :clamsara/runtime/reference-identity/test :force t))
 
@@ -131,3 +132,13 @@
 (clamsara.claimore.incoming.test:run-incoming-allocation-rounds)
 
 (clamsara.claimore.mgc.test:run-mgc-allocation-rounds)
+
+(clamsara.runtime.staging-ownership.test:run-staging-allocation-rounds
+ #'clamsara.runtime.staging-ownership.test::host-offer)
+(clamsara.runtime.staging-ownership.test:run-staging-allocation-rounds
+ #'clamsara.runtime.staging-ownership.test::word-offer)
+
+(clamsara.runtime.staging-ownership.test:run-staging-allocation-rounds
+ #'clamsara.runtime.staging-ownership.test::host-offer :installed-lease)
+(clamsara.runtime.staging-ownership.test:run-staging-allocation-rounds
+ #'clamsara.runtime.staging-ownership.test::word-offer :installed-lease)

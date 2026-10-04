@@ -93,7 +93,8 @@ actual admitted element count; no per-object layout vector is made."
                 (&key model bytes words pool-index free-next)))
   (pool-index nil :read-only t) free-next (borrows 0)
   model (state :free) (generation 0) source destination size alignment kind
-  descriptor descriptor-index descriptor-generation bytes words)
+  descriptor descriptor-index descriptor-generation bytes words
+  future-address future-generation)
 
 (defclass host-object-model ()
   ((profile :initarg :profile :initform :sequential-host
@@ -170,6 +171,8 @@ actual admitted element count; no per-object layout vector is made."
    (free-stages :initform nil :accessor host-model-free-stages)
    ;; Exact packed installation token per possible start, not scratch's state.
    (stage-receipts :initarg :stage-receipts :initform nil :reader host-model-stage-receipts)
+   ;; Temporary prospective extents; never consulted by ordinary normalization.
+   (future-stages :initarg :future-stages :initform nil :reader host-model-future-stages)
    (bound-p :initarg :bound-p :initform nil :reader host-model-bound-p)))
 
 (defclass host-bound-object-model (host-object-model) ())
@@ -730,6 +733,7 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
                  :variant-code-rows code-rows
                  :locations locations :handles handles :stages stages
                  :stage-receipts (make-array total-cells :initial-element 0)
+                 :future-stages (make-array total-cells :initial-element nil)
                  :bound-p t)))
         (replace kinds (host-model-kinds model) :end2 kind-count)
         (dotimes (index (length variants))
@@ -889,14 +893,25 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
            (:tagged-interior (plusp displacement))
            (otherwise nil)))))
 
-(defun %host-unpublished-base-descriptor (model reference)
+(defun %host-base-encoding-descriptor (model reference)
   (when (and (valid-reference-p model reference)
              (eq (host-reference-kind reference) :base))
     (let* ((descriptor (host-reference-descriptor reference))
            (base (%host-base-reference-by-index model descriptor)))
       (and (eq reference base)
-           (%host-descriptor-active-p model descriptor)
+           (%host-route-at-address model (host-reference-address reference))
            descriptor))))
+
+(defun %host-unpublished-base-descriptor (model reference)
+  (let ((descriptor (%host-base-encoding-descriptor model reference)))
+    (and descriptor (%host-descriptor-active-p model descriptor) descriptor)))
+
+(defun %host-future-span-p (model route address size owner)
+  (let ((first (%host-descriptor-index-at-start route address))
+        (count (ceiling size (host-route-granularity route))))
+    (and first (<= size (- (host-route-limit route) address))
+         (loop for index from first below (+ first count) always
+           (eq owner (aref (host-model-future-stages model) index))))))
 
 (defun simulator-reference-address (reference)
   "Pure hosted reference decoder used by the installed address-space route."
@@ -1030,12 +1045,17 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
 (defmethod rebuild-reference
     ((model host-object-model) new-start descriptor)
   (%host-bound-model model)
-  (let ((descriptor-index (%host-unpublished-base-descriptor model new-start)))
+  (let ((descriptor-index (%host-base-encoding-descriptor model new-start)))
     (unless descriptor-index
-      (error "Reference rebuild destination is not an active base encoding"))
+      (error "Reference rebuild destination is not a canonical base encoding"))
     (multiple-value-bind (kind tag displacement)
         (%host-decode-reference-descriptor descriptor)
-      (let ((size (aref (host-model-sizes model) descriptor-index)))
+      (let* ((stage (aref (host-model-future-stages model) descriptor-index))
+             (size (if stage
+                       (if (eql (host-staged-object-future-address stage)
+                                (host-reference-address new-start))
+                           (host-staged-object-size stage) 0)
+                       (aref (host-model-sizes model) descriptor-index))))
         (unless (and (< displacement size)
                      (<= displacement
                          (host-model-max-interior-displacement model))
@@ -1059,8 +1079,8 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
 
 (defmethod reference-address ((model host-object-model) start)
   (%host-bound-model model)
-  (unless (%host-unpublished-base-descriptor model start)
-    (error "Reference-address requires an active canonical base"))
+  (unless (%host-base-encoding-descriptor model start)
+    (error "Reference-address requires an admitted canonical base encoding"))
   (host-reference-address start))
 
 (defun %host-normalized-descriptor-index (model start)
@@ -1225,6 +1245,7 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
                    (<= size (host-model-max-object-bytes model))
                    (zerop (aref (host-model-sizes model) descriptor-index))
                    (not (%host-route-start-p route address))
+                   (%host-future-span-p model route address size nil)
                    (< (host-model-live-count model)
                       (host-model-capacity model))
                    (%host-kind-offsets-fit-p kind-description size))
@@ -1236,22 +1257,23 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
           (error "Hosted object generation exhausted"))
         ;; All failure checks precede these bounded non-failing writes.
         (%host-clear-object-planes model route address size)
-        (setf (aref (host-model-stage-receipts model) descriptor-index) 0
-              (aref (host-model-header-bits model) descriptor-index) 0
-              (aref (host-model-alignments model) descriptor-index) alignment
-              (aref (host-model-descriptor-kinds model) descriptor-index)
-              kind-description
-              (aref (host-model-descriptor-counts model) descriptor-index)
-              element-count
-              (aref (host-model-descriptor-generations model) descriptor-index)
-              (1+ old-generation)
-              ;; SIZE publishes representation existence last.  The installed
-              ;; authoritative start remains absent until runtime publication.
-              (aref (host-model-sizes model) descriptor-index) size)
-        (incf (host-model-live-count model))
+        (%host-publish-representation model descriptor-index kind-description
+                                      size alignment element-count (1+ old-generation))
         (%host-initialize-conditional-values
          model descriptor-index kind-description)
         (%host-base-reference-by-index model descriptor-index)))))
+
+(defun %host-publish-representation (model index kind size alignment count generation)
+  ;; Initialization and future installation share the same descriptor ABI.
+  (setf (aref (host-model-stage-receipts model) index) 0
+        (aref (host-model-header-bits model) index) 0
+        (aref (host-model-alignments model) index) alignment
+        (aref (host-model-descriptor-kinds model) index) kind
+        (aref (host-model-descriptor-counts model) index) count
+        (aref (host-model-descriptor-generations model) index) generation
+        ;; Representation existence last; Clamsara publishes the start map.
+        (aref (host-model-sizes model) index) size)
+  (incf (host-model-live-count model)))
 
 (defun %host-active-destination-descriptor (model destination)
   (cond ((valid-reference-p model destination)
@@ -1932,6 +1954,35 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
     (error "Foreign or inactive staged representation"))
   stage)
 
+(defmethod reserve-staged-object-destination ((model host-object-model) stage address)
+  (%host-bound-model model)
+  (unless (and (host-staged-object-p stage) (eq model (host-staged-object-model stage)))
+    (return-from reserve-staged-object-destination (values nil :failed :foreign-stage)))
+  (unless (eq :active (host-staged-object-state stage))
+    (return-from reserve-staged-object-destination (values nil :failed :inactive-stage)))
+  (unless (zerop (host-staged-object-borrows stage))
+    (return-from reserve-staged-object-destination (values nil :failed :stage-borrowed)))
+  (when (host-staged-object-future-address stage)
+    (return-from reserve-staged-object-destination (values nil :failed :destination-reserved)))
+  (let* ((route (and (typep address 'fixnum) (%host-route-at-address model address)))
+         (index (and route (%host-descriptor-index-at-start route address)))
+         (size (host-staged-object-size stage)))
+    (unless (and index (zerop (mod address (host-staged-object-alignment stage)))
+                 (<= size (- (host-route-limit route) address)))
+      (return-from reserve-staged-object-destination (values nil :failed :invalid-destination)))
+    (unless (%host-future-span-p model route address size nil)
+      (return-from reserve-staged-object-destination (values nil :failed :destination-conflict)))
+    (let ((generation (aref (host-model-descriptor-generations model) index)))
+      (when (= generation most-positive-fixnum)
+        (return-from reserve-staged-object-destination (values nil :failed :generation-exhausted)))
+      ;; Every check precedes the first temporary ownership write. Old descriptor
+      ;; generations, starts and payload remain exactly as they were.
+      (loop for cell from index below (+ index (ceiling size (host-route-granularity route)))
+            do (setf (aref (host-model-future-stages model) cell) stage))
+      (setf (host-staged-object-future-address stage) address
+            (host-staged-object-future-generation stage) (1+ generation))
+      (values (%host-base-reference-by-index model index) :complete nil))))
+
 (defun %host-call-with-staged-location
     (model stage identity strength offset function)
   (let ((location
@@ -2048,13 +2099,34 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
   (%host-bound-model model)
   (%host-validate-active-stage model stage)
   (unless (zerop (host-staged-object-borrows stage)) (error "Staged install during a borrow"))
-  (let ((descriptor (%host-active-destination-descriptor model destination)))
+  (let* ((stage-generation (host-staged-object-generation stage))
+         (reserved (host-staged-object-future-address stage))
+         (descriptor (if reserved
+                         (if (valid-reference-p model destination)
+                             (%host-base-encoding-descriptor model destination)
+                             (let ((base (%host-base-reference-at-address model destination)))
+                               (and base (%host-base-encoding-descriptor model base))))
+                         (%host-active-destination-descriptor model destination))))
     (unless descriptor (error "Invalid staged install destination"))
-    (unless (and (= (aref (host-model-sizes model) descriptor)
-                    (host-staged-object-size stage))
-                 (eq (aref (host-model-descriptor-kinds model) descriptor)
-                     (host-staged-object-kind stage)))
+    (unless (if reserved
+                (let ((route (%host-route-at-address model reserved)))
+                  (and (= reserved (%host-descriptor-start model descriptor))
+                       (zerop (aref (host-model-sizes model) descriptor))
+                       (not (%host-route-start-p route reserved))
+                       (= (1+ (aref (host-model-descriptor-generations model) descriptor))
+                          (host-staged-object-future-generation stage))
+                       (%host-future-span-p model route reserved (host-staged-object-size stage) stage)
+                       (< (host-model-live-count model) (host-model-capacity model))))
+                (and (= (aref (host-model-sizes model) descriptor) (host-staged-object-size stage))
+                     (eq (aref (host-model-descriptor-kinds model) descriptor) (host-staged-object-kind stage))
+                     (%host-future-span-p model (%host-route-at-address model (%host-descriptor-start model descriptor))
+                                          (%host-descriptor-start model descriptor) (host-staged-object-size stage) nil)))
       (error "Staged install representation mismatch"))
+    (%host-validate-active-stage model stage)
+    (unless (and (= stage-generation (host-staged-object-generation stage))
+                 (eql reserved (host-staged-object-future-address stage))
+                 (zerop (host-staged-object-borrows stage)))
+      (error "Staged install owner changed during admission"))
     (setf (aref (host-model-header-bits model) descriptor) 0)
     (let* ((start (%host-descriptor-start model descriptor))
            (byte-start (%host-arena-byte-index-at-address model start))
@@ -2066,6 +2138,12 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
       (dotimes (index (ceiling size 8))
         (setf (aref (host-model-words model) (+ word-start index))
               (aref (host-staged-object-words stage) index)))
+      (when reserved
+        (multiple-value-bind (valid count) (%host-kind-size-count (host-staged-object-kind stage) size)
+          (declare (ignore valid)) ; admitted immutable stage kind and size
+          (%host-publish-representation model descriptor (host-staged-object-kind stage)
+                                        size (host-staged-object-alignment stage) count
+                                        (host-staged-object-future-generation stage))))
       (setf (aref (host-model-stage-receipts model) descriptor)
             (%host-stage-receipt model stage (host-staged-object-generation stage))
             (host-staged-object-destination stage) start
@@ -2115,15 +2193,22 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
                (eq :active (host-staged-object-state staged-object)))
     (return-from make-staged-reference-location-handle
       (values nil :failed :invalid-location)))
-  (let* ((future-descriptor
-           (%host-unpublished-base-descriptor model future-start))
+  (let* ((stage-generation (host-staged-object-generation staged-object))
+         (future-descriptor
+           (if (host-staged-object-future-address staged-object)
+               (%host-base-encoding-descriptor model future-start)
+               (%host-unpublished-base-descriptor model future-start)))
          (kind (host-staged-object-kind staged-object)))
     (multiple-value-bind (offset ordinal)
         (%host-descriptor-location-offset kind descriptor-strength descriptor-identity)
-    (unless (and future-descriptor offset
-                 (eq kind
-                     (aref (host-model-descriptor-kinds model)
-                           future-descriptor)))
+    (unless (and (eq :active (host-staged-object-state staged-object))
+                 (= stage-generation (host-staged-object-generation staged-object))
+                 future-descriptor offset
+                 (if (host-staged-object-future-address staged-object)
+                     (and (= (host-staged-object-future-address staged-object)
+                             (%host-descriptor-start model future-descriptor))
+                          (eq staged-object (aref (host-model-future-stages model) future-descriptor)))
+                     (eq kind (aref (host-model-descriptor-kinds model) future-descriptor))))
       (return-from make-staged-reference-location-handle
         (values nil :failed :invalid-location)))
     (let ((handle (%host-allocate-handle model)))
@@ -2134,8 +2219,8 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
             (host-location-handle-active handle) t
             (host-location-handle-descriptor handle) future-descriptor
             (host-location-handle-generation handle)
-            (aref (host-model-descriptor-generations model)
-                  future-descriptor)
+            (or (host-staged-object-future-generation staged-object)
+                (aref (host-model-descriptor-generations model) future-descriptor))
             (host-location-handle-identity handle) descriptor-identity
             (host-location-handle-strength handle) descriptor-strength
             (host-location-handle-word-index handle)
@@ -2154,12 +2239,21 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
     (return-from release-staged-object (values nil :failed :released-stage)))
   (unless (zerop (host-staged-object-borrows stage))
     (return-from release-staged-object (values nil :failed :stage-borrowed)))
+  (when (host-staged-object-future-address stage)
+    (let* ((address (host-staged-object-future-address stage))
+           (route (%host-route-at-address model address)))
+      (unless (and route (%host-future-span-p model route address (host-staged-object-size stage) stage))
+        (return-from release-staged-object (values nil :failed :reservation-lost)))
+      (let ((first (%host-descriptor-index-at-start route address)))
+        (fill (host-model-future-stages model) nil :start first
+              :end (+ first (ceiling (host-staged-object-size stage) (host-route-granularity route)))))))
   (fill (host-staged-object-bytes stage) 0 :end (host-staged-object-size stage))
   (fill (host-staged-object-words stage) nil :end (ceiling (host-staged-object-size stage) 8))
   (setf (host-staged-object-state stage) :free
         (host-staged-object-source stage) nil (host-staged-object-destination stage) nil
         (host-staged-object-size stage) nil (host-staged-object-alignment stage) nil
         (host-staged-object-kind stage) nil (host-staged-object-descriptor stage) nil
+        (host-staged-object-future-address stage) nil (host-staged-object-future-generation stage) nil
         (host-staged-object-descriptor-index stage) nil (host-staged-object-descriptor-generation stage) nil
         (host-staged-object-free-next stage) (host-model-free-stages model)
         (host-model-free-stages model) stage)
@@ -2286,6 +2380,7 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
     (register (host-model-descriptor-kinds model))
     (register (host-model-descriptor-generations model))
     (register (host-model-stage-receipts model))
+    (register (host-model-future-stages model))
     (register (host-model-descriptor-counts model))
     (register (host-model-header-bits model))
     (register-vector (host-model-base-references model) t)

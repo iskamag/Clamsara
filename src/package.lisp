@@ -260,6 +260,7 @@
    #:inline-marks
    #:install-managed-layout
    #:release-staged-object
+   #:reserve-staged-object-destination
    #:install-staged-object
    #:load-reference
    #:load-root

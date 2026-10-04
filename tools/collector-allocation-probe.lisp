@@ -21,6 +21,7 @@
   (asdf:load-system :clamsara/runtime/location-identity/test :force t)
   (asdf:load-system :clamsara/runtime/location-handle-lifecycle/test :force t)
   (asdf:load-system :clamsara/runtime/staging-ownership/test :force t)
+  (asdf:load-system :clamsara/runtime/staging-destinations/test :force t)
   (asdf:load-system :clamsara/runtime/space-selection/test :force t)
   (asdf:load-system :clamsara/runtime/reference-identity/test :force t))
 
@@ -142,3 +143,8 @@
  #'clamsara.runtime.staging-ownership.test::host-offer :installed-lease)
 (clamsara.runtime.staging-ownership.test:run-staging-allocation-rounds
  #'clamsara.runtime.staging-ownership.test::word-offer :installed-lease)
+
+(dolist (factory (list #'clamsara.runtime.staging-destinations.test::host-offer
+                      #'clamsara.runtime.staging-destinations.test::word-offer))
+  (dolist (scope '(:cancel :installed))
+    (clamsara.runtime.staging-destinations.test:run-staging-destination-allocation-rounds factory scope)))

@@ -76,6 +76,18 @@ The fresh borrow expires on every exit and cannot be retained."))
 (defgeneric initialize-object (model address kind size descriptor))
 (defgeneric copy-object-representation (model source destination))
 (defgeneric copy-object-to-staging (model source address byte-capacity))
+(defgeneric reserve-staged-object-destination (model staged-object address)
+  (:documentation "Under covering movement and layout protection, reserve an
+active exclusive stage's future representation at ADDRESS. Return its canonical
+base encoding/:COMPLETE/NIL; known refusal returns NIL/:FAILED/REASON before
+effects. ADDRESS may overlap old representations. Reservation changes neither
+payload nor authoritative object starts nor their current incarnations. Rebuild
+uses the reserved extent; future location leases use the reserved next
+incarnation. The owner retires every old representation overlapping the future
+extent before installation and publishes allocation/start metadata afterward.
+Release cancels the reservation. A settled physical checkpoint cannot carry an
+outstanding reservation. This is representation preparation, not allocation,
+root retention or a checkpoint/adoption mark."))
 (defgeneric map-staged-reference-locations (model staged-object function))
 (defgeneric map-staged-weak-descriptors (model staged-object function))
 (defgeneric map-staged-ephemeron-descriptors (model staged-object function))
@@ -84,7 +96,8 @@ The fresh borrow expires on every exit and cannot be retained."))
   (:documentation "Release exclusively owned active or installed scratch, returning
 :RELEASED/:COMPLETE/NIL. Refuse foreign, already released or currently borrowed
 stages with NIL/:FAILED and :FOREIGN-STAGE, :RELEASED-STAGE or :STAGE-BORROWED,
-without effects. Release cancels uninstalled future leases; installed location
+without effects. Lost future-extent ownership returns :RESERVATION-LOST before
+effects and retains scratch; no prefix cleanup is guessed. Release cancels uninstalled future leases; installed location
 leases remain tied to the exact destination installation and incarnation,
 independently of scratch reuse. Drop all aliases to this stage before its backing
 is reacquired. No release is inferred after an unknown copy/install exit."))

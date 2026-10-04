@@ -80,6 +80,7 @@
     (unless (loop for stage across pool for index from 0 always
               (and (staged-object-p stage) (eq model (staged-object-owner stage))
                    (eql index (staged-object-index stage)) (eql 0 (staged-object-borrows stage))
+                   (null (staged-object-future-address stage)) (null (staged-object-future-generation stage))
                    (member (staged-object-state stage) '(:free :active :installed))
                    (typep (staged-object-generation stage) '(integer 0 #.most-positive-fixnum))
                    (if (eq :free (staged-object-state stage))
@@ -111,6 +112,7 @@
                     (= cells (length (object-kinds model))) (= cells (length (generations model)))
                     (= cells (length (installed-stage-indices model)))
                     (= cells (length (installed-stage-generations model)))
+                    (= cells (length (future-stages model))) (every #'null (future-stages model))
                     (<= 0 (next-handle model) (length (handles model)))
                     (loop for kind across (kinds model) always (checkpoint-kind-p model kind))
                     (loop for location across (locations model) always

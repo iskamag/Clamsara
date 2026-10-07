@@ -82,6 +82,7 @@
    #:scalar-bit-storage
    #:offered-bit-storage
    #:enumerated-offered-bit-storage
+   #:offered-storage-keys
    #:ordinal-bit-storage
    #:ordinal-side-marks
    #:make-ordinal-side-marks

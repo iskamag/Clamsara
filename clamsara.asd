@@ -366,6 +366,7 @@
                              (asdf:test-op :clamsara/metadata/protocol/test)
                              (asdf:test-op :clamsara/metadata/protocol/construction/test)
                              (asdf:test-op :clamsara/metadata/storage/test)
+                             (asdf:test-op :clamsara/metadata/offered-enumeration/test)
                              (asdf:test-op :clamsara/runtime/participants/test)
                              (asdf:test-op :clamsara/runtime/owner-visitors/test)
                              (asdf:test-op :clamsara/runtime/unknown-exits/test)
@@ -613,6 +614,16 @@
              (unless (uiop:symbol-call :clamsara.metadata.storage.test
                                       :run-metadata-storage-tests)
                (error "Metadata storage tests failed"))))
+
+(asdf:defsystem :clamsara/metadata/offered-enumeration/test
+  :version "0.1.0"
+  :depends-on (:clamsara/host/fields/test :clamsara/metadata/protocol/test)
+  :components ((:file "test/metadata/offered-enumeration"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (unless (uiop:symbol-call :clamsara.metadata.offered-enumeration.test
+                                      :run-offered-enumeration-tests)
+               (error "Offered enumeration owner tests failed"))))
 
 (asdf:defsystem :clamsara/metadata/ordinal/test
   :version "0.1.0"

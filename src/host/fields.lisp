@@ -142,12 +142,8 @@
 (defun make-host-inline-marks (&key domain model field)
   (unless (typep model 'host-object-model) (error "Hosted marks need a hosted model"))
   (unless (typep domain 'metadata-domain) (error "Hosted marks need an address domain"))
-  (let ((granularity (metadata-domain-granularity domain)))
-    (make-instance 'host-inline-marks :domain domain :model model
-                   :field (or field (first (offered-metadata-fields model)))
-                   :enumerator (lambda (base limit)
-                                 (loop for address from base below limit by granularity
-                                       collect address)))))
+  (make-instance 'host-inline-marks :domain domain :model model
+                 :field (or field (first (offered-metadata-fields model)))))
 
 (defmethod component-requires-bound-object-model-p ((marks host-inline-marks)) t)
 (defmethod initialize-component :before ((marks host-inline-marks) context)

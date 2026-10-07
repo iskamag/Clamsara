@@ -80,8 +80,21 @@ an address interval. Other mappings need their own concrete storage methods."
   ((model :initarg :model :initform nil :reader storage-model)
    (field :initarg :field :initform nil :reader storage-field)))
 (defclass enumerated-offered-bit-storage (offered-bit-storage dense-metadata-storage)
-  ((enumerator :initarg :enumerator :initform nil :reader storage-enumerator)
-   (keys :initarg :keys :initform nil :reader storage-keys)))
+  ((keys :initarg :keys :initform nil :reader storage-keys)))
+
+(defgeneric offered-storage-keys (storage)
+  (:documentation "Return the complete ascending canonical key list for offered storage.
+Called during private construction, after geometry is resolved and before any
+field initialization. An owner method may compose ordinary method qualifiers;
+its result is checked and copied into construction-owned backing. It must not
+write the offered fields. No method or closure is retained in a storage slot."))
+
+(defmethod offered-storage-keys ((storage enumerated-offered-bit-storage))
+  (or (storage-keys storage)
+      (when (zerop (storage-capacity storage))
+        (return-from offered-storage-keys nil))
+      (error 'metadata-invalid :metadata storage
+             :fact :enumerator-required-for-range)))
 
 (defmethod map-construction-auxiliary-storage ((owner metadata-storage) function)
   (call-next-method)
@@ -102,7 +115,6 @@ an address interval. Other mappings need their own concrete storage methods."
 
 (defmethod map-construction-auxiliary-storage :after
     ((storage enumerated-offered-bit-storage) function)
-  (when (storage-enumerator storage) (funcall function (storage-enumerator storage)))
   (%map-construction-cons-storage (storage-keys storage) function))
 (defclass side-marks (mark-map packed-bit-storage) ())
 (defclass ordinal-side-marks (mark-map ordinal-bit-storage) ())
@@ -127,6 +139,10 @@ an address interval. Other mappings need their own concrete storage methods."
 (defun make-epoch-marks (&rest initargs)
   (apply #'make-instance 'epoch-marks initargs))
 (defclass inline-marks (mark-map enumerated-offered-bit-storage) ())
+(defmethod offered-storage-keys ((storage inline-marks))
+  (or (storage-keys storage)
+      (loop for index below (storage-capacity storage)
+            collect (%canonical-key storage index))))
 (defclass scalar-inline-marks (mark-map offered-bit-storage) ())
 (defclass side-forwarding
     (forwarding-metadata side-metadata-storage dense-metadata-storage) ())
@@ -476,42 +492,30 @@ runs BODY zero times."
       (when success (%bump-generation storage))
       (values observed (and success t)))))
 
-;;; Enumerated offered storage supplies range semantics only when it has an
-;;; explicit bounded enumerator.  Dense address geometry is the built-in
-;;; enumerator; a custom function receives (start end) and returns canonical
-;;; keys in ascending order.
-(defun %offered-keys (storage)
-  (let ((keys (storage-keys storage))
-        (enum (storage-enumerator storage)))
-    (cond
-      (keys (copy-list keys))
-      (enum (let ((result (funcall enum (storage-base storage)
-                                   (storage-limit storage))))
-              (unless (listp result)
-                (error 'metadata-invalid :metadata storage
-                       :fact :enumerator-not-proper-list))
-              (copy-list result)))
-      (t (loop for i below (storage-capacity storage)
-               collect (%canonical-key storage i))))))
+;;; Enumeration is an owner method, not a stored callback. Its cold result is
+;;; bounded by the admitted capacity before copying or touching physical fields.
+;;; Checking the exact dense sequence also proves completeness, order and
+;;; uniqueness, without a hash table or an unbounded proper-list traversal.
+(defun %check-offered-keys (storage keys)
+  (let ((tail keys))
+    (dotimes (index (storage-capacity storage))
+      (unless (consp tail)
+        (error 'metadata-invalid :metadata storage
+               :fact :enumerator-coverage))
+      (unless (eql (car tail) (%canonical-key storage index))
+        (error 'metadata-invalid :metadata storage
+               :fact :noncanonical-enumerator-key))
+      (setf tail (cdr tail)))
+    (unless (null tail)
+      (error 'metadata-invalid :metadata storage
+             :fact :enumerator-coverage)))
+  keys)
 
 (defun %validate-enumerated-keys (storage)
-  (unless (or (storage-enumerator storage) (storage-keys storage))
-    (error 'metadata-invalid :metadata storage :fact :enumerator-required-for-range))
-  (let ((keys (%offered-keys storage)) (seen (make-hash-table :test #'eql)) (previous nil))
-    (dolist (key keys)
-      (let ((index (%storage-cell-index storage key)))
-        (unless (= key (%canonical-key storage index)) (error 'metadata-invalid :metadata storage :fact :noncanonical-enumerator-key))
-        (when (and previous (<= key previous)) (error 'metadata-invalid :metadata storage :fact :enumerator-not-ascending))
-        (setf previous key))
-      (when (gethash key seen)
-        (error 'metadata-invalid :metadata storage
-               :fact (list :duplicate-enumerator-key key)))
-      (setf (gethash key seen) t))
-    (unless (= (length keys) (storage-capacity storage))
-      (error 'metadata-invalid :metadata storage
-             :fact (list :enumerator-coverage (length keys)
-                         (storage-capacity storage))))
-    keys))
+  (%check-offered-keys storage
+    (if (metadata-initialized-p storage)
+        (storage-keys storage)
+        (offered-storage-keys storage))))
 
 ;;; -------------------------------------------------------------------------
 ;;; Range implementation and callback guards.
@@ -698,10 +702,18 @@ runs BODY zero times."
 (defmethod %initialize-storage ((storage offered-bit-storage))
   (dotimes (i (storage-capacity storage))
     (let ((key (%canonical-key storage i)))
-      (%field-write storage key (%initial-cell-value storage key)))))
+      (%initialize-offered-cell storage key))))
 (defmethod %initialize-storage ((storage enumerated-offered-bit-storage))
-  (dolist (key (%offered-keys storage))
-    (%field-write storage key (%initial-cell-value storage key))))
+  (let ((keys (copy-list (%validate-enumerated-keys storage))))
+    (setf (slot-value storage 'keys) keys)
+    (dolist (key keys) (%initialize-offered-cell storage key))))
+
+(defun %initialize-offered-cell (storage key)
+  (let* ((value (%initial-cell-value storage key))
+         (result (%field-write storage key value)))
+    (unless (eql result value)
+      (error 'metadata-operation-error :metadata storage :key key
+             :fact (list :field-write-result result value)))))
 
 (defun %make-resource-contribution* (storage)
   (make-resource-contribution storage storage

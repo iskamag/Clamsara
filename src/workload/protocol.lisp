@@ -75,6 +75,7 @@ This constructor performs no binding and is intended for setup only."
    ;; interpreter file fills these slots after installing its environment.
    (maclina-client :initform nil :accessor workload-maclina-client)
    (maclina-environment :initform nil :accessor workload-maclina-environment)
+   (extrinsicl-installation :initform nil :accessor workload-extrinsicl-installation)
    (closed-p :initform nil :accessor workload-closed-p)))
 
 (defun %workload-kind (environment name)

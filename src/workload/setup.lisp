@@ -274,48 +274,68 @@ and retry. The discharge collection may move live objects on rejection."
     (when (eq configuration :constructing)
       (error 'workload-error :operation 'close-workload-runtime
              :reason :incomplete-runtime-construction))
-    (let ((vm (workload-provider-vm provider)))
+    (let ((vm (workload-provider-vm provider))
+          (client (and environment (workload-maclina-client environment)))
+          (installation (and environment (workload-extrinsicl-installation environment))))
+      (when (and installation (not (extrinsicl:cl-installation-releasable-p installation)))
+        (error 'workload-error :operation 'close-workload-runtime
+               :reason :installed-function-consumers))
       (when (or (plusp (workload-provider-frame-count provider))
                 (and vm (or (plusp (maclina.vm-cross::vm-stack-top vm))
                             (maclina.vm-cross::vm-dynenv-stack vm))))
         (error 'workload-error :operation 'close-workload-runtime
-               :reason :active-workload-execution)))
-    ;; Do not unbind either owned context until the real root set has been
-    ;; traced and all application allocations discharged. A failed collection
-    ;; or live-root rejection leaves the environment and registrations intact.
-    ;; A prior shutdown already in :CLOSING retries its drain/release only.
-    (when (eq :published (%configuration-state configuration))
-      (let* ((plan (workload-runtime-plan runtime))
-             (record (make-cycle-result-record plan)))
-        (collect configuration :all :explicit record)
-        (unless (eq :complete (cycle-result-status record))
-          (error 'workload-error :operation 'close-workload-runtime
-                 :reason (list :discharge-status (cycle-result-status record)
-                               (cycle-result-reason record))))
-        (multiple-value-bind (live known-p)
-            (cycle-result-count record :objects-discovered)
-          (unless (and known-p (zerop live)
-                       (not (%configuration-has-allocated-objects-p plan)))
+               :reason :active-workload-execution))
+      ;; Do not unbind either owned context until the real root set has been
+      ;; traced and all application allocations discharged. A failed collection
+      ;; or live-root rejection leaves the environment and registrations intact.
+      ;; A prior shutdown already in :CLOSING retries its drain/release only.
+      (when (eq :published (%configuration-state configuration))
+        (let* ((plan (workload-runtime-plan runtime))
+               (record (make-cycle-result-record plan)))
+          (collect configuration :all :explicit record)
+          (unless (eq :complete (cycle-result-status record))
             (error 'workload-error :operation 'close-workload-runtime
-                   :reason :reachable-objects-not-discharged))))
-      (when environment (close-workload-environment environment))
-      (when context
-        (let ((status (unbind-mutator configuration context)))
-          (unless (member status '(:unbound :already-unbound))
-            (error 'workload-error :operation 'unbind-mutator :reason status)))))
-    (multiple-value-bind (status reason) (shutdown-configuration configuration)
-      (unless (eq status :complete)
-        (error 'workload-error :operation 'close-workload-runtime
-               :reason (list :shutdown-status status reason))))
-    (when (workload-runtime-root-token runtime)
-      (unregister-root-provider
-       (workload-runtime-roots runtime)
-       (workload-runtime-root-token runtime)))
-    (setf (workload-runtime-environment runtime) nil
-          (workload-runtime-context runtime) nil
-          (workload-runtime-configuration runtime) nil
-          (workload-runtime-root-token runtime) nil)
-    (values)))
+                   :reason (list :discharge-status (cycle-result-status record)
+                                 (cycle-result-reason record))))
+          (multiple-value-bind (live known-p)
+              (cycle-result-count record :objects-discovered)
+            (unless (and known-p (zerop live)
+                         (not (%configuration-has-allocated-objects-p plan)))
+              (error 'workload-error :operation 'close-workload-runtime
+                     :reason :reachable-objects-not-discharged))))
+        (when environment (close-workload-environment environment))
+        (when context
+          (let ((status (unbind-mutator configuration context)))
+            (unless (member status '(:unbound :already-unbound))
+              (error 'workload-error :operation 'unbind-mutator :reason status)))))
+      (multiple-value-bind (status reason) (shutdown-configuration configuration)
+        (unless (eq status :complete)
+          (error 'workload-error :operation 'close-workload-runtime
+                 :reason (list :shutdown-status status reason))))
+      ;; No installation is detached on a live-root/VM/collector/shutdown refusal.
+      ;; External aliases own explicit installation loans, preflighted above.
+      (when installation
+        (multiple-value-bind (status reason) (extrinsicl:release-cl-installation installation)
+          (unless (member status '(:released :already-released))
+            (error 'workload-error :operation 'close-workload-runtime
+                   :reason (list :installation-release status reason))))
+        (setf (workload-extrinsicl-installation environment) nil))
+      ;; These globals are VM ownership roots. Closing an older environment must
+      ;; not retire another still-live environment's current client or VM.
+      (when (and client (eq client maclina.machine:*client*)) (setf maclina.machine:*client* nil))
+      ;; *VM* has declared type VM and is initially unbound upstream. Restore
+      ;; that empty ownership state instead of storing a fabricated NIL VM.
+      (when (and vm (boundp 'maclina.vm-cross::*vm*) (eq vm maclina.vm-cross::*vm*))
+        (makunbound 'maclina.vm-cross::*vm*))
+      (when (workload-runtime-root-token runtime)
+        (unregister-root-provider
+         (workload-runtime-roots runtime)
+         (workload-runtime-root-token runtime)))
+      (setf (workload-runtime-environment runtime) nil
+            (workload-runtime-context runtime) nil
+            (workload-runtime-configuration runtime) nil
+            (workload-runtime-root-token runtime) nil)
+      (values))))
 
 (defun run-workload-smoke (&key (extent (* 1024 1024)) (stream *standard-output*))
   "Allocate a managed node pair, collect, and report the composed result."

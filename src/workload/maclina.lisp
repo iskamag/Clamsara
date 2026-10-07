@@ -844,14 +844,32 @@ host graph."
                    (error "Assertion failed: ~S" ',(second form))))))
   environment)))
 
+(defun %require-uninstalled-workload-maclina (environment)
+  (%require-open environment 'setup-workload-maclina)
+  (when (or (workload-extrinsicl-installation environment)
+            (workload-maclina-client environment)
+            (workload-maclina-environment environment))
+    (error 'workload-capability-error :operation 'setup-workload-maclina
+           :reason :maclina-already-installed)))
+
 (defun setup-workload-maclina (environment)
   "Install Maclina and the strict managed-value primitive set.
 Compilation and source loading occur only after setup; callers should perform
 all benchmark warmup before collecting evidence."
-  (%require-open environment 'setup-workload-maclina)
+  (%require-uninstalled-workload-maclina environment)
   (let* ((client (make-instance 'workload-maclina-client :workload environment))
-         (runtime (make-instance 'clostrum-basic:run-time-environment)))
-    (extrinsicl:install-cl (make-instance 'trucler-native:client) runtime)
+         (runtime (make-instance 'clostrum-basic:run-time-environment))
+         (installer-client (make-instance 'trucler-native:client))
+         (installation (extrinsicl:make-cl-installation installer-client runtime)))
+    ;; Every constructor can invoke ordinary qualified MOP methods. A nested
+    ;; setup may have installed this receiver meanwhile; preserve that exact
+    ;; owner instead of overwriting it before our first installation effect.
+    (%require-uninstalled-workload-maclina environment)
+    ;; Retain the exact owner before any native GF definition/publication. A
+    ;; failed install keeps its partial method/binding inventory, not a guessed
+    ;; success-only teardown receipt.
+    (setf (workload-extrinsicl-installation environment) installation)
+    (extrinsicl:install-cl installer-client runtime :installation installation)
     ;; INSTALL-CL creates initial cells before our specialized cell method is
     ;; active; register them explicitly in the fixed client vector.
     (%register-existing-global-cells client runtime)

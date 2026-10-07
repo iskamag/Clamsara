@@ -848,6 +848,7 @@
   :depends-on (:clamsara/workload)
   :components ((:file "test/workload/adapter") (:file "test/workload/values")
                (:file "test/workload/teardown") (:file "test/workload/construction")
+               (:file "test/workload/installations")
                (:file "test/workload/code-roots")
                (:file "test/workload/selectors") (:file "test/workload/numbers")
                (:file "test/workload/rest")
@@ -863,6 +864,8 @@
                                            :run-workload-teardown-tests)
                           (uiop:symbol-call :clamsara.workload.construction.test
                                            :run-workload-construction-tests)
+                          (uiop:symbol-call :clamsara.workload.installations.test
+                                           :run-workload-installation-tests)
                           (uiop:symbol-call :clamsara.workload.code-roots.test
                                            :run-workload-code-root-tests)
                           (uiop:symbol-call :clamsara.workload.selectors.test
@@ -887,6 +890,15 @@
              (unless (uiop:symbol-call :clamsara.workload.construction.test
                                       :run-workload-construction-tests)
                (error "Workload construction ownership tests failed"))))
+
+(asdf:defsystem :clamsara/workload/installations/test
+  :depends-on (:clamsara/workload)
+  :components ((:file "test/workload/installations"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (unless (uiop:symbol-call :clamsara.workload.installations.test
+                                      :run-workload-installation-tests)
+               (error "Workload installation ownership tests failed"))))
 
 (asdf:defsystem :clamsara/generational
   :version "0.1.0"

@@ -275,6 +275,15 @@
              (unless (uiop:symbol-call :clamsara.runtime.staged-borrow.test :run-staged-borrow-tests)
                (error "Staged scalar borrow histories failed"))))
 
+(asdf:defsystem :clamsara/runtime/staging-geometry/test
+  :version "0.1.0"
+  :depends-on (:clamsara/runtime/staging-admission/test :clamsara/runtime/staged-borrow/test :clamsara/staged-read)
+  :components ((:file "test/runtime/staging-geometry"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (unless (uiop:symbol-call :clamsara.runtime.staging-geometry.test :run-staging-geometry-tests)
+               (error "Staged backing geometry failed"))))
+
 (asdf:defsystem :clamsara/runtime/test
   :version "0.1.0"
   :depends-on (:clamsara/runtime)
@@ -409,6 +418,7 @@
                              (asdf:test-op :clamsara/runtime/staging-admission/test)
                              (asdf:test-op :clamsara/runtime/staging-checkpoint/test)
                              (asdf:test-op :clamsara/runtime/staged-borrow/test)
+                             (asdf:test-op :clamsara/runtime/staging-geometry/test)
                              (asdf:test-op :clamsara/runtime/reference-identity/test)
                              (asdf:test-op :clamsara/runtime/reference-interpretation/test)
                              (asdf:test-op :clamsara/word-model/test)

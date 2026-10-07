@@ -157,7 +157,8 @@ Maximum object-size admission remains MAX-OBJECT-BYTES in either profile."
                               (kind-description-ephemerons kind))))
 (defmethod bind-object-model ((offer word-object-model) layout bindings)
   (when (typep offer 'bound-word-object-model) (reject :already-bound))
-  (let ((found nil) (seen (make-hash-table :test #'eq)) (base nil) (limit 0))
+  (let ((found nil) (seen (make-hash-table :test #'eq)) (base nil) (limit 0)
+        (largest-source-extent 0))
     (map-managed-layout-ranges
      layout
      (lambda (space map low high)
@@ -175,9 +176,14 @@ Maximum object-size admission remains MAX-OBJECT-BYTES in either profile."
                         (<= high (ash most-positive-fixnum -4)))
              (reject :unrepresentable-layout)))
          (push (make-route space map low high) found)
+         (setf largest-source-extent (max largest-source-extent (- high low)))
          (setf base (if base (min base low) low) limit (max limit high)))))
     (unless (and base (= (hash-table-count seen) (length bindings))) (reject :binding-coverage))
     (let* ((extent (- limit base)) (cells (/ extent 8))
+           ;; An initialized source cannot cross an installed route. Neither
+           ;; the offered ceiling nor a dense arena spanning several routes
+           ;; requires larger private payload backing than the largest route.
+           (stage-byte-capacity (min (maximum offer) largest-source-extent))
            (original (coerce (reverse (kinds offer)) 'simple-vector))
            (snapshots (map 'simple-vector #'snapshot-kind original))
            (aliases (make-array (* 2 (length original))))
@@ -210,9 +216,9 @@ Maximum object-size admission remains MAX-OBJECT-BYTES in either profile."
       (dotimes (i (length (stages model)))
         (setf (aref (stages model) i)
               (make-stage :owner model :index i :free-next (free-stages model)
-                          :bytes (make-array (if (external-staging-only-p model) 0 (maximum model))
+                          :bytes (make-array (if (external-staging-only-p model) 0 stage-byte-capacity)
                                             :element-type '(unsigned-byte 8) :initial-element 0)
-                          :words (make-array (if (external-staging-only-p model) 0 (/ (maximum model) 8))
+                          :words (make-array (if (external-staging-only-p model) 0 (/ stage-byte-capacity 8))
                                             :initial-element nil)))
         (setf (free-stages model) (aref (stages model) i)))
       model)))

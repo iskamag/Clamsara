@@ -643,7 +643,7 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
                 (error "Duplicate object-start binding"))
               (setf (gethash (host-binding-metadata binding) maps)
                     :matched))))))
-    (let ((total-bytes 0) (total-cells 0))
+    (let ((total-bytes 0) (total-cells 0) (largest-source-extent 0))
       (dotimes (index (length parent-ranges))
         (let* ((range (aref parent-ranges index))
                (base (%simulator-layout-range-base range))
@@ -659,6 +659,7 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
                          (zerop (mod base 8)))
               (error "Installed route and authoritative map geometry disagree"))
             (incf total-bytes (- limit base))
+            (setf largest-source-extent (max largest-source-extent (- limit base)))
             (incf total-cells (ceiling (- limit base) granularity)))))
       (unless (and (typep total-bytes '(integer 1 #.most-positive-fixnum))
                    (typep total-cells '(integer 1 #.most-positive-fixnum)))
@@ -686,7 +687,13 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
                          (typep (%simulator-layout-range-limit range)
                                 '(integer 0 #.most-positive-fixnum)))
               (error "Hosted nonbase code rows require fixnum address bounds")))))
-      (let* ((snapshot-data (multiple-value-list (%host-snapshot-kind-catalogue model)))
+      (let* (;; Initialization admits an object only inside one installed route.
+             ;; The offer ceiling can exceed every route; provisioning that
+             ;; impossible source size in each private stage amplifies host heap
+             ;; use without admitting any additional representation.
+             (stage-byte-capacity (min (host-model-max-object-bytes model)
+                                       largest-source-extent))
+             (snapshot-data (multiple-value-list (%host-snapshot-kind-catalogue model)))
              (kind-snapshots (first snapshot-data))
              (description-snapshots (second snapshot-data))
              (arena (make-array total-bytes :element-type '(unsigned-byte 8)
@@ -760,12 +767,12 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
                 (%make-host-stage
                  :model bound :pool-index index :free-next (host-model-free-stages bound)
                  :bytes (make-array (if (host-model-external-staging-only-p bound) 0
-                                       (host-model-max-object-bytes bound))
+                                       stage-byte-capacity)
                                     :element-type '(unsigned-byte 8)
                                     :initial-element 0)
                  :words (make-array
                          (if (host-model-external-staging-only-p bound) 0
-                             (ceiling (host-model-max-object-bytes bound) 8))
+                             (ceiling stage-byte-capacity 8))
                          :initial-element nil)))
           (setf (host-model-free-stages bound) (aref stages index)))
         (let ((routes (make-array (length parent-ranges)))

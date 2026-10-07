@@ -14,6 +14,17 @@
 (defvar *fault-used* nil)
 (defvar *pair-key* nil)
 (defvar *replacement* nil)
+(defvar *verify-after-commit* nil)
+(defvar *retained-verification-worlds* nil)
+
+;; Exercise installed replay while the actual public collector still owns its
+;; closed commit and covering stop. The ordinary collectors need no extra pass.
+(defmethod clamsara::%commit-plan-cycle :around
+    ((plan clamsara::sequential-runtime-plan) cycle)
+  (multiple-value-bind (status reason) (call-next-method)
+    (if (and *verify-after-commit* (eq status :complete))
+        (clamsara::%check-or-commit-conditionals cycle :verify)
+        (values status reason))))
 
 (defun replay-phase (model)
   (when (and *world* (eq model (world-model *world*)))
@@ -224,6 +235,32 @@
                  "Failed replay changed pair ~S" id)))
       (check-equal 11 (read-node-slot world dead 0)))))
 
+(defun run-installed-verification (owner fault)
+  (let ((world (make-quality-world :algorithm :marksweep :extent 1024 :stop-capacity 512
+             :model-factory (lambda () (model-offer owner))
+             :configure-model (lambda (model) (configure-wide model 4 2)))))
+    (let* ((dead (allocate-node world 11)) (live (allocate-node world 12))
+           (holder (allocate-wide world 4 2)))
+      (set-world-root world 0 holder) (set-world-root world 1 live)
+      (populate world holder dead live)
+      (let* ((*world* world) (*verify-after-commit* t) (*fault* fault)
+             (*fault-phase* :verify) (*fault-used* nil) (*replacement* live)
+             (result (collect-world world)))
+        (if fault
+            (progn
+              (check *fault-used* "Installed fault ~S did not run" fault)
+              (check (and (eq :retained (cycle-result-status result))
+                          (eq :post-publication-failure (cycle-result-reason result))
+                          (clamsara::%cycle-stop-token
+                           (clamsara::%plan-cycle (world-plan world))))
+                     "Installed replay accepted ~S: ~S/~S" fault
+                     (cycle-result-status result) (cycle-result-reason result))
+              (push world *retained-verification-worlds*))
+            (progn
+              (check (eq :complete (cycle-result-status result)) "Installed replay failed")
+              (check-corrected (world-model world) holder live)
+              (close-quality-world world)))))))
+
 (defun check-query-rejection (owner thunk reason fragment)
   (ecase owner
     (:word
@@ -353,6 +390,9 @@
 
 (defun run-conditional-tests ()
   (dolist (owner '(:host :word))
+    (dolist (fault '(nil :duplicate :missing :empty :identity :value
+                    :count-negative :count-increased :count-decreased))
+      (run-installed-verification owner fault))
     (run-capacity owner)
     (run-foreign-query owner)
     (dolist (algorithm '(:marksweep :semispace))

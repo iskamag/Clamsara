@@ -280,22 +280,32 @@
               reference
               (rebuild-reference model new-start descriptor)))))))
 
-(defun %trace-root-location (cycle root-client location)
+(defgeneric %trace-plan-root-location (plan cycle root-client location))
+(defmethod %trace-plan-root-location ((plan sequential-runtime-plan) cycle root-client location)
+  (declare (ignore plan))
   (let ((roots (%plan-root-client (%cycle-plan cycle))))
     (unless (eq root-client roots)
       (trace-fail (%cycle-trace cycle) :fatal-invariant)
-      (return-from %trace-root-location (values)))
+      (return-from %trace-plan-root-location (values)))
     (let* ((old (load-root roots location))
            (new (trace-reference (%cycle-trace cycle) old)))
       (unless (%trace-failed-reason (%cycle-trace cycle))
         (store-root roots location new)))))
 
-(defun %trace-strong-location (cycle location)
+(defun %trace-root-location (cycle root-client location)
+  (%trace-plan-root-location (%cycle-plan cycle) cycle root-client location))
+
+(defgeneric %trace-plan-strong-location (plan cycle location))
+(defmethod %trace-plan-strong-location ((plan sequential-runtime-plan) cycle location)
+  (declare (ignore plan))
   (let* ((model (configuration-object-model (%cycle-configuration cycle)))
          (old (load-reference model location))
          (new (trace-reference (%cycle-trace cycle) old)))
     (unless (%trace-failed-reason (%cycle-trace cycle))
       (store-reference-raw model location new))))
+
+(defun %trace-strong-location (cycle location)
+  (%trace-plan-strong-location (%cycle-plan cycle) cycle location))
 
 (defun %drain-strong-work (cycle)
   (let ((context (%cycle-trace cycle))

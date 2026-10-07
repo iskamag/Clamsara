@@ -260,7 +260,16 @@
     (setf (aref ordinals ordinal) (- entry)))
   (values))
 
-(defun %revalidate-finalizers (cycle)
+(defun %revalidate-finalizers (cycle &optional repeat-p)
+  (when repeat-p
+    ;; Start another descriptor replay only from a wholly validated batch.
+    ;; This receipt is not a collector ownership or checkpoint epoch mark.
+    (loop for entry across (%finalizer-index cycle) do
+      (when (and entry (not (minusp entry)))
+        (return-from %revalidate-finalizers (values :failed :fatal-invariant))))
+    (dotimes (i (length (%finalizer-index cycle)))
+      (when (aref (%finalizer-index cycle) i)
+        (setf (aref (%finalizer-index cycle) i) (- (aref (%finalizer-index cycle) i))))))
   (let ((registry (%plan-registry (%cycle-plan cycle))))
     (map-finalizer-registrations
      registry (%cycle-revalidate-finalizer-callback cycle))
@@ -424,91 +433,108 @@
          (values :failed :fatal-invariant))
         (t (values :complete nil)))))
 
+(defun %conditional-expected-kind (cycle weak-p)
+  (ecase (%cycle-conditional-mode cycle)
+    (:validate (if weak-p :weak :ephemeron))
+    (:commit (if weak-p :validated-weak :validated-ephemeron))
+    (:verify (if weak-p :committed-weak :committed-ephemeron))))
+(defun %conditional-completed-kind (cycle weak-p)
+  (ecase (%cycle-conditional-mode cycle)
+    (:validate (if weak-p :validated-weak :validated-ephemeron))
+    (:commit (if weak-p :committed-weak :committed-ephemeron))
+    (:verify (if weak-p :verified-weak :verified-ephemeron))))
+
 (defun %conditional-check-or-commit-weak (cycle identity location cleared-value)
   (declare (ignore cleared-value))
   (let* ((index (%conditional-location-index cycle location))
          (model (configuration-object-model (%cycle-configuration cycle))))
     (unless index (return-from %conditional-check-or-commit-weak (values)))
     (if (and (eql identity (aref (%conditional-id cycle) index))
-             (eq (aref (%conditional-kind cycle) index)
-                 (if (eq (%cycle-conditional-mode cycle) :commit) :validated-weak :weak)))
-      (let ((observed (load-reference model location)))
-        (unless (reference-encoding-equal-p
-                 model observed (aref (%conditional-original-value cycle) index))
-          (%conditional-replay-fail cycle)
-          (return-from %conditional-check-or-commit-weak (values)))
-        (when (eq (%cycle-conditional-mode cycle) :commit)
-          (store-reference-raw
-           model location (aref (%conditional-new-value cycle) index)))
-        (setf (aref (%conditional-kind cycle) index)
-              (if (eq (%cycle-conditional-mode cycle) :commit) :committed-weak :validated-weak)))
-      (%conditional-replay-fail cycle)))
+             (eq (aref (%conditional-kind cycle) index) (%conditional-expected-kind cycle t)))
+        (let* ((observed (load-reference model location))
+               (expected (aref (if (eq (%cycle-conditional-mode cycle) :verify)
+                                   (%conditional-new-value cycle) (%conditional-original-value cycle)) index)))
+          (unless (reference-encoding-equal-p model observed expected)
+            (%conditional-replay-fail cycle)
+            (return-from %conditional-check-or-commit-weak (values)))
+          (when (eq (%cycle-conditional-mode cycle) :commit)
+            (let ((corrected (aref (%conditional-new-value cycle) index)))
+              (unless (reference-encoding-equal-p model observed corrected)
+                (store-reference-raw model location corrected))))
+          (setf (aref (%conditional-kind cycle) index) (%conditional-completed-kind cycle t)))
+        (%conditional-replay-fail cycle)))
   (values))
 
 (defun %conditional-check-or-commit-ephemeron
-    (cycle identity key-location value-location clear-key-p
-     cleared-key cleared-value)
+    (cycle identity key-location value-location clear-key-p cleared-key cleared-value)
   (declare (ignore cleared-key cleared-value))
   (let* ((index (%conditional-pair-index cycle key-location value-location))
          (model (configuration-object-model (%cycle-configuration cycle))))
     (unless index (return-from %conditional-check-or-commit-ephemeron (values)))
     (if (and (eql identity (aref (%conditional-id cycle) index))
-               (eq (aref (%conditional-kind cycle) index)
-                   (if (eq (%cycle-conditional-mode cycle) :commit) :validated-ephemeron :ephemeron))
-               (eql (and clear-key-p t)
-                    (and (aref (%conditional-clear-key-p cycle) index) t)))
-      ;; Value first, as in every other ephemeron pass.
-      (let ((value (load-reference model value-location))
-            (key (load-reference model key-location)))
-        (unless (and
-                 (reference-encoding-equal-p
-                  model value (aref (%conditional-original-value cycle) index))
-                 (reference-encoding-equal-p
-                  model key (aref (%conditional-original-key cycle) index)))
-          (%conditional-replay-fail cycle)
-          (return-from %conditional-check-or-commit-ephemeron (values)))
-        (when (eq (%cycle-conditional-mode cycle) :commit)
-          (store-reference-raw
-           model value-location (aref (%conditional-new-value cycle) index))
-          ;; A live key moved by this cycle is corrected (clear-key-p does not
-          ;; gate correction); a dead key is cleared only when specified.
-          ;; Both are exactly the cases where the staged key differs from the
-          ;; observed one, so an unchanged key stays untouched.
-          (let ((new-key (aref (%conditional-new-key cycle) index)))
-            (unless (reference-encoding-equal-p model key new-key)
-              (store-reference-raw model key-location new-key))))
-        (setf (aref (%conditional-kind cycle) index)
-              (if (eq (%cycle-conditional-mode cycle) :commit) :committed-ephemeron :validated-ephemeron)))
-      (%conditional-replay-fail cycle)))
+             (eq (aref (%conditional-kind cycle) index) (%conditional-expected-kind cycle nil))
+             (eql (and clear-key-p t) (and (aref (%conditional-clear-key-p cycle) index) t)))
+        ;; Replay never interprets a numerical destination through the old map.
+        ;; Inactive uncleared keys remain exact encodings, with value-first judgment.
+        (let* ((value (load-reference model value-location))
+               (key (load-reference model key-location))
+               (verify-p (eq (%cycle-conditional-mode cycle) :verify))
+               (expected-value (aref (if verify-p (%conditional-new-value cycle)
+                                               (%conditional-original-value cycle)) index))
+               (expected-key (aref (if verify-p (%conditional-new-key cycle)
+                                             (%conditional-original-key cycle)) index)))
+          (unless (and (reference-encoding-equal-p model value expected-value)
+                       (reference-encoding-equal-p model key expected-key))
+            (%conditional-replay-fail cycle)
+            (return-from %conditional-check-or-commit-ephemeron (values)))
+          (when (eq (%cycle-conditional-mode cycle) :commit)
+            (let ((new-value (aref (%conditional-new-value cycle) index))
+                  (new-key (aref (%conditional-new-key cycle) index)))
+              (unless (reference-encoding-equal-p model value new-value)
+                (store-reference-raw model value-location new-value))
+              (unless (reference-encoding-equal-p model key new-key)
+                (store-reference-raw model key-location new-key))))
+          (setf (aref (%conditional-kind cycle) index) (%conditional-completed-kind cycle nil)))
+        (%conditional-replay-fail cycle)))
   (values))
 
-(defun %check-or-commit-conditionals (cycle mode)
+(defun %replay-conditional-source (cycle source index end mode &optional staged-p)
+  "Replay one actual ordinary/staged source span through shared typed judgment.
+:VERIFY checks installed corrected encodings without writing a second time."
   (let ((model (configuration-object-model (%cycle-configuration cycle))))
-    (loop with index = 0 while (< index (%conditional-count cycle))
-          for source = (aref (%conditional-source cycle) index)
-          for end = (loop for next from (1+ index) below (%conditional-count cycle)
-                          while (eq source (aref (%conditional-source cycle) next))
-                          finally (return next)) do
-      (setf (%cycle-current-conditional-index cycle) index
-            (%cycle-current-start cycle) source
-            (%cycle-conditional-mode cycle) mode
-            (%cycle-conditional-match-p cycle) t)
-      (unless (eql (conditional-descriptor-count model source) (- end index))
-        (return-from %check-or-commit-conditionals
-          (values :failed (if (eq mode :commit) :post-publication-failure :weak-storage-exhausted))))
-      (map-weak-descriptors model source (%cycle-conditional-weak-check-callback cycle))
-      (map-ephemeron-descriptors model source (%cycle-conditional-ephemeron-check-callback cycle))
-      (loop for row from index below end
-            unless (member (aref (%conditional-kind cycle) row)
-                           (if (eq mode :commit)
-                               '(:committed-weak :committed-ephemeron)
-                               '(:validated-weak :validated-ephemeron)))
-              do (%conditional-replay-fail cycle))
-      (unless (%cycle-conditional-match-p cycle)
-        (return-from %check-or-commit-conditionals
-          (values :failed (if (eq mode :commit) :post-publication-failure :weak-storage-exhausted))))
-      (setf index end))
-    (values :complete nil)))
+    (setf (%cycle-current-conditional-index cycle) index (%cycle-current-start cycle) source
+          (%cycle-conditional-mode cycle) mode (%cycle-conditional-match-p cycle) t)
+    (unless (eql (conditional-descriptor-count model source) (- end index))
+      (return-from %replay-conditional-source
+        (values :failed (if (eq mode :validate) :weak-storage-exhausted :post-publication-failure))))
+    (if staged-p
+        (progn
+          (map-staged-weak-descriptors model source (%cycle-conditional-weak-check-callback cycle))
+          (map-staged-ephemeron-descriptors model source (%cycle-conditional-ephemeron-check-callback cycle)))
+        (progn
+          (map-weak-descriptors model source (%cycle-conditional-weak-check-callback cycle))
+          (map-ephemeron-descriptors model source (%cycle-conditional-ephemeron-check-callback cycle))))
+    (loop for row from index below end unless
+      (member (aref (%conditional-kind cycle) row)
+              (ecase mode
+                (:validate '(:validated-weak :validated-ephemeron))
+                (:commit '(:committed-weak :committed-ephemeron))
+                (:verify '(:verified-weak :verified-ephemeron))))
+      do (%conditional-replay-fail cycle))
+    (if (%cycle-conditional-match-p cycle) (values :complete nil)
+        (values :failed (if (eq mode :validate) :weak-storage-exhausted :post-publication-failure)))))
+
+(defun %check-or-commit-conditionals (cycle mode)
+  (loop with index = 0 while (< index (%conditional-count cycle))
+        for source = (aref (%conditional-source cycle) index)
+        for end = (loop for next from (1+ index) below (%conditional-count cycle)
+                        while (eq source (aref (%conditional-source cycle) next))
+                        finally (return next)) do
+    (multiple-value-bind (status reason) (%replay-conditional-source cycle source index end mode)
+      (unless (eq status :complete)
+        (return-from %check-or-commit-conditionals (values status reason))))
+    (setf index end))
+  (values :complete nil))
 
 (defun %cancel-ready (plan cycle ready-space-count ready-participant-count)
   (loop for participant in (%plan-movement-participants plan)
@@ -547,41 +573,39 @@
     (finish-space space cycle))
   (values :complete nil))
 
-(defun %commit-cycle (cycle)
-  (let* ((plan (%cycle-plan cycle))
-         (registry (%plan-registry plan)))
-    (setf (%cycle-phase cycle) :reclaim/correct
-          (%cycle-commit-started-p cycle) t)
-    ;; Live registry correction and candidate freeze are already exact-token
-    ;; revalidated, so this closed path is bounded and non-failing.
+(defun %commit-cycle-finalizers (cycle)
+  (let ((registry (%plan-registry (%cycle-plan cycle))))
     (dotimes (index (%finalizer-count cycle))
       (let ((token (aref (%finalizer-token cycle) index))
             (original (aref (%finalizer-original cycle) index))
             (corrected (aref (%finalizer-corrected cycle) index)))
         (if (aref (%finalizer-candidate-p cycle) index)
             (freeze-finalizer-candidate registry token original corrected)
-            (unless (eq :corrected
-                        (correct-finalizer-referent
-                         registry token original corrected))
-              (return-from %commit-cycle
-                (values :failed :post-publication-failure))))))
-    (multiple-value-bind (status reason)
-        (%check-or-commit-conditionals cycle :commit)
-      (unless (eq status :complete)
-        (return-from %commit-cycle (values status reason))))
-    (%cycle-counter-incf cycle :weak-corrections (%conditional-count cycle))
-    (multiple-value-bind (finish-status finish-reason)
-        (%finish-plan-reclamation plan cycle)
-      (unless (eq finish-status :complete)
-        (return-from %commit-cycle
-          (values finish-status (or finish-reason
-                                    :post-publication-failure)))))
-    (publish-pending-finalizers registry)
-    (let ((candidates 0))
-      (dotimes (index (%finalizer-count cycle))
-        (when (aref (%finalizer-candidate-p cycle) index) (incf candidates)))
-      (%cycle-counter-incf cycle :finalizers-enqueued candidates))
-    (values :complete nil)))
+            (unless (eq :corrected (correct-finalizer-referent registry token original corrected))
+              (return-from %commit-cycle-finalizers (values :failed :post-publication-failure)))))))
+  (values :complete nil))
+(defun %publish-cycle-finalizers (cycle)
+  (publish-pending-finalizers (%plan-registry (%cycle-plan cycle)))
+  (let ((candidates 0))
+    (dotimes (index (%finalizer-count cycle))
+      (when (aref (%finalizer-candidate-p cycle) index) (incf candidates)))
+    (%cycle-counter-incf cycle :finalizers-enqueued candidates))
+  (values :complete nil))
+
+(defgeneric %commit-plan-cycle (plan cycle))
+(defmethod %commit-plan-cycle ((plan sequential-runtime-plan) cycle)
+  (multiple-value-bind (status reason) (%commit-cycle-finalizers cycle)
+    (unless (eq status :complete) (return-from %commit-plan-cycle (values status reason))))
+  (multiple-value-bind (status reason) (%check-or-commit-conditionals cycle :commit)
+    (unless (eq status :complete) (return-from %commit-plan-cycle (values status reason))))
+  (%cycle-counter-incf cycle :weak-corrections (%conditional-count cycle))
+  (multiple-value-bind (status reason) (%finish-plan-reclamation plan cycle)
+    (unless (eq status :complete)
+      (return-from %commit-plan-cycle (values status (or reason :post-publication-failure)))))
+  (%publish-cycle-finalizers cycle))
+(defun %commit-cycle (cycle)
+  (setf (%cycle-phase cycle) :reclaim/correct (%cycle-commit-started-p cycle) t)
+  (%commit-plan-cycle (%cycle-plan cycle) cycle))
 
 (defun %release-cycle-stop (cycle expected)
   (let ((result (release-safepoint (%plan-coordinator (%cycle-plan cycle))
@@ -629,7 +653,7 @@
           (%plan-retained-cycle plan) cycle (%plan-state plan) :retained))
   (values :retained (%cycle-retained-reason cycle)))
 
-(defmethod %establish-plan-liveness ((plan sequential-runtime-plan) cycle)
+(defun %establish-precise-liveness (plan cycle &optional (stage-conditionals-p t))
   ;; Precise collectors bind the same driver without relabeling coarse queries.
   (setf (%cycle-phase cycle) :roots)
   (with-root-snapshot (%plan-root-client plan) (%cycle-coverage cycle)
@@ -637,30 +661,34 @@
   (multiple-value-bind (status reason)
       (%trace-plan-additional-roots plan cycle)
     (unless (eq status :complete)
-      (return-from %establish-plan-liveness (values :failed reason))))
+      (return-from %establish-precise-liveness (values :failed reason))))
   (multiple-value-bind (status reason) (%drain-strong-work cycle)
     (unless (eq status :complete)
-      (return-from %establish-plan-liveness (values :failed reason))))
+      (return-from %establish-precise-liveness (values :failed reason))))
   (setf (%cycle-phase cycle) :weak-closure)
   (multiple-value-bind (status reason) (%ephemeron-closure cycle)
     (unless (eq status :complete)
-      (return-from %establish-plan-liveness (values :failed reason))))
+      (return-from %establish-precise-liveness (values :failed reason))))
   (setf (%cycle-phase cycle) :finalizer-retention)
   (multiple-value-bind (status reason) (%stage-finalizers-and-retain cycle)
     (unless (eq status :complete)
-      (return-from %establish-plan-liveness (values :failed reason))))
+      (return-from %establish-precise-liveness (values :failed reason))))
   (multiple-value-bind (status reason) (%revalidate-finalizers cycle)
     (unless (eq status :complete)
-      (return-from %establish-plan-liveness (values :failed reason))))
-  (multiple-value-bind (status reason) (%stage-all-conditionals cycle)
-    (unless (eq status :complete)
-      (return-from %establish-plan-liveness (values :failed reason))))
-  ;; Exact encodings are re-enumerated before reclamation preflight.
-  (multiple-value-bind (status reason)
-      (%check-or-commit-conditionals cycle :validate)
-    (unless (eq status :complete)
-      (return-from %establish-plan-liveness (values :failed reason))))
+      (return-from %establish-precise-liveness (values :failed reason))))
+  (when stage-conditionals-p
+    (multiple-value-bind (status reason) (%stage-all-conditionals cycle)
+      (unless (eq status :complete)
+        (return-from %establish-precise-liveness (values :failed reason))))
+    ;; A sliding binding stages once after its complete destination map exists.
+    (multiple-value-bind (status reason)
+        (%check-or-commit-conditionals cycle :validate)
+      (unless (eq status :complete)
+        (return-from %establish-precise-liveness (values :failed reason)))))
   (values :complete nil))
+
+(defmethod %establish-plan-liveness ((plan sequential-runtime-plan) cycle)
+  (%establish-precise-liveness plan cycle))
 
 (defun %execute-cycle (cycle)
   (let* ((plan (%cycle-plan cycle))

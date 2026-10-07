@@ -2,11 +2,18 @@
 ;;;; it does not implement resumable marking or private run-ahead.
 (in-package #:clamsara)
 
+(defclass checkpoint-root-visitor (traversal-visitor)
+  ((plan :initarg :plan :reader %checkpoint-root-plan)
+   (model :initarg :model :reader %checkpoint-root-model)
+   (client :initarg :client :reader %checkpoint-root-client)
+   (valid-p :initform nil :accessor %checkpoint-root-valid-p)))
+
 (defstruct (collector-checkpoint-lease
              (:constructor %make-collector-checkpoint-lease
-                 (owner mode actors actions coverages pins)))
+                 (owner mode actors actions coverages pins root-visitor)))
   (owner nil :read-only t) (mode nil :read-only t)
-  actors actions coverages pins (state :live) (active-call-p nil))
+  actors actions coverages pins (root-visitor nil :read-only t)
+  (state :live) (active-call-p nil))
 
 (defun %live-checkpoint-p (plan lease)
   (and (collector-checkpoint-lease-p lease)
@@ -99,7 +106,11 @@
                      plan mode (copy-seq actors)
                      (make-array count :initial-element nil)
                      (make-array count :initial-element nil)
-                     (make-array count :initial-element nil))))
+                     (make-array count :initial-element nil)
+                     (make-instance 'checkpoint-root-visitor :plan plan
+                                    :model (configuration-object-model
+                                            (%plan-configuration plan))
+                                    :client (%plan-root-client plan)))))
         (setf (%plan-checkpoint-restored-p plan) nil
               (%plan-checkpoint-lease plan) lease
               (%plan-state plan) :checkpoint)
@@ -114,24 +125,29 @@
   (setf (%plan-state plan) :fatal)
   (fatal-diagnostic (%plan-diagnostics plan) :checkpoint-invariant))
 
-(defvar *checkpoint-root-model* nil)
-(defvar *checkpoint-roots-valid-p* nil)
-(defun %check-checkpoint-root (root-client location)
-  (unless (and (eq :exact (root-location-kind root-client location))
+(defmethod visit-root-location ((visitor checkpoint-root-visitor) root-client location)
+  (unless (and (eq root-client (%checkpoint-root-client visitor))
+               (eq :exact (root-location-kind root-client location))
                (object-model-checkpoint-root-valid-p
-                *checkpoint-root-model* (load-root root-client location)))
-    (setf *checkpoint-roots-valid-p* nil))
+                (%checkpoint-root-model visitor) (load-root root-client location)))
+    (setf (%checkpoint-root-valid-p visitor) nil))
   (values))
-(defun %check-checkpoint-root-snapshot (snapshot)
-  (map-root-locations snapshot #'%check-checkpoint-root)
+(defmethod visit-root-snapshot ((visitor checkpoint-root-visitor) snapshot)
+  (map-root-locations snapshot visitor)
   (values))
-(defun %checkpoint-roots-valid-p (plan coverage)
-  (let ((*checkpoint-root-model*
-          (configuration-object-model (%plan-configuration plan)))
-        (*checkpoint-roots-valid-p* t))
-    (with-root-snapshot (%plan-root-client plan) coverage
-                        #'%check-checkpoint-root-snapshot)
-    *checkpoint-roots-valid-p*))
+(defun %checkpoint-roots-valid-p (plan lease coverage)
+  ;; Begin provisions one validation owner. Prepare's active-call guard keeps
+  ;; nested public entry from resetting its outer receipt or acquiring a pin.
+  (let ((visitor (collector-checkpoint-lease-root-visitor lease)))
+    (unless (and (typep visitor 'checkpoint-root-visitor)
+                 (eq plan (%checkpoint-root-plan visitor))
+                 (eq (%plan-root-client plan) (%checkpoint-root-client visitor))
+                 (eq (configuration-object-model (%plan-configuration plan))
+                     (%checkpoint-root-model visitor)))
+      (return-from %checkpoint-roots-valid-p nil))
+    (setf (%checkpoint-root-valid-p visitor) t)
+    (with-root-snapshot (%checkpoint-root-client visitor) coverage visitor)
+    (%checkpoint-root-valid-p visitor)))
 
 (defmethod prepare-checkpoint-actor
     ((plan sequential-runtime-plan) lease actor coverage)
@@ -162,7 +178,7 @@
                  (setf (aref (collector-checkpoint-lease-pins lease) index) pin
                        (aref (collector-checkpoint-lease-coverages lease) index) coverage))
                (cond ((and pin (null reason))
-                      (if (%checkpoint-roots-valid-p plan coverage)
+                      (if (%checkpoint-roots-valid-p plan lease coverage)
                           (progn (setf (aref actions index) :park completed-p t)
                                  (values :park nil))
                           (progn (setf (aref actions index) :rejected completed-p t)
@@ -210,6 +226,8 @@
            (fill (collector-checkpoint-lease-actors lease) nil)
            (fill (collector-checkpoint-lease-actions lease) nil)
            (fill (collector-checkpoint-lease-coverages lease) nil)
+           (setf (%checkpoint-root-valid-p
+                  (collector-checkpoint-lease-root-visitor lease)) nil)
            (setf (collector-checkpoint-lease-state lease) :ended
                  (%plan-checkpoint-lease plan) nil
                  (%plan-state plan) :open

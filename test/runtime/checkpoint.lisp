@@ -8,6 +8,136 @@
 (defvar *coverage-release-count* 0)
 (defvar *coverage-release-failure* nil)
 (defvar *coverage-retain-contradiction* nil)
+
+;; These are actual owner methods reached by Prepare inside its saved-root
+;; borrow, not a replacement root mapper or a function stored on the visitor.
+(defclass observed-checkpoint-roots (clamsara::checkpoint-root-visitor)
+  ((world :initarg :world :reader observed-world)
+   (lease :initarg :lease :reader observed-lease)
+   (coverage :initarg :coverage :reader observed-coverage)
+   (mode :initarg :mode :reader observed-mode)
+   (position :initform 0 :accessor observed-position)
+   (snapshot :initform nil :accessor observed-snapshot)
+   (location :initform nil :accessor observed-location)
+   (acted-p :initform nil :accessor observed-acted-p)
+   (unwound-p :initform nil :accessor observed-unwound-p)))
+
+(defun check-observed-root-borrow (visitor phase)
+  (let* ((world (observed-world visitor)) (lease (observed-lease visitor))
+         (coverage (observed-coverage visitor)) (snapshot (observed-snapshot visitor)))
+    (check (and (eq lease (clamsara::%plan-checkpoint-lease (world-plan world)))
+                (clamsara::collector-checkpoint-lease-active-call-p lease)
+                (clamsara::simulator-root-snapshot-active-p snapshot)
+                (eq coverage (clamsara::simulator-root-snapshot-coverage snapshot))
+                (= 2 (clamsara::simulator-coverage-borrowers coverage)))
+           "Checkpoint owner method escaped root borrow at ~S" phase)
+    (check (= phase (mod (observed-position visitor) 5))
+           "Checkpoint method combination order changed at ~S" phase)
+    (incf (observed-position visitor))))
+
+(defmethod visit-root-snapshot :around ((visitor observed-checkpoint-roots) snapshot)
+  (setf (observed-snapshot visitor) snapshot)
+  (unwind-protect (call-next-method)
+    (setf (observed-unwound-p visitor) t)))
+(defmethod visit-root-location :around
+    ((visitor observed-checkpoint-roots) client location)
+  (setf (observed-location visitor) location)
+  (check-observed-root-borrow visitor 0)
+  (multiple-value-prog1 (call-next-method)
+    (check-observed-root-borrow visitor 4)))
+(defmethod visit-root-location :before
+    ((visitor observed-checkpoint-roots) client location)
+  (declare (ignore client location)) (check-observed-root-borrow visitor 1))
+(defmethod visit-root-location
+    ((visitor observed-checkpoint-roots) client location)
+  (declare (ignore client location))
+  (check-observed-root-borrow visitor 2) (call-next-method))
+(defmethod visit-root-location :after
+    ((visitor observed-checkpoint-roots) client location)
+  (declare (ignore client location))
+  (check-observed-root-borrow visitor 3)
+  (unless (observed-acted-p visitor)
+    (setf (observed-acted-p visitor) t)
+    (let* ((world (observed-world visitor)) (plan (world-plan world))
+           (lease (observed-lease visitor)) (coverage (observed-coverage visitor)))
+      (ecase (observed-mode visitor)
+        (:normal)
+        (:reenter
+         ;; The first actual root is malformed. Nested entry must neither
+         ;; launder that false outer receipt nor acquire another coverage pin.
+         (check (not (clamsara::%checkpoint-root-valid-p visitor))
+                "Malformed first root did not invalidate owner receipt")
+         (check (equal (multiple-value-list
+                        (prepare-checkpoint-actor plan lease :quality-mutator coverage))
+                       '(:rejected :invalid-checkpoint))
+                "Checkpoint root method reentered Prepare")
+         (check (runtime-rejects (lambda () (end-collector-checkpoint plan lease))
+                                 :invalid-checkpoint)
+                "Checkpoint root method ended its active lease")
+         (check (and (not (clamsara::%checkpoint-root-valid-p visitor))
+                     (= 2 (clamsara::simulator-coverage-borrowers coverage)))
+                "Nested entry changed outer receipt or pin"))
+        (:error (error "Unknown checkpoint owner after-method exit"))
+        (:throw (throw :checkpoint-owner-exit :unknown))))))
+
+(defun run-root-owner-history (factory mode)
+  (let* ((world (make-quality-world :algorithm :marksweep :model-factory factory))
+         (plan (world-plan world)) (object (allocate-node world 117)))
+    (set-world-root world 0 object)
+    (let* ((lease (admitted plan))
+           (visitor (clamsara::collector-checkpoint-lease-root-visitor lease)))
+      (multiple-value-bind (token coverage) (established world)
+        ;; Cold instrumentation retains the same constructed owner's state.
+        (change-class visitor 'observed-checkpoint-roots :world world :lease lease
+                      :coverage coverage :mode mode)
+        (when (eq mode :reenter)
+          (provider-root-store (clamsara.quality.support::%root-location world 0) #()))
+        (case mode
+          ((:normal :reenter)
+           (check (equal (multiple-value-list
+                          (prepare-checkpoint-actor plan lease :quality-mutator coverage))
+                         (if (eq mode :normal) '(:park nil)
+                             '(:rejected :foreign-movable-root)))
+                  "Checkpoint root owner returned wrong receipt")
+           (check (and (plusp (observed-position visitor))
+                       (zerop (mod (observed-position visitor) 5))
+                       (observed-unwound-p visitor)
+                       (not (clamsara::simulator-root-snapshot-active-p
+                             (observed-snapshot visitor)))
+                       (= 1 (clamsara::simulator-coverage-borrowers coverage)))
+                  "Checkpoint MOP methods or borrow cleanup were omitted")
+           (check (handler-case
+                      (progn (load-root (world-roots world) (observed-location visitor)) nil)
+                    (error () t)) "Checkpoint root wrapper outlived snapshot")
+           (when (eq mode :reenter)
+             (provider-root-store (clamsara.quality.support::%root-location world 0) object))
+           (end-collector-checkpoint plan lease)
+           (check (not (clamsara::%checkpoint-root-valid-p visitor))
+                  "Ended lease retained a live validation receipt")
+           (released world token)
+           (close-quality-world world))
+          ((:error :throw)
+           ;; The established checkpoint contract closes on an unknown hook
+           ;; escape. Its physical borrow unwinds; the acquired pin remains.
+           (check (eq :checkpoint-invariant
+                      (catch 'clamsara::simulator-fatal
+                        (catch :checkpoint-owner-exit
+                          (handler-case
+                              (prepare-checkpoint-actor plan lease :quality-mutator coverage)
+                            (error () :escaped-error)))))
+                  "Unknown checkpoint owner exit did not close")
+           (check (and (observed-acted-p visitor) (observed-unwound-p visitor)
+                       (= 4 (observed-position visitor))
+                       (eq :fatal (clamsara::%plan-state plan))
+                       (eq lease (clamsara::%plan-checkpoint-lease plan))
+                       (eq coverage (aref (clamsara::collector-checkpoint-lease-pins lease) 0))
+                       (not (clamsara::simulator-root-snapshot-active-p
+                             (observed-snapshot visitor)))
+                       (clamsara::simulator-coverage-correction-failed-p coverage)
+                       (= 1 (clamsara::simulator-coverage-borrowers coverage))
+                       (eq :invalid (release-safepoint (world-coordinator world) token)))
+                  "Unknown checkpoint owner exit lost acquired protection")
+           (push world *retained-checkpoint-worlds*)))))))
 (defmethod retain-checkpoint-actor-coverage :around
     ((coordinator clamsara::simulator-coordinator) plan actor coverage)
   (multiple-value-bind (pin reason) (call-next-method)
@@ -294,7 +424,10 @@
   (run-retain-contradiction)
   (run-inactive-restore)
   (run-emergency-admission-close)
-  (format t "~&COLLECTOR-CHECKPOINT-PASS 8 carried profiles, actor/coverage/abort lifetimes~%")
+  (dolist (factory (list nil #'clamsara.word-model:make-word-object-model))
+    (dolist (mode '(:normal :reenter :error :throw))
+      (run-root-owner-history factory mode)))
+  (format t "~&COLLECTOR-CHECKPOINT-PASS 8 carried profiles, 8 owner-method histories, actor/coverage/abort lifetimes~%")
   t)
 
 (defun run-emergency-admission-close ()

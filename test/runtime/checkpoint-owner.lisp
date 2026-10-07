@@ -128,6 +128,7 @@
          (owners (clamsara::%configuration-owner-order configuration))
          (indices (clamsara::%configuration-barrier-owner-indices configuration))
          (contributions (clamsara::%barrier-contributions barrier))
+         (facts (clamsara::%barrier-facts barrier))
          (row (position owner contributions :test #'eq))
          (construction (clamsara::%configuration-construction configuration))
          (state (gethash :configuration-auxiliary (clamsara::%context-resources construction)))
@@ -158,7 +159,22 @@
                       (lambda (value) (setf (aref indices (1+ row)) value)) index))
       (reject-field (lambda () (aref contributions row))
                     (lambda (value) (setf (aref contributions row) value))
-                    (make-instance 'checkpoint-canary)))))
+                    (make-instance 'checkpoint-canary))
+      ;; A malformed facts row used to restore and silently skip this real
+      ;; contribution on ROOT-STORE. Validation must retain and reject it.
+      (let* ((bad-policy (copy-list (aref facts row)))
+             (bad-events (copy-list (aref facts row)))
+             (cyclic-facts (copy-list (aref facts row)))
+             (cyclic-events (copy-list (aref facts row)))
+             (event-cycle (list :root-store)))
+        (setf (getf bad-policy :replacement-policy) :unproved
+              (getf bad-events :events) '(:read :cas)
+              (cdr (last cyclic-facts)) cyclic-facts
+              (cdr event-cycle) event-cycle
+              (getf cyclic-events :events) event-cycle)
+        (dolist (replacement (list nil bad-policy bad-events cyclic-facts cyclic-events))
+          (reject-field (lambda () (aref facts row))
+                        (lambda (value) (setf (aref facts row) value)) replacement))))))
 
 (defun run-owner-world (factory)
   (multiple-value-bind (world owner) (make-owner-world factory)

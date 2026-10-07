@@ -19,6 +19,13 @@
         (typep (%barrier-contributions barrier) 'vector)
         (typep (%barrier-facts barrier) 'vector)
         (= (length (%barrier-contributions barrier)) (length (%barrier-facts barrier)))
+        (let ((final-seen-p nil))
+          (loop for facts across (%barrier-facts barrier) always
+            (and (%barrier-facts-valid-p facts)
+                 (let ((policy (getf facts :replacement-policy)))
+                   (and (not (and final-seen-p (eq policy :transform)))
+                        (progn (when (eq policy :observe-final)
+                                 (setf final-seen-p t)) t))))))
         ;; This driver owns its actual contribution sequence. The generic
         ;; graph walker only interprets the construction-owned edge indices.
         (let ((owners (%configuration-owner-order configuration))
@@ -65,6 +72,34 @@
 ROOT-PROVIDER-READ drives :ROOT-READ through the same admission/exposure path;
 the selected contributions, not that driver alone, establish exposure coverage."
   (member event '(:read :store :cas :root-read :root-store :bulk) :test #'eq))
+
+(defun %barrier-facts-valid-p (facts)
+  ;; Construction freezes these four pairs in order. Bound both walks before
+  ;; GETF/FIND, so malformed or cyclic carried lists cannot hide a contribution
+  ;; or trap Restore. No author description is rerun to reconstruct the facts.
+  (let ((remaining facts))
+    (unless (and (loop for key in '(:events :needs-old-p :needs-new-p :replacement-policy)
+                      always
+                  (and (consp remaining) (consp (cdr remaining))
+                       (eq key (car remaining))
+                       (progn (setf remaining (cddr remaining)) t)))
+                 (null remaining))
+      (return-from %barrier-facts-valid-p nil)))
+  (let ((events (getf facts :events)))
+    (and (member (getf facts :needs-old-p) '(nil t))
+         (member (getf facts :needs-new-p) '(nil t))
+         (member (getf facts :replacement-policy) '(:observe :transform :observe-final))
+         (cond ((vectorp events)
+                (and (<= (length events) 6)
+                     (every #'%barrier-event-driver-supported-p events)))
+               (t (let ((remaining events) (count 0))
+                    (loop while (consp remaining) do
+                      (when (or (= count 6)
+                                (not (%barrier-event-driver-supported-p (car remaining))))
+                        (return-from %barrier-facts-valid-p nil))
+                      (incf count) (setf remaining (cdr remaining)))
+                    (null remaining))))
+         (not (and (find :read events) (find :cas events))))))
 
 (defun make-composed-barrier (ordered-actuals ordered-facts model)
   (unless (and (vectorp ordered-actuals) (vectorp ordered-facts)

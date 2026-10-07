@@ -8,7 +8,7 @@
   :components ((:file "src/package")
                (:module "src/client"
                 :serial t
-                :components ((:file "object-model")(:file "metadata")(:file "roots")(:file "finalizers")(:file "atomics")(:file "mapping")(:file "diagnostics")(:file "coordinator")(:file "checkpoint")))))
+                :components ((:file "visitors")(:file "object-model")(:file "metadata")(:file "roots")(:file "finalizers")(:file "atomics")(:file "mapping")(:file "diagnostics")(:file "coordinator")(:file "checkpoint")))))
 
 (asdf:defsystem :clamsara/construction/protocol
   :version "0.1.0"
@@ -180,10 +180,23 @@
              (unless (uiop:symbol-call :clamsara.claimore.mgc.test :run-mgc-tests)
                (error "Claimore MGC binding failed"))))
 
+(asdf:defsystem :clamsara/claimore/ovc
+  :description "Precise stopped sliding nursery driver with full metadata refresh"
+  :depends-on (:clamsara/claimore/mgc)
+  :components ((:file "src/claimore/ovc")))
+
+(asdf:defsystem :clamsara/claimore/ovc/test
+  :depends-on (:clamsara/claimore/ovc :clamsara/claimore/rebuild/test)
+  :components ((:file "test/claimore/ovc"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (unless (uiop:symbol-call :clamsara.claimore.ovc.test :run-ovc-tests)
+               (error "Claimore OVC histories failed"))))
+
 (asdf:defsystem :clamsara
   :version "0.1.0"
   :description "Clamsara: sequential hosted v16 collector framework."
-  :depends-on (:clamsara/runtime :clamsara/host :clamsara/claimore/mgc)
+  :depends-on (:clamsara/runtime :clamsara/host :clamsara/claimore/ovc)
   :in-order-to ((asdf:test-op (asdf:test-op :clamsara/test))))
 
 (asdf:defsystem :clamsara/word-model/test
@@ -339,8 +352,10 @@
                              (asdf:test-op :clamsara/claimore/peel/test)
                              (asdf:test-op :clamsara/claimore/relations/test)
                              (asdf:test-op :clamsara/claimore/incoming/test)
+                             (asdf:test-op :clamsara/claimore/incoming-indexed/test)
                              (asdf:test-op :clamsara/claimore/rebuild/test)
                              (asdf:test-op :clamsara/claimore/mgc/test)
+                             (asdf:test-op :clamsara/claimore/ovc/test)
                              (asdf:test-op :clamsara/construction/test)
                              (asdf:test-op :clamsara/host/test)
                              (asdf:test-op :clamsara/host/atomics/test)

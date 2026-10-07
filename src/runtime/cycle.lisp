@@ -166,7 +166,7 @@
   (setf (%cycle-current-start cycle) start)
   (map-ephemeron-descriptors
    (configuration-object-model (%cycle-configuration cycle)) start
-   (%cycle-ephemeron-callback cycle))
+   cycle)
   (values))
 
 (defun %inspect-ephemeron (cycle identity key-location value-location
@@ -184,8 +184,9 @@
 (defun %ephemeron-closure (cycle)
   (loop
     (let ((before (trace-discovery-count (%cycle-trace cycle))))
+      (setf (%cycle-conditional-mode cycle) :discover)
       (%map-plan-conditional-sources
-       (%cycle-plan cycle) cycle (%cycle-discovery-callback cycle))
+       (%cycle-plan cycle) cycle cycle)
       (multiple-value-bind (status reason) (%drain-strong-work cycle)
         (unless (eq status :complete)
           (return (values status reason))))
@@ -228,8 +229,9 @@
   ;; Enumeration fills the entire bounded vector before any dead candidate is
   ;; traced.  Thus exhaustion cannot select a partial finalizer batch.
   (%begin-finalizer-batch cycle)
+  (setf (%cycle-finalizer-mode cycle) :stage)
   (map-finalizer-registrations (%plan-registry (%cycle-plan cycle))
-                               (%cycle-finalizer-callback cycle))
+                               cycle)
   (when (%trace-failed-reason (%cycle-trace cycle))
     (return-from %stage-finalizers-and-retain
       (values :failed (%trace-failed-reason (%cycle-trace cycle)))))
@@ -271,8 +273,9 @@
       (when (aref (%finalizer-index cycle) i)
         (setf (aref (%finalizer-index cycle) i) (- (aref (%finalizer-index cycle) i))))))
   (let ((registry (%plan-registry (%cycle-plan cycle))))
+    (setf (%cycle-finalizer-mode cycle) :validate)
     (map-finalizer-registrations
-     registry (%cycle-revalidate-finalizer-callback cycle))
+     registry cycle)
     (loop for entry across (%finalizer-index cycle) do
       (when (and entry (plusp entry))
         (trace-fail (%cycle-trace cycle) :weak-storage-exhausted)))
@@ -412,9 +415,9 @@
     (incf (%conditional-count cycle) count)
     (fill (%conditional-source cycle) start :start base :end (+ base count))
     (fill (%conditional-kind cycle) nil :start base :end (+ base count))
-    (map-weak-descriptors model start (%cycle-weak-callback cycle))
+    (map-weak-descriptors model start cycle)
     (map-ephemeron-descriptors
-     model start (%cycle-conditional-ephemeron-callback cycle)))
+     model start cycle))
   (loop for index from (%cycle-current-conditional-index cycle) below (%conditional-count cycle)
         unless (aref (%conditional-kind cycle) index)
           do (%conditional-replay-fail cycle))
@@ -422,9 +425,10 @@
 
 (defun %stage-all-conditionals (cycle)
   (%begin-conditional-batch cycle)
+  (setf (%cycle-conditional-mode cycle) :stage)
   (let ((initial (trace-discovery-count (%cycle-trace cycle))))
     (%map-plan-conditional-sources
-     (%cycle-plan cycle) cycle (%cycle-stage-discovery-callback cycle))
+     (%cycle-plan cycle) cycle cycle)
     (cond ((%trace-failed-reason (%cycle-trace cycle))
          (values :failed (%trace-failed-reason (%cycle-trace cycle))))
         ;; Closure was final.  Staging may correct a seen reference but must not
@@ -443,6 +447,24 @@
     (:validate (if weak-p :validated-weak :validated-ephemeron))
     (:commit (if weak-p :committed-weak :committed-ephemeron))
     (:verify (if weak-p :verified-weak :verified-ephemeron))))
+
+(defmethod visit-discovered-object ((cycle sequential-cycle) space start)
+  (if (eq (%cycle-conditional-mode cycle) :stage)
+      (%stage-discovery-conditionals cycle space start)
+      (%inspect-discovery-ephemerons cycle start)))
+(defmethod visit-finalizer-registration ((cycle sequential-cycle) token referent)
+  (ecase (%cycle-finalizer-mode cycle)
+    (:stage (%stage-finalizer-registration cycle token referent))
+    (:validate (%revalidate-finalizer-registration cycle token referent))))
+(defmethod visit-weak-descriptor ((cycle sequential-cycle) identity location cleared-value)
+  (if (eq (%cycle-conditional-mode cycle) :stage)
+      (%stage-weak-descriptor cycle identity location cleared-value)
+      (%conditional-check-or-commit-weak cycle identity location cleared-value)))
+(defmethod visit-ephemeron-descriptor ((cycle sequential-cycle) identity key value cp ck cv)
+  (case (%cycle-conditional-mode cycle)
+    (:discover (%inspect-ephemeron cycle identity key value cp ck cv))
+    (:stage (%stage-ephemeron-descriptor cycle identity key value cp ck cv))
+    (otherwise (%conditional-check-or-commit-ephemeron cycle identity key value cp ck cv))))
 
 (defun %conditional-check-or-commit-weak (cycle identity location cleared-value)
   (declare (ignore cleared-value))
@@ -509,11 +531,11 @@
         (values :failed (if (eq mode :validate) :weak-storage-exhausted :post-publication-failure))))
     (if staged-p
         (progn
-          (map-staged-weak-descriptors model source (%cycle-conditional-weak-check-callback cycle))
-          (map-staged-ephemeron-descriptors model source (%cycle-conditional-ephemeron-check-callback cycle)))
+          (map-staged-weak-descriptors model source cycle)
+          (map-staged-ephemeron-descriptors model source cycle))
         (progn
-          (map-weak-descriptors model source (%cycle-conditional-weak-check-callback cycle))
-          (map-ephemeron-descriptors model source (%cycle-conditional-ephemeron-check-callback cycle))))
+          (map-weak-descriptors model source cycle)
+          (map-ephemeron-descriptors model source cycle)))
     (loop for row from index below end unless
       (member (aref (%conditional-kind cycle) row)
               (ecase mode
@@ -657,7 +679,7 @@
   ;; Precise collectors bind the same driver without relabeling coarse queries.
   (setf (%cycle-phase cycle) :roots)
   (with-root-snapshot (%plan-root-client plan) (%cycle-coverage cycle)
-                      (%cycle-snapshot-callback cycle))
+                      cycle)
   (multiple-value-bind (status reason)
       (%trace-plan-additional-roots plan cycle)
     (unless (eq status :complete)

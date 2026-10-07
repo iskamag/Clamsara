@@ -41,7 +41,7 @@
         (:error (multiple-value-prog1 (call-next-method) (error "Original incoming mapper error")))
         (otherwise (call-next-method)))
       (call-next-method)))
-(defmethod call-with-reference-location :around ((model t) handle function)
+(defmethod call-with-reference-location :around ((model t) handle (function clamsara::nursery-incoming-directory))
   (if (and *movement-directory* (eq :preparing (clamsara::%ni-phase *movement-directory*))
            (eq :stale *movement-fault*))
       :stale

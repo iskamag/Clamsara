@@ -1,7 +1,7 @@
-;;;; Covering-stop MGC binding. Precise OVC and owner-local DLG-R remain separate.
+;;;; Covering-stop MGC binding with an optional separately owned sliding driver.
 (in-package #:clamsara)
 
-(defclass nursery-mgc-query (component)
+(defclass nursery-mgc-query (component traversal-visitor)
   ((space :initarg :space :reader %mgc-space)
    (incoming :initarg :incoming :reader %mgc-incoming)
    (passes :initarg :passes :reader %mgc-passes)
@@ -9,7 +9,6 @@
    (pins :initform nil :accessor %mgc-pins)
    (cycle :initform nil :accessor %mgc-cycle)
    (ready :initform nil :accessor %mgc-ready-p)
-   (visitors :initform (make-array 11 :initial-element nil) :reader %mgc-visitors)
    ;; Exclusive enumeration mode and source consumer. Never stores a location.
    (cursor :initform (make-array 2 :initial-element nil) :reader %mgc-cursor)
    (refusal :initform (make-condition 'runtime-rejection :reason :fatal-invariant)
@@ -17,13 +16,16 @@
 (defclass claimore-reference-plan (sequential-runtime-plan)
   ((query :initarg :query :reader %mgc-query)))
 
-(defun make-claimore-reference-plan (&key nursery incoming spaces (pass-limit 16)
+(declaim (ftype function %make-nursery-slide))
+(defun make-claimore-reference-plan (&key nursery incoming spaces (pass-limit 16) ovc-root-capacity
       root-client coordinator diagnostics registry trace-capacity conditional-capacity
       finalizer-capacity packing-quantum allocation-routes movement-participants)
-  "Bind the real descending, nonmoving nursery MGC under complete :ALL coverage.
+  "Bind descending nursery MGC and optional precise sliding under :ALL coverage.
 SPACES is the fixed image profile, including NURSERY and outside source owners.
 INCOMING belongs to NURSERY and is installed once as a movement participant.
-Only :MGC is admitted here; requesting unbound :OVC rejects before effects.
+OVC-ROOT-CAPACITY provisions a fixed root identity domain and admits :OVC only
+with the sliding driver and enough client stage descriptors for the full nursery.
+Absent that capacity, only :MGC is admitted.
 The reference stop is not an owner-local publisher/reader handshake."
   (unless (and (typep nursery 'claimore-nursery-space)
                (typep incoming 'nursery-incoming-directory) (eq nursery (%ni-space incoming))
@@ -34,7 +36,12 @@ The reference stop is not an owner-local publisher/reader handshake."
                (typep pass-limit '(integer 0 #.most-positive-fixnum))
                (<= pass-limit (floor most-positive-fixnum (expt (%nr-nodes (%nursery-relations nursery)) 2))))
     (%runtime-reject :invalid-mgc-binding))
-  (%make-common-plan-instance 'claimore-reference-plan
+  (unless (or (null ovc-root-capacity)
+              (and (typep ovc-root-capacity '(integer 1 #.most-positive-fixnum))
+                   (fboundp '%make-nursery-slide)))
+    (%runtime-reject :invalid-ovc-binding))
+  (let ((slide (when ovc-root-capacity (%make-nursery-slide nursery incoming ovc-root-capacity))))
+  (apply #'%make-common-plan-instance (if slide 'claimore-sliding-plan 'claimore-reference-plan)
     :query (make-instance 'nursery-mgc-query :space nursery :incoming incoming :passes pass-limit)
     :spaces (%proper-list-copy spaces :mgc-spaces) :root-client root-client :coordinator coordinator
     :diagnostics diagnostics :registry registry :trace-capacity trace-capacity
@@ -42,7 +49,7 @@ The reference stop is not an owner-local publisher/reader handshake."
     :packing-quantum packing-quantum
     :allocation-routes (or allocation-routes (list (list :default nursery :all)))
     :movement-participants (adjoin incoming (%proper-list-copy movement-participants :mgc-participants) :test #'eq)
-    :default-algorithm :mgc :algorithms '(:mgc)
+    :default-algorithm :mgc :algorithms (if slide '(:mgc :ovc) '(:mgc))
     :causes (append +sequential-core-causes+ '((:pressure . "Caller requested nursery pressure collection")))
     :reasons (append +sequential-core-reasons+
       '((:stale-source . "An exact incoming source incarnation could not be validated")
@@ -50,14 +57,15 @@ The reference stop is not an owner-local publisher/reader handshake."
         (:incoming-probe-bound . "Complete exact source coverage exceeded its construction probe bound")))
     :counters (append +sequential-core-counters+
       '((:reclaimed . "Charged nursery bytes committed dead")
-        (:moved . "MGC survivor bytes moved, always zero")
-        (:retained . "Charged nursery bytes surviving the coarse query")
+        (:moved . "Charged nursery survivor bytes relocated; zero for MGC")
+        (:retained . "Charged nursery bytes surviving this cycle's live judgment")
         (:conservative-retained . "False-positive bytes require a same-snapshot precise oracle")
         (:relation-words . "Unavailable for this scalar bit-cell query")
         (:relation-cells . "Relation cells examined by descending peeling")
         (:peeling-passes . "Descending query passes performed")
         (:conditional-inspected . "Staged weak/pair descriptors and active finalizer referents")
-        (:ovc-scratch-bytes . "MGC uses no OVC payload/map scratch")))))
+        (:ovc-scratch-bytes . "Reserved OVC payload and scalar map bytes; representation backing is separately inventoried")))
+    (when slide (list :slide slide)))))
 
 (defmethod component-dependencies ((plan claimore-reference-plan))
   (append (call-next-method) (list (%mgc-query plan))))
@@ -70,9 +78,30 @@ The reference stop is not an owner-local publisher/reader handshake."
       :allocation-context :construction-only :exhaustion-action :reject-before-publication))))
 (defmethod map-construction-auxiliary-storage ((query nursery-mgc-query) function)
   (call-next-method)
-  (funcall function (%mgc-visitors query)) (map nil function (%mgc-visitors query))
   (funcall function (%mgc-cursor query)) (funcall function (%mgc-refusal query)) (values))
 (defun %mgc-model (query) (%space-model (%mgc-space query)))
+(defmethod visit-root-snapshot ((query nursery-mgc-query) snapshot) (map-root-locations snapshot query))
+(defmethod visit-root-location ((query nursery-mgc-query) client location)
+  (unless (eq client (%plan-root-client (%cycle-plan (%mgc-cycle query)))) (error (%mgc-refusal query)))
+  (%mgc-pin query (load-root client location)))
+(defmethod visit-metadata-entry ((query nursery-mgc-query) address value)
+  (declare (ignore value)) (%mgc-visit-start query address))
+(defmethod visit-reference-location ((query nursery-mgc-query) id location)
+  (declare (ignore id)) (%mgc-register-initial-location query location))
+(defmethod visit-weak-descriptor ((query nursery-mgc-query) id location clear)
+  (declare (ignore id clear)) (%mgc-register-initial-location query location))
+(defmethod visit-ephemeron-descriptor ((query nursery-mgc-query) id key value cp ck cv)
+  (declare (ignore id cp ck cv))
+  (if (eq (aref (%mgc-cursor query) 0) :initialize)
+      (%mgc-register-initial-location query key)
+      (%mgc-pin query (load-reference (%mgc-model query) value))))
+(defmethod visit-nursery-incoming-location ((query nursery-mgc-query) space source kind location)
+  (declare (ignore space source)) (%mgc-incoming-pin query kind location))
+(defmethod visit-borrowed-reference-location ((query nursery-mgc-query) location)
+  (%mgc-pin query (load-reference (%mgc-model query) location)))
+(defmethod visit-finalizer-registration ((query nursery-mgc-query) token referent)
+  (declare (ignore token)) (%mgc-pin query referent) (%cycle-counter-incf (%mgc-cycle query) :conditional-inspected))
+(defmethod visit-discovered-object ((query nursery-mgc-query) space start) (%mgc-stage-source query space start))
 (defun %mgc-pin (query value)
   (let ((model (%mgc-model query)))
     (unless (reference-value-valid-p model value) (error (%mgc-refusal query)))
@@ -91,13 +120,13 @@ The reference stop is not an owner-local publisher/reader handshake."
        (if (eq strength :ephemeron-value)
            (%mgc-pin query (load-reference (%mgc-model query) location))
            (unless (eq :present (call-with-ephemeron-companion
-                                (%mgc-model query) location (aref (%mgc-visitors query) 5)))
+                                (%mgc-model query) location query))
              (error (%mgc-refusal query))))))) (values))
 (defun %mgc-visit-start (query address)
   (let* ((space (%mgc-space query)) (start (reference-from-start (%mgc-model query) space address))
          (cursor (%mgc-cursor query)) (cycle (%mgc-cycle query)))
     (ecase (aref cursor 0)
-      (:pin (map-ephemeron-descriptors (%mgc-model query) start (aref (%mgc-visitors query) 3)))
+      (:pin (map-ephemeron-descriptors (%mgc-model query) start query))
       (:stage
        (when (object-live-p space cycle start)
          (%cycle-counter-incf cycle :retained (%align-up (object-size (%mgc-model query) start)
@@ -107,7 +136,7 @@ The reference stop is not an owner-local publisher/reader handshake."
   (let ((count (conditional-descriptor-count (%mgc-model query) start)))
     (unless (typep count '(integer 0 #.most-positive-fixnum)) (error (%mgc-refusal query)))
     (%cycle-counter-incf (%mgc-cycle query) :conditional-inspected count)
-    (funcall (aref (%mgc-cursor query) 1) space start)) (values))
+    (visit-discovered-object (aref (%mgc-cursor query) 1) space start)) (values))
 (defun %mgc-register-initial-location (query location)
   (unless (%ni-register (%mgc-incoming query) location (load-reference (%mgc-model query) location))
     ;; Initialization/start publication already happened. Retain the prefix,
@@ -123,26 +152,7 @@ The reference stop is not an owner-local publisher/reader handshake."
                    (>= entries n) (>= physical (+ 16 (ceiling n 8))))
         (%runtime-reject :resource-capacity-mismatch))
       (setf (%mgc-pins query) handle) (fill handle 0 :end n)))
-  (let ((v (%mgc-visitors query)))
-    (setf (aref v 0) (lambda (snapshot) (map-root-locations snapshot (aref v 1)))
-          (aref v 1) (lambda (client location)
-                       (unless (eq client (%plan-root-client (%cycle-plan (%mgc-cycle query))))
-                         (error (%mgc-refusal query)))
-                       (%mgc-pin query (load-root client location)))
-          (aref v 2) (lambda (address value) (declare (ignore value)) (%mgc-visit-start query address))
-          (aref v 3) (lambda (id key value cp ck cv)
-                       (declare (ignore id key cp ck cv)) (%mgc-pin query (load-reference (%mgc-model query) value)))
-          (aref v 4) (lambda (space source kind location)
-                       (declare (ignore space source)) (%mgc-incoming-pin query kind location))
-          (aref v 5) (lambda (location) (%mgc-pin query (load-reference (%mgc-model query) location)))
-          (aref v 6) (lambda (token referent)
-                       (declare (ignore token)) (%mgc-pin query referent)
-                       (%cycle-counter-incf (%mgc-cycle query) :conditional-inspected))
-          (aref v 7) (lambda (space start) (%mgc-stage-source query space start))
-          (aref v 8) (lambda (id loc) (declare (ignore id)) (%mgc-register-initial-location query loc))
-          (aref v 9) (lambda (id loc clear) (declare (ignore id clear)) (%mgc-register-initial-location query loc))
-          (aref v 10) (lambda (id key value cp ck cv)
-                        (declare (ignore id value cp ck cv)) (%mgc-register-initial-location query key)))) (values))
+  (values))
 (defmethod validate-component ((query nursery-mgc-query) configuration)
   (unless (and (typep (configuration-plan configuration) 'claimore-reference-plan)
                (eq query (%mgc-query (configuration-plan configuration)))
@@ -165,14 +175,14 @@ The reference stop is not an owner-local publisher/reader handshake."
       (let* ((query (%mgc-query plan)) (directory (%mgc-incoming query)))
         (unless (eq space (%mgc-space query))
           (unless (eq (%ni-phase directory) :idle) (error (%mgc-refusal query)))
-          (setf (%ni-phase directory) :reserved)
+          (setf (%ni-phase directory) :reserved (aref (%mgc-cursor query) 0) :initialize)
           (let ((settled nil))
             (unwind-protect
               (progn
-                (map-reference-locations (%mgc-model query) reference (aref (%mgc-visitors query) 8))
-                (map-weak-descriptors (%mgc-model query) reference (aref (%mgc-visitors query) 9))
-                (map-ephemeron-descriptors (%mgc-model query) reference (aref (%mgc-visitors query) 10))
-                (%ni-finish-journal directory nil) (setf settled t))
+                (map-reference-locations (%mgc-model query) reference query)
+                (map-weak-descriptors (%mgc-model query) reference query)
+                (map-ephemeron-descriptors (%mgc-model query) reference query)
+                (%ni-finish-journal directory nil) (setf (aref (%mgc-cursor query) 0) nil settled t))
               (unless settled (setf (%ni-phase directory) :failed)))))))) (values))
 
 (defmethod %establish-plan-liveness ((plan claimore-reference-plan) cycle)
@@ -182,14 +192,14 @@ The reference stop is not an owner-local publisher/reader handshake."
     (fill (%mgc-pins query) 0 :end (%nr-nodes facts))
     (%begin-finalizer-batch cycle)
     (setf (%cycle-phase cycle) :roots)
-    (with-root-snapshot (%plan-root-client plan) (%cycle-coverage cycle) (aref (%mgc-visitors query) 0))
-    (map-finalizer-registrations (%plan-registry plan) (aref (%mgc-visitors query) 6))
+    (with-root-snapshot (%plan-root-client plan) (%cycle-coverage cycle) query)
+    (map-finalizer-registrations (%plan-registry plan) query)
     (setf (aref cursor 0) :pin)
     (unwind-protect
-      (metadata-map-present (%space-object-start-map space) (%space-range space) (aref (%mgc-visitors query) 2))
+      (metadata-map-present (%space-object-start-map space) (%space-range space) query)
       (fill cursor nil))
     (multiple-value-bind (status reason)
-        (map-nursery-incoming-locations (%mgc-incoming query) (aref (%mgc-visitors query) 4))
+        (map-nursery-incoming-locations (%mgc-incoming query) query)
       (unless (eq status :complete) (return-from %establish-plan-liveness (values :failed reason))))
     (setf (%cycle-phase cycle) :granule-query)
     (multiple-value-bind (retained passes converged cells reason)
@@ -204,7 +214,8 @@ The reference stop is not an owner-local publisher/reader handshake."
 
 (defmethod object-live-p ((space claimore-nursery-space) cycle reference)
   (let ((plan (%cycle-plan cycle)))
-    (unless (typep plan 'claimore-reference-plan) (return-from object-live-p (call-next-method)))
+    (unless (and (typep plan 'claimore-reference-plan) (eq (%cycle-algorithm cycle) :mgc))
+      (return-from object-live-p (call-next-method)))
     (let ((query (%mgc-query plan)))
       (unless (and (eq space (%mgc-space query)) (eq cycle (%mgc-cycle query)) (%mgc-ready-p query))
         (error (%mgc-refusal query)))
@@ -223,9 +234,9 @@ The reference stop is not an owner-local publisher/reader handshake."
     (setf (aref cursor 0) :stage (aref cursor 1) function)
     (unwind-protect
       (progn
-        (metadata-map-present (%space-object-start-map space) (%space-range space) (aref (%mgc-visitors query) 2))
+        (metadata-map-present (%space-object-start-map space) (%space-range space) query)
         (multiple-value-bind (status reason)
-            (%map-nursery-incoming-conditional-sources (%mgc-incoming query) (aref (%mgc-visitors query) 7))
+            (%map-nursery-incoming-conditional-sources (%mgc-incoming query) query)
           (unless (eq status :complete) (trace-fail (%cycle-trace cycle) reason))))
       (fill cursor nil))) (values))
 (defmethod %finish-plan-reclamation :before ((plan claimore-reference-plan) cycle)

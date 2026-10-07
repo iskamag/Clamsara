@@ -398,14 +398,14 @@ Maximum object-size admission remains MAX-OBJECT-BYTES in either profile."
 (defun map-strong (model kind cell stage function)
   (loop for id across (kind-description-strong kind) for offset from 0
         do (let ((location (borrow-location model cell offset :strong id stage)))
-             (unwind-protect (funcall function id location) (release-location location))))
+             (unwind-protect (visit-reference-location function id location) (release-location location))))
   (values))
 (defun map-weak (model kind cell stage function)
   (loop for description across (kind-description-weak kind)
         for offset from (length (kind-description-strong kind))
         do (let ((location (borrow-location model cell offset :weak (weak-description-identity description) stage)))
              (unwind-protect
-                  (funcall function (weak-description-identity description) location (weak-description-cleared description))
+                  (visit-weak-descriptor function (weak-description-identity description) location (weak-description-cleared description))
                (release-location location))))
   (values))
 (defun map-ephemerons (model kind cell stage function)
@@ -416,7 +416,7 @@ Maximum object-size admission remains MAX-OBJECT-BYTES in either profile."
              (unwind-protect
                   (progn
                     (setf value (borrow-location model cell (1+ offset) :ephemeron-value id stage))
-                    (funcall function id key value (ephemeron-description-clear-p description)
+                    (visit-ephemeron-descriptor function id key value (ephemeron-description-clear-p description)
                              (ephemeron-description-key description) (ephemeron-description-value description)))
                (when value (release-location value)) (release-location key))))
   (values))
@@ -466,7 +466,7 @@ Maximum object-size admission remains MAX-OBJECT-BYTES in either profile."
   (check-location model location)
   (unless (and (null (word-location-stage location))
                (member (word-location-strength location) '(:ephemeron-key :ephemeron-value))
-               (functionp function))
+               (clamsara::%traversal-visitor-p function))
     (reject :not-ordinary-ephemeron-half))
   (let* ((cell (word-location-cell location)) (kind (aref (object-kinds model) cell))
          (index (- (conditional-ordinal kind location) (length (kind-description-weak kind))))
@@ -482,7 +482,7 @@ Maximum object-size admission remains MAX-OBJECT-BYTES in either profile."
     (let ((opposite (borrow-location model cell (+ own-offset (if key-p 1 -1))
                                     (if key-p :ephemeron-value :ephemeron-key)
                                     (word-location-identity location) nil)))
-      (unwind-protect (funcall function opposite) (release-location opposite))))
+      (unwind-protect (visit-borrowed-reference-location function opposite) (release-location opposite))))
   :present)
 (defmethod load-reference ((model bound-word-object-model) location &optional (order :relaxed))
   (unless (member order '(:relaxed :acquire :seq-cst)) (reject :invalid-order))
@@ -811,7 +811,7 @@ Maximum object-size admission remains MAX-OBJECT-BYTES in either profile."
     (let ((location (borrow-location model cell (location-handle-offset handle)
                                      (location-handle-strength handle) (location-handle-identity handle) nil)))
       (incf (location-handle-borrows handle))
-      (unwind-protect (funcall function location)
+      (unwind-protect (visit-borrowed-reference-location function location)
         (release-location location) (decf (location-handle-borrows handle)))) :present))
 
 (defmethod release-reference-location-handle ((model bound-word-object-model) handle)

@@ -187,7 +187,7 @@ rather than clearing the range (collectors.tex, MarkSweep mark epoch)."
                      (address (reference-location-object-address model location))
                      (index (%gen-mature-card-index plan address)))
                 (when (and index (eql 1 (sbit (%gen-card-marks plan) index)))
-                  (funcall (%cycle-strong-callback (%gen-enumeration-cycle plan))
+                  (visit-reference-location (%gen-enumeration-cycle plan)
                            identity location)))))
       (dolist (object (list (%gen-promotion-addresses plan)
                             (%gen-promotion-present plan)
@@ -622,7 +622,7 @@ rather than clearing the range (collectors.tex, MarkSweep mark epoch)."
           (map-reference-locations
            (%space-model (%gen-mature plan))
            (aref (%gen-mature-source-starts plan) index)
-           (%cycle-strong-callback cycle)))))
+           cycle))))
   (if (%trace-failed-reason (%cycle-trace cycle))
       (values :failed (%trace-failed-reason (%cycle-trace cycle)))
       (values :complete nil)))
@@ -634,7 +634,7 @@ rather than clearing the range (collectors.tex, MarkSweep mark epoch)."
         ;; Preexisting mature sources are snapshotted before any promotion, so
         ;; scanning them cannot mutate the metadata traversal being used.
         (dotimes (index (%gen-mature-object-count plan))
-          (funcall function (%gen-mature plan)
+          (visit-discovered-object function (%gen-mature plan)
                    (aref (%gen-mature-source-starts plan) index)))
         ;; Promoted destinations are ordinary trace discoveries and are not in
         ;; the preexisting mature snapshot.

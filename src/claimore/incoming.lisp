@@ -1,7 +1,7 @@
 ;;;; Exact typed, nontracing incoming leases. Publisher/reader epochs are separate.
 (in-package #:clamsara)
 
-(defclass nursery-incoming-directory (movement-participant)
+(defclass nursery-incoming-directory (movement-participant traversal-visitor)
   ((space :initarg :space :reader %ni-space)
    (capacity :initarg :capacity :reader %ni-capacity)
    (bucket-count :initarg :buckets :reader %ni-bucket-count)
@@ -21,7 +21,6 @@
    (repairs :initarg :repairs :reader %ni-repairs)
    (rule :initform nil :accessor %ni-rule)
    (rules :initform nil :accessor %ni-rules)
-   (visitors :initform (make-array 4 :initial-element nil) :reader %ni-visitors)
    ;; Exclusively borrowed scratch: old source/incarnation, read row/function,
    ;; failure, expected destination address/incarnation. No borrowed location.
    (cursor :initform (make-array 7 :initial-element nil) :reader %ni-cursor)))
@@ -29,6 +28,15 @@
   ((directory :initarg :directory :reader %ni-directory)
    (refusal :initform (make-condition 'runtime-rejection :reason :invalid-reference-value)
             :reader %ni-refusal)))
+
+(defmethod visit-reference-location ((directory nursery-incoming-directory) id location)
+  (declare (ignore id)) (%ni-stage-moved-location directory location))
+(defmethod visit-weak-descriptor ((directory nursery-incoming-directory) id location clear)
+  (declare (ignore id clear)) (%ni-stage-moved-location directory location))
+(defmethod visit-ephemeron-descriptor ((directory nursery-incoming-directory) id key value cp ck cv)
+  (declare (ignore id value cp ck cv)) (%ni-stage-moved-location directory key))
+(defmethod visit-borrowed-reference-location ((directory nursery-incoming-directory) location)
+  (%ni-read-location directory location))
 
 (defmethod nursery-incoming-space ((directory nursery-incoming-directory))
   (%ni-space directory))
@@ -69,7 +77,6 @@ supplies a DLG-R publication epoch, concurrent reader grace or heap stop."
   (funcall function (%ni-ids directory)) (funcall function (%ni-rule directory))
   (funcall function (%ni-refusal (%ni-rule directory)))
   (%map-construction-cons-storage (%ni-rules directory) function)
-  (funcall function (%ni-visitors directory)) (map nil function (%ni-visitors directory))
   (funcall function (%ni-cursor directory)) (values))
 (defmethod component-resources ((directory nursery-incoming-directory))
   (loop for i below 3 for entries = (case i (0 (* 11 (%ni-capacity directory)))
@@ -136,14 +143,7 @@ supplies a DLG-R publication epoch, concurrent reader grace or heap stop."
                 (2 (setf (%ni-seen directory) handle))))))
   (dotimes (i (%ni-capacity directory))
     (setf (%ni-cell directory 6 i) (when (< (1+ i) (%ni-capacity directory)) (1+ i))))
-  (setf (%ni-free directory) 0 (%ni-configuration directory) (construction-configuration construction)
-        (aref (%ni-visitors directory) 0)
-        (lambda (id loc) (declare (ignore id)) (%ni-stage-moved-location directory loc))
-        (aref (%ni-visitors directory) 1)
-        (lambda (id loc clear) (declare (ignore id clear)) (%ni-stage-moved-location directory loc))
-        (aref (%ni-visitors directory) 2)
-        (lambda (id key value cp ck cv) (declare (ignore id value cp ck cv)) (%ni-stage-moved-location directory key))
-        (aref (%ni-visitors directory) 3) (lambda (loc) (%ni-read-location directory loc))) (values))
+  (setf (%ni-free directory) 0 (%ni-configuration directory) (construction-configuration construction)) (values))
 (defmethod validate-component ((directory nursery-incoming-directory) configuration)
   (unless (and (eq configuration (%ni-configuration directory))
                (member directory (%plan-movement-participants (configuration-plan configuration)) :test #'eq)
@@ -254,10 +254,10 @@ supplies a DLG-R publication epoch, concurrent reader grace or heap stop."
       (multiple-value-bind (source space) (%ni-source directory address)
         (unless source (%ni-fail directory :stale-source) (return-from %ni-read-location (values)))
         (case (%ni-phase directory)
-          (:reading-locations (funcall (aref cursor 3) space source (%ni-cell directory 2 row) location))
+          (:reading-locations (visit-nursery-incoming-location (aref cursor 3) space source (%ni-cell directory 2 row) location))
           (:reading-indexed-locations
-           (funcall (aref cursor 3) row space source (%ni-cell directory 2 row) location))
-          (:reading-sources (funcall (aref cursor 3) space source))
+           (visit-indexed-nursery-incoming-location (aref cursor 3) row space source (%ni-cell directory 2 row) location))
+          (:reading-sources (visit-discovered-object (aref cursor 3) space source))
           (:preparing (values))
           (otherwise (%runtime-reject :fatal-invariant)))))) (values))
 (defun %map-nursery-incoming (directory function sourcesp &optional indexedp)
@@ -284,7 +284,7 @@ supplies a DLG-R publication epoch, concurrent reader grace or heap stop."
                   (unless first (go next-row))))
               (setf (aref cursor 2) row)
               (unless (eq :present (call-with-reference-location model (%ni-cell directory 5 row)
-                                                                (aref (%ni-visitors directory) 3)))
+                                                                directory))
                 (%ni-fail directory :stale-source))
               (when (aref cursor 4) (return-from %map-nursery-incoming (values :retained (aref cursor 4)))))
             next-row)
@@ -367,7 +367,7 @@ owner must cancel or commit its prepared state, and retain unknown failure."
             ;; The repair index is keyed by byte address. A stale lease from
             ;; an earlier incarnation must never borrow a later source's row.
             (unless (eq :present (call-with-reference-location model (%ni-cell directory 5 row)
-                                                               (aref (%ni-visitors directory) 3)))
+                                                               directory))
               (%ni-fail directory :stale-source))
             (when (aref cursor 4) (return))
             (let* ((address (%ni-cell directory 0 row)) (generation (%ni-cell directory 1 row))
@@ -384,9 +384,9 @@ owner must cancel or commit its prepared state, and retain unknown failure."
                              (when first
                                (setf (aref cursor 0) address (aref cursor 1) generation
                                      (aref cursor 5) destination-address (aref cursor 6) nil)
-                               (map-reference-locations model destination (aref (%ni-visitors directory) 0))
-                               (map-weak-descriptors model destination (aref (%ni-visitors directory) 1))
-                               (map-ephemeron-descriptors model destination (aref (%ni-visitors directory) 2)))))))))))
+                               (map-reference-locations model destination directory)
+                               (map-weak-descriptors model destination directory)
+                               (map-ephemeron-descriptors model destination directory))))))))))
         (dotimes (row (%ni-capacity directory))
           (when (%ni-cell directory 0 row)
             (let ((repair (%participant-find repairs (%ni-cell directory 0 row))))

@@ -63,26 +63,29 @@
     (and (%cycle-space-selected-p cycle space)
          (%space-in-cycle-scope-p space cycle start))))
 
-(defun %trace-direct-index (context space address)
-  (let* ((cycle (trace-context-cycle context))
-         (offset 0))
-    (dolist (candidate (%plan-spaces (%cycle-plan cycle)))
+(defun %trace-index-in-space (context offset space address)
+  (let ((quantum (%space-packing-quantum space)))
+    (when (and (<= (%space-base space) address) (< address (%space-limit space))
+               (zerop (mod (- address (%space-base space)) quantum)))
+      (let ((index (+ offset (floor (- address (%space-base space)) quantum))))
+        (and (< index (%trace-capacity context)) index)))))
+
+(defgeneric %trace-plan-direct-index (plan context space address))
+(defmethod %trace-plan-direct-index ((plan sequential-runtime-plan) context space address)
+  (let ((offset 0))
+    (dolist (candidate (%plan-spaces plan))
       (let* ((quantum (%space-packing-quantum candidate))
              (cells (ceiling (%space-extent candidate) quantum)))
         (when (eq candidate space)
-          (unless (and (<= (%space-base candidate) address)
-                       (< address (%space-limit candidate))
-                       (zerop (mod (- address (%space-base candidate)) quantum)))
-            (return-from %trace-direct-index nil))
-          (let ((index (+ offset
-                          (floor (- address (%space-base candidate)) quantum))))
-            (return-from %trace-direct-index
-              (and (< index (%trace-capacity context)) index))))
+          (return-from %trace-plan-direct-index (%trace-index-in-space context offset candidate address)))
         ;; Two equal SemiSpace roles are mutually exclusive source domains and
         ;; intentionally share the same direct claim cells across cycles.
-        (unless (typep (%cycle-plan cycle) 'semispace-plan)
+        (unless (typep plan 'semispace-plan)
           (incf offset cells))))
     nil))
+
+(defun %trace-direct-index (context space address)
+  (%trace-plan-direct-index (%cycle-plan (trace-context-cycle context)) context space address))
 
 (defun %trace-source-address (context start)
   (reference-address
@@ -246,7 +249,7 @@
 
 (defmethod map-trace-discoveries ((context sequential-trace-context) function)
   (dotimes (index (%trace-committed-count context))
-    (funcall function
+    (visit-discovered-object function
              (aref (%trace-work-spaces context) index)
              (%trace-work-start context
                                 (aref (%trace-work-spaces context) index)
@@ -295,6 +298,11 @@
 (defun %trace-root-location (cycle root-client location)
   (%trace-plan-root-location (%cycle-plan cycle) cycle root-client location))
 
+(defmethod visit-root-snapshot ((cycle sequential-cycle) snapshot) (map-root-locations snapshot cycle))
+(defmethod visit-root-location ((cycle sequential-cycle) client location) (%trace-root-location cycle client location))
+(defmethod visit-reference-location ((cycle sequential-cycle) identity location)
+  (declare (ignore identity)) (%trace-strong-location cycle location))
+
 (defgeneric %trace-plan-strong-location (plan cycle location))
 (defmethod %trace-plan-strong-location ((plan sequential-runtime-plan) cycle location)
   (declare (ignore plan))
@@ -317,7 +325,7 @@
           (:work
            ;; Unknown client exits belong to the outer cycle owner.  An active
            ;; scan or raw store has no effect-free cancellation receipt.
-           (map-reference-locations model start (%cycle-strong-callback cycle))
+           (map-reference-locations model start cycle)
            (trace-finish-work context cycle space start))
           (:quiescent (return (values :complete nil)))
           (:failed (return (values :failed (%trace-failed-reason context))))

@@ -107,7 +107,7 @@
 (defmethod trace-discovery-count ((context sequential-trace-context))
   (%trace-committed-count context))
 
-(defclass sequential-cycle ()
+(defclass sequential-cycle (traversal-visitor)
   ((plan :initarg :plan :reader %cycle-plan)
    ;; Compact plan-ordered prefix, frozen before collection admission.
    (spaces :initarg :spaces :reader %cycle-spaces)
@@ -165,25 +165,7 @@
    (finalizer-index :initarg :finalizer-index :reader %finalizer-index)
    (finalizer-count :initform 0 :accessor %finalizer-count)
    (counts :initarg :counts :reader %cycle-counts)
-   ;; These callbacks are allocated before the configuration is published.
-   (root-callback :initform nil :accessor %cycle-root-callback)
-   (strong-callback :initform nil :accessor %cycle-strong-callback)
-   (snapshot-callback :initform nil :accessor %cycle-snapshot-callback)
-   (discovery-callback :initform nil :accessor %cycle-discovery-callback)
-   (stage-discovery-callback :initform nil
-                             :accessor %cycle-stage-discovery-callback)
-   (ephemeron-callback :initform nil :accessor %cycle-ephemeron-callback)
-   (weak-callback :initform nil :accessor %cycle-weak-callback)
-   (conditional-ephemeron-callback :initform nil
-                                   :accessor %cycle-conditional-ephemeron-callback)
-   (finalizer-callback :initform nil :accessor %cycle-finalizer-callback)
-   (revalidate-finalizer-callback :initform nil
-                                  :accessor %cycle-revalidate-finalizer-callback)
-   (retirement-callback :initform nil :accessor %cycle-retirement-callback)
-   (conditional-weak-check-callback :initform nil
-                                    :accessor %cycle-conditional-weak-check-callback)
-   (conditional-ephemeron-check-callback :initform nil
-                                         :accessor %cycle-conditional-ephemeron-check-callback)
+   (finalizer-mode :initform nil :accessor %cycle-finalizer-mode)
    (current-start :initform nil :accessor %cycle-current-start)
    (current-conditional-index :initform 0
                               :accessor %cycle-current-conditional-index)
@@ -248,58 +230,7 @@
                              :source-addresses trace-source-addresses
                              :states trace-states
                              :work-spaces trace-work-spaces
-                             :work-addresses trace-work-addresses)
-              (%cycle-root-callback cycle)
-              (lambda (root-client location)
-                (%trace-root-location cycle root-client location))
-              (%cycle-strong-callback cycle)
-              (lambda (identity location)
-                (declare (ignore identity))
-                (%trace-strong-location cycle location))
-              (%cycle-snapshot-callback cycle)
-              (lambda (snapshot)
-                (map-root-locations snapshot (%cycle-root-callback cycle)))
-              (%cycle-discovery-callback cycle)
-              (lambda (space start)
-                (declare (ignore space))
-                (%inspect-discovery-ephemerons cycle start))
-              (%cycle-stage-discovery-callback cycle)
-              (lambda (space start)
-                (%stage-discovery-conditionals cycle space start))
-              (%cycle-ephemeron-callback cycle)
-              (lambda (identity key-location value-location clear-key-p
-                       cleared-key cleared-value)
-                (%inspect-ephemeron cycle identity key-location value-location
-                                    clear-key-p cleared-key cleared-value))
-              (%cycle-weak-callback cycle)
-              (lambda (identity location cleared-value)
-                (%stage-weak-descriptor cycle identity location cleared-value))
-              (%cycle-conditional-ephemeron-callback cycle)
-              (lambda (identity key-location value-location clear-key-p
-                       cleared-key cleared-value)
-                (%stage-ephemeron-descriptor
-                 cycle identity key-location value-location clear-key-p
-                 cleared-key cleared-value))
-              (%cycle-finalizer-callback cycle)
-              (lambda (token referent)
-                (%stage-finalizer-registration cycle token referent))
-              (%cycle-revalidate-finalizer-callback cycle)
-              (lambda (token referent)
-                (%revalidate-finalizer-registration cycle token referent))
-              (%cycle-retirement-callback cycle)
-              (lambda (address value)
-                (declare (ignore value))
-                (%stage-semispace-retirement cycle address))
-              (%cycle-conditional-weak-check-callback cycle)
-              (lambda (identity location cleared-value)
-                (%conditional-check-or-commit-weak
-                 cycle identity location cleared-value))
-              (%cycle-conditional-ephemeron-check-callback cycle)
-              (lambda (identity key-location value-location clear-key-p
-                       cleared-key cleared-value)
-                (%conditional-check-or-commit-ephemeron
-                 cycle identity key-location value-location clear-key-p
-                 cleared-key cleared-value)))
+                             :work-addresses trace-work-addresses))
         (unless (= object-offset (length object-storage))
           (%runtime-reject :resource-capacity-mismatch))
         ;; Register every persistent construction allocation, not merely its
@@ -320,19 +251,7 @@
                         (%conditional-clear-key-p cycle)
                         (%finalizer-token cycle) (%finalizer-original cycle)
                         (%finalizer-corrected cycle) (%finalizer-candidate-p cycle)
-                        (%finalizer-index cycle)
-                        (%cycle-root-callback cycle) (%cycle-strong-callback cycle)
-                        (%cycle-snapshot-callback cycle)
-                        (%cycle-discovery-callback cycle)
-                        (%cycle-stage-discovery-callback cycle)
-                        (%cycle-ephemeron-callback cycle)
-                        (%cycle-weak-callback cycle)
-                        (%cycle-conditional-ephemeron-callback cycle)
-                        (%cycle-finalizer-callback cycle)
-                        (%cycle-revalidate-finalizer-callback cycle)
-                        (%cycle-retirement-callback cycle)
-                        (%cycle-conditional-weak-check-callback cycle)
-                        (%cycle-conditional-ephemeron-check-callback cycle)))
+                        (%finalizer-index cycle)))
           (%register-resource-auxiliary
            construction (%plan-object-resource-id plan) object))
         (%register-resource-auxiliary

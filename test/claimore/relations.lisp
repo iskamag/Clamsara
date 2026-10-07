@@ -14,7 +14,7 @@
     ((space clamsara::claimore-nursery-space) context reference)
   (when *observer* (funcall *observer* :finish space context reference nil)))
 
-(defun fixture (abi starts &optional (extent 256) (granule 32) incoming-factory copying-outside-p (handle-capacity 64) plan-factory (descriptor-capacity 32) metadata-factory)
+(defun fixture (abi starts &optional (extent 256) (granule 32) incoming-factory copying-outside-p (handle-capacity 64) plan-factory (descriptor-capacity 32) metadata-factory model-factory reverse-placements-p)
   (let* ((base 4096) (q 16) (space-count (if copying-outside-p 3 2))
          (roots (make-simulator-root-client :provider-capacity 4))
          (provider (make-simulator-root-provider 4))
@@ -22,18 +22,19 @@
          (coordinator (make-simulator-coordinator roots :stop-capacity 2048))
          (address-space (make-simulator-address-space :base base :byte-extent (* space-count extent)
                             :alignment q :page-size 256 :coordinator coordinator))
-         (model (ecase abi
+         (model (if model-factory (funcall model-factory) (ecase abi
                   (:host (make-host-object-model :capacity 64 :slot-capacity 8
                            :handle-capacity handle-capacity :max-object-bytes 128))
                   (:word (clamsara.word-model:make-word-object-model
-                           :handle-capacity handle-capacity :max-object-bytes 128))))
+                           :handle-capacity handle-capacity :max-object-bytes 128)))))
          (clients (make-simulator-clients :model model :roots roots :coordinator coordinator
                     :address-space address-space :atomics (make-host-atomics)
                     :diagnostics (make-simulator-diagnostics)))
          (facts (make-nursery-relations :extent extent :granule-size granule :packing-quantum q))
          (spaces (loop for i below space-count collect
-                   (let* ((domain (make-metadata-domain :base (+ base (* i extent))
-                                    :limit (+ base (* (1+ i) extent)) :granularity q))
+                   (let* ((position (if reverse-placements-p (- space-count 1 i) i))
+                          (domain (make-metadata-domain :base (+ base (* position extent))
+                                    :limit (+ base (* (1+ position) extent)) :granularity q))
                           (map (ecase starts
                                  (:packed (make-object-start-marks :domain domain))
                                  (:scalar (make-scalar-object-start-marks :domain domain)))))

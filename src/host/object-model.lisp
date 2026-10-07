@@ -1493,7 +1493,7 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
   (unless (and (null (host-reference-location-stage location))
                (member (host-reference-location-strength location)
                        '(:ephemeron-key :ephemeron-value))
-               (functionp function))
+               (%traversal-visitor-p function))
     (error "Not a protected ordinary ephemeron half or callable callback"))
   (let* ((descriptor (host-reference-location-descriptor location))
          (kind (aref (host-model-descriptor-kinds model) descriptor))
@@ -1519,7 +1519,7 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
                        (%host-object-word-index model descriptor opposite-offset)
                        (host-reference-location-identity location)
                        (if key-p :ephemeron-value :ephemeron-key) nil nil ordinal)))
-        (unwind-protect (funcall function opposite) (%host-release-location opposite)))))
+        (unwind-protect (visit-borrowed-reference-location function opposite) (%host-release-location opposite)))))
   :present)
 
 (defun %host-conditional-kind (model source)
@@ -1640,13 +1640,13 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
            (%host-borrow-location model descriptor generation
                              (%host-object-word-index model descriptor offset)
                              identity strength)))
-    (unwind-protect (funcall function location)
+    (unwind-protect (visit-borrowed-reference-location function location)
       (%host-release-location location))))
 
 (defmethod map-reference-locations
     ((model host-object-model) start function)
   (%host-bound-model model)
-  (unless (functionp function) (error "Reference mapper is not callable"))
+  (unless (%traversal-visitor-p function) (error "Reference mapper is not callable"))
   (let* ((descriptor (%host-normalized-descriptor-index model start))
          (kind (aref (host-model-descriptor-kinds model) descriptor))
          (layout (host-object-kind-description-strong-layout kind)))
@@ -1660,7 +1660,7 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
                       (aref (host-model-descriptor-generations model) descriptor)
                       (%host-object-word-index model descriptor offset)
                       identity :strong)))
-               (unwind-protect (funcall function identity location)
+               (unwind-protect (visit-reference-location function identity location)
                  (%host-release-location location)))))
       (if (typep layout 'host-indexed-layout)
           (let ((count (aref (host-model-descriptor-counts model) descriptor))
@@ -1680,7 +1680,7 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
 (defmethod map-weak-descriptors
     ((model host-object-model) start function)
   (%host-bound-model model)
-  (unless (functionp function) (error "Weak mapper is not callable"))
+  (unless (%traversal-visitor-p function) (error "Weak mapper is not callable"))
   (let* ((descriptor (%host-normalized-descriptor-index model start))
          (kind (aref (host-model-descriptor-kinds model) descriptor)))
     (loop for description across
@@ -1697,7 +1697,7 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
                         (host-weak-location-description-offset description))
                        identity :weak nil nil ordinal)))
                (unwind-protect
-                  (funcall function identity location
+                  (visit-weak-descriptor function identity location
                            (host-weak-location-description-cleared-value
                             description))
                  (%host-release-location location)))))
@@ -1706,7 +1706,7 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
 (defmethod map-ephemeron-descriptors
     ((model host-object-model) start function)
   (%host-bound-model model)
-  (unless (functionp function) (error "Ephemeron mapper is not callable"))
+  (unless (%traversal-visitor-p function) (error "Ephemeron mapper is not callable"))
   (let* ((descriptor (%host-normalized-descriptor-index model start))
          (kind (aref (host-model-descriptor-kinds model) descriptor))
          (generation
@@ -1734,7 +1734,7 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
                               (host-ephemeron-description-value-offset
                                description))
                              identity :ephemeron-value nil nil ordinal))
-                      (funcall
+                      (visit-ephemeron-descriptor
                        function identity key value
                        (host-ephemeron-description-clear-key-p description)
                        (host-ephemeron-description-cleared-key description)
@@ -1752,7 +1752,7 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
     (model start strength identity function)
   "Private O(1) hosted workload resolver for one declared strong location."
   (%host-bound-model model)
-  (unless (functionp function)
+  (unless (%traversal-visitor-p function)
     (error "Indexed reference-location callback is not callable"))
   (multiple-value-bind (descriptor valid-p)
       (%host-maybe-normalized-descriptor-index model start)
@@ -1787,7 +1787,7 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
 (defun %call-with-simulator-array-element (model start index function)
   "Private O(1) hosted workload resolver for one raw numeric array word."
   (%host-bound-model model)
-  (unless (functionp function)
+  (unless (%traversal-visitor-p function)
     (error "Array-element callback is not callable"))
   (multiple-value-bind (descriptor valid-p)
       (%host-maybe-normalized-descriptor-index model start)
@@ -1871,7 +1871,7 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
 (defmethod call-with-reference-location
     ((model host-object-model) handle function)
   (%host-bound-model model)
-  (unless (functionp function) (error "Handle callback is not callable"))
+  (unless (%traversal-visitor-p function) (error "Handle callback is not callable"))
   (if (%host-handle-resolvable-p model handle)
       (let ((location
               (%host-borrow-location
@@ -1883,7 +1883,7 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
                nil nil (host-location-handle-conditional-ordinal handle))))
         (incf (host-location-handle-borrows handle))
         (unwind-protect
-             (progn (funcall function location) :present)
+             (progn (visit-borrowed-reference-location function location) :present)
           (%host-release-location location)
           (decf (host-location-handle-borrows handle))))
       :stale))
@@ -2059,14 +2059,14 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
            (host-staged-object-descriptor-generation stage)
            (floor offset 8) identity strength stage
            (host-staged-object-generation stage))))
-    (unwind-protect (funcall function location)
+    (unwind-protect (visit-borrowed-reference-location function location)
       (%host-release-location location))))
 
 (defmethod map-staged-reference-locations
     ((model host-object-model) stage function)
   (%host-bound-model model)
   (%host-validate-active-stage model stage)
-  (unless (functionp function) (error "Staged mapper is not callable"))
+  (unless (%traversal-visitor-p function) (error "Staged mapper is not callable"))
   (let* ((kind (host-staged-object-kind stage))
          (layout (host-object-kind-description-strong-layout kind))
          (size (host-staged-object-size stage)))
@@ -2077,7 +2077,7 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
                       (host-staged-object-descriptor-generation stage)
                       (floor offset 8) identity :strong stage
                       (host-staged-object-generation stage))))
-               (unwind-protect (funcall function identity location)
+               (unwind-protect (visit-reference-location function identity location)
                  (%host-release-location location)))))
      (if (typep layout 'host-indexed-layout)
         (let* ((base-offset (host-indexed-layout-base-offset layout))
@@ -2099,7 +2099,7 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
     ((model host-object-model) stage function)
   (%host-bound-model model)
   (%host-validate-active-stage model stage)
-  (unless (functionp function) (error "Staged weak mapper is not callable"))
+  (unless (%traversal-visitor-p function) (error "Staged weak mapper is not callable"))
   (loop for description across
         (host-object-kind-description-weak-descriptions
          (host-staged-object-kind stage))
@@ -2114,7 +2114,7 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
                      identity :weak stage
                      (host-staged-object-generation stage) ordinal)))
              (unwind-protect
-                (funcall function identity location
+                (visit-weak-descriptor function identity location
                          (host-weak-location-description-cleared-value
                           description))
                (%host-release-location location))))
@@ -2124,7 +2124,7 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
     ((model host-object-model) stage function)
   (%host-bound-model model)
   (%host-validate-active-stage model stage)
-  (unless (functionp function)
+  (unless (%traversal-visitor-p function)
     (error "Staged ephemeron mapper is not callable"))
   (loop for description across
         (host-object-kind-description-ephemeron-descriptions
@@ -2153,7 +2153,7 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
                             8)
                            identity :ephemeron-value stage
                            (host-staged-object-generation stage) ordinal))
-                    (funcall
+                    (visit-ephemeron-descriptor
                      function identity key value
                      (host-ephemeron-description-clear-key-p description)
                      (host-ephemeron-description-cleared-key description)

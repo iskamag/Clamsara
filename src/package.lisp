@@ -2,6 +2,11 @@
 (defpackage #:clamsara
   (:use #:cl)
   (:export
+   #:traversal-visitor #:visit-root-snapshot #:visit-root-location
+   #:visit-metadata-entry #:visit-reference-location #:visit-borrowed-reference-location
+   #:visit-weak-descriptor #:visit-ephemeron-descriptor #:visit-discovered-object
+   #:visit-nursery-incoming-location #:visit-indexed-nursery-incoming-location
+   #:visit-finalizer-registration
    ;; Optional workload APIs share this package, including on reload.
    #:workload-error
    #:workload-capability-error

@@ -298,7 +298,7 @@ by registration. Exhaustion rejects before publishing a record."
     ((registry sequential-finalizer-registry) function)
   (dotimes (index (%registry-capacity registry))
     (when (eq :active (aref (%registry-states registry) index))
-      (funcall function (aref (%registry-tokens registry) index)
+      (visit-finalizer-registration function (aref (%registry-tokens registry) index)
                (aref (%registry-registrations registry) index))))
   (values))
 

@@ -433,6 +433,9 @@
           (trace-fail (%cycle-trace cycle) :capacity-exhausted)))))
   (values))
 
+(defmethod visit-metadata-entry ((cycle sequential-cycle) address value)
+  (declare (ignore value)) (%stage-semispace-retirement cycle address))
+
 (defmethod reclaim-space ((space copying-space) cycle)
   ;; Enumerate every source representation while authoritative starts still
   ;; exist.  The callback cannot mutate traversed metadata, so actual clear and
@@ -441,7 +444,7 @@
     (setf (%copying-retirement-begin space) (%cycle-retirement-count cycle))
     (setf (%cycle-current-retirement-space cycle) space)
     (metadata-map-present (%space-object-start-map space) (%space-range space)
-                          (%cycle-retirement-callback cycle))
+                          cycle)
     (setf (%cycle-current-retirement-space cycle) nil)
     (setf (%copying-retirement-end space) (%cycle-retirement-count cycle))
     (when (%trace-failed-reason (%cycle-trace cycle))

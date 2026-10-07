@@ -32,8 +32,10 @@
 (asdf:load-system :clamsara/claimore/peel/test :force :all)
 (asdf:load-system :clamsara/claimore/relations/test :force t)
 (asdf:load-system :clamsara/claimore/incoming/test :force t)
+(asdf:load-system :clamsara/claimore/incoming-indexed/test :force t)
 (asdf:load-system :clamsara/claimore/rebuild/test :force t)
 (asdf:load-system :clamsara/claimore/mgc/test :force t)
+(asdf:load-system :clamsara/claimore/ovc/test :force t)
 
 (defvar *allocation-probe-positive-control* nil)
 (defun allocation-probe-positive-control ()
@@ -172,6 +174,8 @@
 (clamsara.claimore.rebuild.test:run-rebuild-allocation-rounds)
 
 (clamsara.claimore.mgc.test:run-mgc-allocation-rounds)
+(clamsara.claimore.incoming-indexed.test:run-indexed-incoming-allocation-rounds)
+(clamsara.claimore.ovc.test:run-ovc-allocation-rounds)
 
 (clamsara.runtime.root-identity.test:run-root-identity-allocation-rounds nil)
 (clamsara.runtime.root-identity.test:run-root-identity-allocation-rounds t)

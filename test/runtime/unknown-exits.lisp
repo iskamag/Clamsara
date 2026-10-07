@@ -40,7 +40,7 @@
          (fault :copy)))
      (defmethod map-reference-locations :after ((model ,operation-class) source callback)
        (declare (ignore source))
-       (when (and (own-model-p model) (eq callback (clamsara::%cycle-strong-callback (cycle))))
+       (when (and (own-model-p model) (eq callback (cycle)))
          (fault :strong-map)))
      (defmethod store-reference-raw :after ((model ,operation-class) location value &optional order)
        (declare (ignore location order))

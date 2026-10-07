@@ -558,7 +558,7 @@ runs BODY zero times."
 
 (defmethod metadata-map-present ((m dense-metadata-storage) range function)
   (%ensure-initialized m)
-  (unless (functionp function) (error 'metadata-invalid :metadata m :fact :map-function))
+  (unless (%traversal-visitor-p function) (error 'metadata-invalid :metadata m :fact :map-function))
   (let ((generation (metadata-generation m)))
     (%begin-traversal m)
     (unwind-protect
@@ -567,7 +567,7 @@ runs BODY zero times."
              (declare (ignorable index key))
              (let ((value (metadata-ref m key)))
                (unless (metadata-value-equal-p m key value (metadata-default-value m key))
-                 (funcall function key value)
+                 (visit-metadata-entry function key value)
                  (%assert-unchanged m generation))))
            m)
       (%end-traversal m))))

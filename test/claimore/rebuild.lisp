@@ -18,7 +18,7 @@
     (setf *fault-fired* t)
     (ecase *rebuild-fault* (:error (error "Original rebuild mapper error"))
                           (:throw (throw 'rebuild-exit :original-rebuild-exit)))))
-(defmethod map-reference-locations :after ((model t) source (function function))
+(defmethod map-reference-locations :after ((model t) source function)
   (declare (ignore model source function)) (rebuild-fault-exit))
 
 ;; This optional owner has no relation matrix and adds no common metadata slots.

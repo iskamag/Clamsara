@@ -32,9 +32,9 @@
               (let ((token (aref (clamsara::%registry-tokens registry) index))
                     (referent (aref (clamsara::%registry-registrations registry) index)))
                 (unless (and (eq (fault registry) :missing) (zerop index))
-                  (funcall function token referent))
+                  (visit-finalizer-registration function token referent))
                 (when (and (eq (fault registry) :duplicate) (zerop index))
-                  (funcall function token referent)))))
+                  (visit-finalizer-registration function token referent)))))
   (values))
 
 (defun make-index-world (algorithm starts count &key (extra-staging 0))

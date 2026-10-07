@@ -339,7 +339,7 @@
     (incf *simulator-root-map-count*)
     (let ((*simulator-borrowed-root-client* client)
           (*simulator-borrowed-root-location* location))
-      (funcall *simulator-root-map-function* client location))))
+      (visit-root-location *simulator-root-map-function* client location))))
 (defun %check-borrowed-root (client location)
   (unless (and (eq client *simulator-borrowed-root-client*)
                (eq location *simulator-borrowed-root-location*)
@@ -384,7 +384,7 @@
           (simulator-root-snapshot-active-p snapshot) t)
     (incf (simulator-coverage-borrowers coverage))
     (unwind-protect
-         (multiple-value-prog1 (funcall function snapshot) (setf complete t))
+         (multiple-value-prog1 (visit-root-snapshot function snapshot) (setf complete t))
       (unless complete (setf (simulator-coverage-correction-failed-p coverage) t))
       (setf (simulator-root-snapshot-active-p snapshot) nil
             (simulator-root-snapshot-coverage snapshot) nil)

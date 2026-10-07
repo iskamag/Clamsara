@@ -31,11 +31,11 @@
     (clamsara::%cycle-conditional-mode (clamsara::%plan-cycle (world-plan *world*)))))
 
 (defun observed-map (model callback primary strength)
-  (let ((phase
+  (let ((operation (ecase strength (:weak #'visit-weak-descriptor) (:ephemeron #'visit-ephemeron-descriptor)))
+        (phase
           (or (when (and *world* (eq model (world-model *world*)))
                 (let ((cycle (clamsara::%plan-cycle (world-plan *world*))))
-                  (when (or (eq callback (clamsara::%cycle-weak-callback cycle))
-                            (eq callback (clamsara::%cycle-conditional-ephemeron-callback cycle)))
+                  (when (and (eq callback cycle) (eq :stage (clamsara::%cycle-conditional-mode cycle)))
                     :stage)))
               (replay-phase model))))
     (labels ((deliver (&rest arguments)
@@ -50,12 +50,12 @@
                      (progn
                        (setf *fault-used* t)
                        (case *fault*
-                         (:duplicate (apply callback arguments) (apply callback arguments))
+                         (:duplicate (apply operation callback arguments) (apply operation callback arguments))
                          (:missing nil)
-                         (:identity (apply callback (+ 1000 (first arguments)) (rest arguments)))
+                         (:identity (apply operation callback (+ 1000 (first arguments)) (rest arguments)))
                          (:value (store-reference-raw model (second arguments) *replacement*)
-                                 (apply callback arguments))))
-                     (apply callback arguments)))))
+                                 (apply operation callback arguments))))
+                     (apply operation callback arguments)))))
       (cond
         ((and (eq *fault* :empty) (eq phase *fault-phase*))
          (setf *fault-used* t))

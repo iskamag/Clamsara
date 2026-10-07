@@ -78,10 +78,7 @@
              (cells (ceiling (%space-extent candidate) quantum)))
         (when (eq candidate space)
           (return-from %trace-plan-direct-index (%trace-index-in-space context offset candidate address)))
-        ;; Two equal SemiSpace roles are mutually exclusive source domains and
-        ;; intentionally share the same direct claim cells across cycles.
-        (unless (typep plan 'semispace-plan)
-          (incf offset cells))))
+        (incf offset cells)))
     nil))
 
 (defun %trace-direct-index (context space address)

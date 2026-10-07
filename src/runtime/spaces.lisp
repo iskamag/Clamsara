@@ -519,6 +519,12 @@
 
 (defclass semispace-plan (sequential-runtime-plan) ())
 
+(defmethod %trace-plan-direct-index ((plan semispace-plan) context space address)
+  ;; The two equal roles are mutually exclusive source domains. Their direct
+  ;; claim cells share offset zero across cycles.
+  (when (member space (%plan-spaces plan) :test #'eq)
+    (%trace-index-in-space context 0 space address)))
+
 (defmethod component-constraints ((plan semispace-plan))
   (let ((spaces (%plan-spaces plan)))
     (list (make-construction-constraint

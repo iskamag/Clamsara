@@ -14,7 +14,7 @@
     ((space clamsara::claimore-nursery-space) context reference)
   (when *observer* (funcall *observer* :finish space context reference nil)))
 
-(defun fixture (abi starts &optional (extent 256) (granule 32) incoming-factory copying-outside-p (handle-capacity 64) plan-factory (descriptor-capacity 32))
+(defun fixture (abi starts &optional (extent 256) (granule 32) incoming-factory copying-outside-p (handle-capacity 64) plan-factory (descriptor-capacity 32) metadata-factory)
   (let* ((base 4096) (q 16) (space-count (if copying-outside-p 3 2))
          (roots (make-simulator-root-client :provider-capacity 4))
          (provider (make-simulator-root-provider 4))
@@ -40,7 +40,8 @@
                      (cond ((zerop i)
                          (make-claimore-nursery-space :name :nursery :object-start-map map
                            :marks (make-epoch-marks :domain domain) :extent extent
-                           :packing-quantum q :descriptor-capacity descriptor-capacity :relations facts))
+                           :packing-quantum q :descriptor-capacity descriptor-capacity :relations facts
+                           :metadata-owners (when metadata-factory (funcall metadata-factory extent q))))
                          (copying-outside-p
                           (make-semispace-space :name (if (= i 1) :outside-from :outside-to)
                             :object-start-map map :forwarding (make-side-forwarding :domain domain)

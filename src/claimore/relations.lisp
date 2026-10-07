@@ -1,9 +1,28 @@
 ;;;; Nursery-owned facts. No mature matrix, publication directory or checkpoint mark.
 (in-package #:clamsara)
 
-(defclass nursery-relations (component)
-  ((space :initform nil :accessor %nr-space)
-   (extent :initarg :extent :reader %nr-extent)
+(defclass nursery-metadata-owner (component)
+  ((space :initform nil :reader nursery-metadata-space
+          :accessor %nr-space)
+   (rebuild-cycle :initform nil :accessor %nr-rebuild-cycle)))
+(defgeneric nursery-metadata-compatible-p (owner space)
+  (:documentation "Construction-only geometry/representation check. OWNER is still unbound."))
+(defmethod nursery-metadata-compatible-p ((owner nursery-metadata-owner) space)
+  (declare (ignore space)) (null (nursery-metadata-space owner)))
+(defgeneric prepare-nursery-allocation (owner context address charged-bytes))
+(defgeneric finish-nursery-allocation (owner context reference))
+(defgeneric retire-nursery-object (owner cycle reference))
+(defgeneric rebuild-nursery-metadata (owner cycle incoming)
+  (:documentation "Recompute this owner's facts from installed starts and exact incoming sites.
+The caller holds the selected nursery's closed commit and complete publisher/root
+coverage. INCOMING names that nursery's exact outside descriptor owner. Unknown
+exits retain the commit, coverage and partially rebuilt metadata; they do not
+authorize reopening allocation. A space invocation visits its fixed owner set."))
+(defgeneric nursery-incoming-space (incoming))
+(declaim (ftype function map-nursery-incoming-locations))
+
+(defclass nursery-relations (nursery-metadata-owner)
+  ((extent :initarg :extent :reader %nr-extent)
    (granule :initarg :granule :reader %nr-granule)
    (nodes :initarg :nodes :reader %nr-nodes)
    (quantum :initarg :quantum :reader %nr-quantum)
@@ -17,6 +36,8 @@
    (indices :initform nil :accessor %nr-indices)
    (representatives :initform nil :accessor %nr-representatives)
    (visitor :initform nil :accessor %nr-visitor)
+   (rebuild-visitor :initform nil :accessor %nr-rebuild-visitor)
+   (incoming-visitor :initform nil :accessor %nr-incoming-visitor)
    (scan-row :initform -1 :accessor %nr-scan-row)
    (rule :initform nil :accessor %nr-rule)
    (rules :initform nil :accessor %nr-rules)))
@@ -25,7 +46,22 @@
    (refusal :initform (make-condition 'runtime-rejection :reason :invalid-reference-value)
             :reader %nr-refusal)))
 (defclass claimore-nursery-space (marksweep-space)
-  ((relations :initarg :relations :reader %nursery-relations)))
+  ((relations :initarg :relations :reader %nursery-relations)
+   (metadata-owners :initarg :metadata-owners :reader %nursery-metadata-owners)))
+
+(defmethod nursery-metadata-compatible-p ((facts nursery-relations) space)
+  (and (call-next-method)
+       (= (%space-extent space) (%nr-extent facts))
+       (= (%space-packing-quantum space) (%nr-quantum facts))))
+
+(defun %nursery-metadata-methods-p (owner)
+  ;; Construction inspects ordinary generic operations, not a private vtable.
+  (flet ((primary-p (methods)
+           (find-if (lambda (method) (null (method-qualifiers method))) methods)))
+    (and (primary-p (compute-applicable-methods #'prepare-nursery-allocation (list owner nil 0 1)))
+         (primary-p (compute-applicable-methods #'finish-nursery-allocation (list owner nil nil)))
+         (primary-p (compute-applicable-methods #'retire-nursery-object (list owner nil nil)))
+         (primary-p (compute-applicable-methods #'rebuild-nursery-metadata (list owner nil nil))))))
 
 (defun make-nursery-relations (&key extent granule-size packing-quantum)
   (%check-space-extent extent packing-quantum)
@@ -42,32 +78,48 @@
             (%nr-rules facts) (list (%nr-rule facts))) facts)))
 
 (defun make-claimore-nursery-space (&key name object-start-map marks extent
-                                    packing-quantum descriptor-capacity relations)
+                                    packing-quantum descriptor-capacity relations metadata-owners)
   "Bind nursery facts to a nonmoving coarse-reclamation substrate.
 This space is not a Claimore plan: precise OVC, local publication and collector
 admission still require their actual bindings. Using an ordinary MarkSweep plan
-retains its precise liveness; these facts do not relabel that collector as MGC."
+retains its precise liveness; these facts do not relabel that collector as MGC.
+METADATA-OWNERS adds independent optional owners (for example line occupancy).
+Each supplies its own geometry, storage, barriers and four metadata operations;
+no line layout or additional matrix is imposed on the common metadata class."
   (%check-space-extent extent packing-quantum)
   (unless (and (typep relations 'nursery-relations) (null (%nr-space relations))
                (= extent (%nr-extent relations))
                (= packing-quantum (%nr-quantum relations))
                (typep descriptor-capacity '(integer 1 *)))
     (%runtime-reject :invalid-nursery-relations))
-  (let ((space (make-instance 'claimore-nursery-space :name name
+  (let* ((owners (cons relations (%proper-list-copy metadata-owners :nursery-metadata-owners)))
+         (space (make-instance 'claimore-nursery-space :name name
                  :object-start-map object-start-map :marks marks :extent extent
                  :packing-quantum packing-quantum :descriptor-capacity descriptor-capacity
-                 :relations relations)))
-    (setf (%nr-space relations) space) space))
+                 :relations relations :metadata-owners (coerce owners 'simple-vector))))
+    ;; Validate the whole set before binding any member. A rejected last owner
+    ;; cannot leave the first owner attached to an unreachable partial space.
+    (loop for tail on owners for owner = (car tail) do
+      (unless (and (typep owner 'nursery-metadata-owner)
+                   (not (member owner (cdr tail) :test #'eq))
+                   (eq t (nursery-metadata-compatible-p owner space))
+                   (%nursery-metadata-methods-p owner))
+        (%runtime-reject :invalid-nursery-metadata-owner)))
+    (dolist (owner owners) (setf (%nr-space owner) space)) space))
 
 (defmethod component-dependencies ((space claimore-nursery-space))
-  (append (call-next-method) (list (%nursery-relations space))))
+  (append (call-next-method) (coerce (%nursery-metadata-owners space) 'list)))
+(defmethod map-construction-auxiliary-storage ((space claimore-nursery-space) function)
+  (call-next-method) (funcall function (%nursery-metadata-owners space)) (values))
 (defmethod component-barrier-contributions ((facts nursery-relations)) (%nr-rules facts))
 (defmethod map-construction-auxiliary-storage ((facts nursery-relations) function)
   (call-next-method)
   (funcall function (%nr-ids facts)) (funcall function (%nr-planes facts))
   (%map-construction-cons-storage (%nr-rules facts) function)
   (funcall function (%nr-rule facts)) (funcall function (%nr-refusal (%nr-rule facts)))
-  (when (%nr-visitor facts) (funcall function (%nr-visitor facts))) (values))
+  (when (%nr-visitor facts) (funcall function (%nr-visitor facts)))
+  (when (%nr-rebuild-visitor facts) (funcall function (%nr-rebuild-visitor facts)))
+  (when (%nr-incoming-visitor facts) (funcall function (%nr-incoming-visitor facts))) (values))
 
 (defmethod component-resources ((facts nursery-relations))
   (let ((n (%nr-nodes facts)) (ids (%nr-ids facts)))
@@ -103,7 +155,14 @@ retains its precise liveness; these facts do not relabel that collector as MGC."
           (lambda (identity location)
             (declare (ignore identity))
             (%nr-record-edge facts (%nr-scan-row facts)
-                             (load-reference (%space-model (%nr-space facts)) location)))))
+                             (load-reference (%space-model (%nr-space facts)) location)))
+          (%nr-rebuild-visitor facts)
+          (lambda (address value) (declare (ignore value)) (%nr-rebuild-start facts address))
+          (%nr-incoming-visitor facts)
+          (lambda (space source kind location)
+            (declare (ignore space source))
+            (when (eq kind :strong)
+              (%nr-record-edge facts nil (load-reference (%space-model (%nr-space facts)) location))))))
   (values))
 (defmethod validate-component ((facts nursery-relations) configuration)
   (unless (and (%nr-space facts) (eq configuration (%space-configuration (%nr-space facts)))
@@ -136,17 +195,22 @@ retains its precise liveness; these facts do not relabel that collector as MGC."
       (%runtime-reject :fatal-invariant))
     (values first (ceiling (- end (%space-base space)) (%nr-granule facts)))))
 
-(defmethod %prepare-allocation-metadata ((space claimore-nursery-space) context address charged)
-  (declare (ignore context))
-  (let* ((facts (%nursery-relations space)) (n (%nr-nodes facts)) (indices (%nr-indices facts)))
+(defun %nr-add-span (facts address charged)
+  (let ((n (%nr-nodes facts)) (indices (%nr-indices facts)))
     (multiple-value-bind (first end) (%nr-span facts address charged)
       (loop for row from first below end do
         (incf (aref indices (+ (* 2 n) row))) (%nr-join indices n first row))
-      (incf (aref indices (+ (* 3 n) first)))
-      (setf (sbit (aref (%nr-planes facts) 2) first) 1))) (values))
-(defmethod %finish-allocation-metadata ((space claimore-nursery-space) context reference)
+      first)))
+
+(defmethod prepare-nursery-allocation ((facts nursery-relations) context address charged)
   (declare (ignore context))
-  (let* ((facts (%nursery-relations space)) (n (%nr-nodes facts))
+  (let* ((n (%nr-nodes facts)) (indices (%nr-indices facts))
+         (first (%nr-add-span facts address charged)))
+    (incf (aref indices (+ (* 3 n) first)))
+    (setf (sbit (aref (%nr-planes facts) 2) first) 1)) (values))
+(defmethod finish-nursery-allocation ((facts nursery-relations) context reference)
+  (declare (ignore context))
+  (let* ((space (%nr-space facts)) (n (%nr-nodes facts))
          (row (%nr-node facts (reference-address (%space-model space) reference)))
          (pending (+ (* 3 n) row)))
     (unless (plusp (aref (%nr-indices facts) pending)) (%runtime-reject :fatal-invariant))
@@ -155,6 +219,13 @@ retains its precise liveness; these facts do not relabel that collector as MGC."
       (setf (%nr-scan-row facts) -1))
     (when (zerop (decf (aref (%nr-indices facts) pending)))
       (setf (sbit (aref (%nr-planes facts) 2) row) 0))) (values))
+
+(defmethod %prepare-allocation-metadata ((space claimore-nursery-space) context address charged)
+  (loop for owner across (%nursery-metadata-owners space) do
+    (prepare-nursery-allocation owner context address charged)) (values))
+(defmethod %finish-allocation-metadata ((space claimore-nursery-space) context reference)
+  (loop for owner across (%nursery-metadata-owners space) do
+    (finish-nursery-allocation owner context reference)) (values))
 
 (defun %nr-record-edge (facts source-row value)
   (let ((model (%space-model (%nr-space facts))))
@@ -218,21 +289,75 @@ retains its precise liveness; these facts do not relabel that collector as MGC."
   ;; exposure. No exact source-location count is claimed here.
   (declare (ignore rule reservation)) (values))
 
+(defmethod retire-nursery-object ((facts nursery-relations) cycle start)
+  (declare (ignore cycle))
+  (let* ((space (%nr-space facts)) (n (%nr-nodes facts)) (indices (%nr-indices facts))
+         (address (reference-address (%space-model space) start))
+         (charged (%align-up (object-size (%space-model space) start) (%nr-quantum facts))))
+    (multiple-value-bind (first end) (%nr-span facts address charged)
+      (loop for row from first below end do
+        (unless (plusp (aref indices (+ (* 2 n) row))) (%runtime-reject :fatal-invariant))
+        (when (zerop (decf (aref indices (+ (* 2 n) row))))
+          (fill (aref (%nr-planes facts) 0) 0 :start (* row n) :end (* (1+ row) n))
+          (setf (sbit (aref (%nr-planes facts) 1) row) 0))))) (values))
+
 (defmethod finish-space :before ((space claimore-nursery-space) cycle)
   ;; Deaths are frozen in the closed commit. Sizes remain available before the
   ;; primary clears authoritative starts/retires the actual representations.
-  (let* ((facts (%nursery-relations space)) (n (%nr-nodes facts)) (indices (%nr-indices facts)))
-    (dotimes (i (%cycle-death-count cycle))
-      (when (eq space (aref (%cycle-death-spaces cycle) i))
-        (let* ((start (aref (%cycle-death-starts cycle) i))
-               (address (reference-address (%space-model space) start))
-               (charged (%align-up (object-size (%space-model space) start) (%nr-quantum facts))))
-          (multiple-value-bind (first end) (%nr-span facts address charged)
-            (loop for row from first below end do
-              (unless (plusp (aref indices (+ (* 2 n) row))) (%runtime-reject :fatal-invariant))
-              (when (zerop (decf (aref indices (+ (* 2 n) row))))
-                (fill (aref (%nr-planes facts) 0) 0 :start (* row n) :end (* (1+ row) n))
-                (setf (sbit (aref (%nr-planes facts) 1) row) 0)))))))) (values))
+  (dotimes (i (%cycle-death-count cycle))
+    (when (eq space (aref (%cycle-death-spaces cycle) i))
+      (loop for owner across (%nursery-metadata-owners space) do
+        (retire-nursery-object owner cycle (aref (%cycle-death-starts cycle) i))))) (values))
+
+(defun %require-nursery-metadata-rebuild (space cycle incoming)
+  (unless (and (typep space 'claimore-nursery-space) (typep cycle 'sequential-cycle)
+               (eq (%space-configuration space) (%cycle-configuration cycle))
+               (eq cycle (%plan-cycle (%cycle-plan cycle)))
+               (eq (%plan-state (%cycle-plan cycle)) :collecting)
+               (%cycle-commit-started-p cycle) (%cycle-coverage cycle)
+               (find space (%cycle-spaces cycle) :test #'eq)
+               (eq space (nursery-incoming-space incoming))
+               ;; The plan owns admission of outside publishers. Metadata
+               ;; refresh must not independently demand a whole-image drain.
+               (not (%allocator-last-valid-p (%space-allocator space))))
+    (%runtime-reject :invalid-nursery-metadata-rebuild)) (values))
+
+(defmethod rebuild-nursery-metadata :around ((owner nursery-metadata-owner) cycle incoming)
+  (%require-nursery-metadata-rebuild (nursery-metadata-space owner) cycle incoming)
+  (when (%nr-rebuild-cycle owner) (%runtime-reject :invalid-nursery-metadata-rebuild))
+  (setf (%nr-rebuild-cycle owner) cycle)
+  ;; Only normal completion settles this owner's receipt, including optional
+  ;; line owners. An outer collector retains any original nonlocal exit.
+  (multiple-value-prog1 (call-next-method) (setf (%nr-rebuild-cycle owner) nil)))
+(defmethod rebuild-nursery-metadata ((space claimore-nursery-space) cycle incoming)
+  (%require-nursery-metadata-rebuild space cycle incoming)
+  (loop for owner across (%nursery-metadata-owners space) do
+    (rebuild-nursery-metadata owner cycle incoming)) (values))
+
+(defun %nr-rebuild-start (facts address)
+  (let* ((space (%nr-space facts)) (model (%space-model space))
+         (start (reference-from-start model space address))
+         (charged (%align-up (object-size model start) (%nr-quantum facts)))
+         (row (%nr-add-span facts address charged)))
+    (setf (%nr-scan-row facts) row)
+    (unwind-protect (map-reference-locations model start (%nr-visitor facts))
+      (setf (%nr-scan-row facts) -1))) (values))
+
+(defmethod rebuild-nursery-metadata ((facts nursery-relations) cycle incoming)
+  ;; Forget old physical coordinates, including empty rows, span unions and
+  ;; external pin insertions. Unknown is a conservative veto until BOTH exact
+  ;; scans return; an original ERROR/THROW never certifies a completed rebuild.
+  (let ((n (%nr-nodes facts)) (planes (%nr-planes facts)) (indices (%nr-indices facts)))
+    (dotimes (i 7) (fill (aref planes i) (if (= i 2) 1 0) :end (if (zerop i) (* n n) n)))
+    (fill indices 0 :end (* 4 n))
+    (dotimes (row n)
+      (setf (aref indices row) row (aref (%nr-representatives facts) row) row))
+    (metadata-map-present (%space-object-start-map (%nr-space facts))
+                          (%space-range (%nr-space facts)) (%nr-rebuild-visitor facts))
+    (multiple-value-bind (status reason)
+        (map-nursery-incoming-locations incoming (%nr-incoming-visitor facts))
+      (unless (and (eq status :complete) (null reason)) (error (%nr-refusal (%nr-rule facts)))))
+    (fill (aref planes 2) 0 :end n)) (values))
 
 (defun %query-nursery-relations (facts root-pins pass-limit &key (observed-external-p t))
   "Query real nursery facts into reused scratch under caller-owned exclusion.
@@ -243,6 +368,9 @@ reconciliation. Only a binding with complete protected exact incoming coverage
 may omit observed external pins. This does not erase their stored facts.
 Result scratch cannot survive another query or facts mutation."
   (let* ((n (%nr-nodes facts)) (planes (%nr-planes facts)) (indices (%nr-indices facts)))
+    (when (loop for owner across (%nursery-metadata-owners (%nr-space facts))
+                thereis (%nr-rebuild-cycle owner))
+      (return-from %query-nursery-relations (values nil 0 nil 0 :metadata-busy)))
     (unless (and (typep root-pins 'simple-bit-vector) (>= (length root-pins) n)
                  (typep pass-limit 'fixnum) (<= 0 pass-limit (floor most-positive-fixnum (* n n))))
       (return-from %query-nursery-relations (values nil 0 nil 0 :invalid-query)))

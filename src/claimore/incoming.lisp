@@ -30,6 +30,9 @@
    (refusal :initform (make-condition 'runtime-rejection :reason :invalid-reference-value)
             :reader %ni-refusal)))
 
+(defmethod nursery-incoming-space ((directory nursery-incoming-directory))
+  (%ni-space directory))
+
 (defun make-nursery-incoming-directory (&key space capacity movement-capacity (probe-bound 32))
   "Retain exact outside strong/weak/pair locations before store exposure.
 Install this component as a movement participant of the same image plan.

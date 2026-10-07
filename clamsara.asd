@@ -145,6 +145,16 @@
              (unless (uiop:symbol-call :clamsara.claimore.incoming.test :run-incoming-tests)
                (error "Claimore incoming leases failed"))))
 
+(asdf:defsystem :clamsara/claimore/rebuild/test
+  :version "0.1.0"
+  :description "Protected physical metadata refresh and optional line-owner composition."
+  :depends-on (:clamsara/claimore/incoming/test)
+  :components ((:file "test/claimore/rebuild"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (unless (uiop:symbol-call :clamsara.claimore.rebuild.test :run-rebuild-tests)
+               (error "Claimore metadata refresh failed"))))
+
 (asdf:defsystem :clamsara/claimore/mgc
   :version "0.1.0"
   :description "Actual descending nonmoving nursery MGC under covering-stop reference coordination."
@@ -291,6 +301,7 @@
                              (asdf:test-op :clamsara/claimore/peel/test)
                              (asdf:test-op :clamsara/claimore/relations/test)
                              (asdf:test-op :clamsara/claimore/incoming/test)
+                             (asdf:test-op :clamsara/claimore/rebuild/test)
                              (asdf:test-op :clamsara/claimore/mgc/test)
                              (asdf:test-op :clamsara/construction/test)
                              (asdf:test-op :clamsara/host/test)

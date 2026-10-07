@@ -127,6 +127,14 @@
    #:make-marksweep-space
    #:make-marksweep-plan
    #:make-nursery-relations
+   #:nursery-metadata-owner
+   #:nursery-metadata-space
+   #:nursery-metadata-compatible-p
+   #:prepare-nursery-allocation
+   #:finish-nursery-allocation
+   #:retire-nursery-object
+   #:rebuild-nursery-metadata
+   #:nursery-incoming-space
    #:make-claimore-nursery-space
    #:make-nursery-incoming-directory
    #:make-claimore-reference-plan

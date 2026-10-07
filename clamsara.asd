@@ -367,6 +367,7 @@
                              (asdf:test-op :clamsara/metadata/protocol/construction/test)
                              (asdf:test-op :clamsara/metadata/storage/test)
                              (asdf:test-op :clamsara/runtime/participants/test)
+                             (asdf:test-op :clamsara/runtime/owner-visitors/test)
                              (asdf:test-op :clamsara/runtime/unknown-exits/test)
                              (asdf:test-op :clamsara/runtime/root-identity/test)
                              (asdf:test-op :clamsara/runtime/staging-buffer/test)
@@ -539,6 +540,15 @@
              (unless (uiop:symbol-call :clamsara.runtime.unknown-exits.test
                                       :run-unknown-exit-tests)
                (error "Unknown cycle exit histories failed"))))
+
+(asdf:defsystem :clamsara/runtime/owner-visitors/test
+  :version "0.1.0"
+  :depends-on (:clamsara/runtime/checkpoint/test :clamsara/runtime/participants/test)
+  :components ((:file "test/runtime/owner-visitors"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (unless (uiop:symbol-call :clamsara.runtime.owner-visitors.test :run-owner-visitor-tests)
+               (error "Owner visitor histories failed"))))
 
 (asdf:defsystem :clamsara/runtime/root-identity/test
   :version "0.1.0"

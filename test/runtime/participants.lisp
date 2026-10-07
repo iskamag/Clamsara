@@ -299,14 +299,16 @@
              (clamsara::runtime-rejection () t))
            "Ordinary allocation was admitted under a retained stop")))
 
-(defclass order-probe-participant (movement-participant)
+(defclass order-probe-participant (movement-participant traversal-visitor)
   ((rows :initform nil :accessor order-rows)
    (sources-live-at-finish :initform :unset :accessor order-sources-live)))
 (defmethod prepare-movement-participant ((p order-probe-participant) cycle)
   (setf (order-rows p) nil
         (order-sources-live p) :unset)
-  (map-cycle-movements cycle (lambda (old new) (push (cons old new) (order-rows p))))
+  (map-cycle-movements cycle p)
   (values :ready nil))
+(defmethod visit-cycle-movement ((p order-probe-participant) old new)
+  (push (cons old new) (order-rows p)) (values))
 (defmethod cancel-movement-participant ((p order-probe-participant) cycle)
   (declare (ignore p cycle)) (values))
 (defmethod finish-movement-participant ((p order-probe-participant) cycle)

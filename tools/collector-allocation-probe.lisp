@@ -27,7 +27,8 @@
   (asdf:load-system :clamsara/runtime/space-selection/test :force t)
   (asdf:load-system :clamsara/runtime/unknown-exits/test :force t)
   (asdf:load-system :clamsara/runtime/root-identity/test :force t)
-  (asdf:load-system :clamsara/runtime/reference-identity/test :force t))
+  (asdf:load-system :clamsara/runtime/reference-identity/test :force t)
+  (asdf:load-system :clamsara/runtime/owner-visitors/test :force t))
 
 (asdf:load-system :clamsara/claimore/peel/test :force :all)
 (asdf:load-system :clamsara/claimore/relations/test :force t)
@@ -45,6 +46,8 @@
   (unless (and (integerp bytes) (plusp bytes))
     (error "Allocation profiler failed its positive control: ~S" bytes))
   (format t "~&ALLOCATION-PROBE positive-control=~D bytes~%" bytes))
+
+(clamsara.runtime.owner-visitors.test:run-owner-visitor-allocation-rounds)
 
 (dolist (kind '(:marksweep :immix :semispace))
   (let* ((clamsara.quality.generational::*generation-mature-kind* kind)

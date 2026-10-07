@@ -5,6 +5,7 @@
    #:traversal-visitor #:visit-root-snapshot #:visit-root-location
    #:visit-metadata-entry #:visit-reference-location #:visit-borrowed-reference-location
    #:visit-weak-descriptor #:visit-ephemeron-descriptor #:visit-discovered-object
+   #:visit-cycle-movement #:visit-cycle-death
    #:visit-nursery-incoming-location #:visit-indexed-nursery-incoming-location
    #:visit-finalizer-registration
    ;; Optional workload APIs share this package, including on reload.

@@ -209,12 +209,12 @@
 
 (defmethod map-cycle-movements ((cycle enumerating-cycle) function)
   (dolist (pair (enum-movements cycle))
-    (funcall function (car pair) (cdr pair)))
+    (visit-cycle-movement function (car pair) (cdr pair)))
   (values))
 
 (defmethod map-cycle-deaths ((cycle enumerating-cycle) function)
   (dolist (pair (enum-deaths cycle))
-    (funcall function (car pair) (cdr pair)))
+    (visit-cycle-death function (car pair) (cdr pair)))
   (values))
 
 (defun %enumerating-cycle (world movements deaths)

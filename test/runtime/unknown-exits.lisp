@@ -75,7 +75,8 @@
   (declare (ignore range))
   (when (and *world* (typep (world-space *world*) 'clamsara::immix-space)
              (eq map (space-object-start-map (world-space *world*)))
-             (eq callback (clamsara::%immix-occupy-callback (world-space *world*))))
+             (typep callback 'clamsara::immix-occupy-visitor)
+             (eq (clamsara::%immix-visitor-space callback) (world-space *world*)))
     (fault :candidate-map)))
 
 (defun offer (owner)

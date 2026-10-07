@@ -358,12 +358,12 @@
 
 (defmethod map-cycle-movements ((cycle sequential-cycle) function)
   (dotimes (index (%cycle-movement-count cycle))
-    (funcall function (aref (%cycle-movement-old cycle) index)
+    (visit-cycle-movement function (aref (%cycle-movement-old cycle) index)
              (aref (%cycle-movement-new cycle) index)))
   (values))
 
 (defmethod map-cycle-deaths ((cycle sequential-cycle) function)
   (dotimes (index (%cycle-death-count cycle))
-    (funcall function (aref (%cycle-death-spaces cycle) index)
+    (visit-cycle-death function (aref (%cycle-death-spaces cycle) index)
              (aref (%cycle-death-starts cycle) index)))
   (values))

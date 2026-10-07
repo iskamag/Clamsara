@@ -29,6 +29,12 @@
   :components ((:file "src/models/word-model")
                (:file "src/models/word-checkpoint")))
 
+(asdf:defsystem :clamsara/staged-read
+  :version "0.1.0"
+  :description "Actual client-owned read borrows over retained staged payload."
+  :depends-on (:clamsara/host :clamsara/word-model)
+  :components ((:file "src/models/staged-read")))
+
 (asdf:defsystem :clamsara/protocol/test
   :version "0.1.0"
   :depends-on (:clamsara/protocol)
@@ -192,6 +198,20 @@
              (declare (ignore operation component))
              (unless (uiop:symbol-call :clamsara.claimore.ovc.test :run-ovc-tests)
                (error "Claimore OVC histories failed"))))
+
+(asdf:defsystem :clamsara/claimore/retained-view
+  :version "0.1.0"
+  :description "Retained immutable nursery source/payload/root view mechanism."
+  :depends-on (:clamsara/claimore/ovc :clamsara/staged-read)
+  :components ((:file "src/claimore/retained-view")))
+
+(asdf:defsystem :clamsara/claimore/retained-view/test
+  :depends-on (:clamsara/claimore/retained-view :clamsara/claimore/relations/test)
+  :components ((:file "test/claimore/retained-view"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (unless (uiop:symbol-call :clamsara.claimore.retained-view.test :run-retained-view-tests)
+               (error "Retained nursery view histories failed"))))
 
 (asdf:defsystem :clamsara
   :version "0.1.0"
@@ -368,6 +388,7 @@
                              (asdf:test-op :clamsara/claimore/ovc/test)
                              (asdf:test-op :clamsara/claimore/publication/test)
                              (asdf:test-op :clamsara/claimore/publication-cycle/test)
+                             (asdf:test-op :clamsara/claimore/retained-view/test)
                              (asdf:test-op :clamsara/construction/test)
                              (asdf:test-op :clamsara/host/test)
                              (asdf:test-op :clamsara/host/atomics/test)

@@ -239,6 +239,36 @@
    #:copy-object-to-staging
    #:object-staging-capacity
    #:make-object-staging-buffer
+   #:read-staged-object-byte
+   #:map-staged-object-bytes
+   #:visit-staged-object-byte
+   #:retained-nursery-view
+   #:retained-nursery-consumer
+   #:make-retained-nursery-view
+   #:retained-nursery-capture
+   #:retained-view-plan-mixin
+   #:retained-view-reference-plan
+   #:retained-view-sliding-plan
+   #:make-retained-nursery-capture
+   #:bind-retained-nursery-capture
+   #:retained-nursery-capture-view
+   #:select-retained-nursery-capture
+   #:capture-retained-nursery-view
+   #:acquire-retained-nursery-consumer
+   #:retained-nursery-consumer-valid-p
+   #:retire-retained-nursery-consumer
+   #:adopt-retained-nursery-view
+   #:release-retained-nursery-view
+   #:retained-view-normalize-reference
+   #:retained-view-object-info
+   #:retained-view-map-roots
+   #:retained-view-map-fields
+   #:retained-view-read-byte
+   #:retained-view-map-bytes
+   #:visit-retained-root-value
+   #:visit-retained-reference-value
+   #:visit-retained-weak-value
+   #:visit-retained-ephemeron-values
    #:object-staging-address
    #:staging-buffer-error
    #:staging-buffer-error-reason

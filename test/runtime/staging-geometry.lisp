@@ -147,8 +147,16 @@
             (dotimes (i 8) (b::released model (aref copies i)))))
         (check-equal (list 8 8 maximum)
                      (multiple-value-list (object-staging-capacity model)) "Reused stage pool")
-        (checkpoint-geometry world source)
-        (reject-malformed-backing world source)
+        (let ((generations (map 'simple-vector (lambda (stage) (a::generation model stage)) pool)))
+          (checkpoint-geometry world source)
+          (reject-malformed-backing world source)
+          (dotimes (i size)
+            (check (= (mod i 256) (d::byte-at model source i)) "Checkpoint reset installed payload bytes"))
+          (map-reference-locations model source
+            (lambda (id location) (declare (ignore id))
+              (check (eq :installed (load-reference model location)) "Checkpoint reset the installed word plane")))
+          (loop for stage across pool for generation across generations do
+            (check (= generation (a::generation model stage)) "Checkpoint reset historical stage generation")))
         (when allocation-profile-p (profile-geometry world abi algorithm external))
         (format t "~&STAGING-GEOMETRY ~S/~S/~S/~S ceiling=~D source=~D private-payload=~D B~%"
                 abi starts algorithm external maximum size

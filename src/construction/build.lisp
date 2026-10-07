@@ -37,7 +37,7 @@
                        (:resource
                         (configuration-clients
                          (construction-configuration construction)))
-                       (:layout (first (%transaction-entry-payload entry)))))
+                       ((:layout :object-model) (first (%transaction-entry-payload entry)))))
                  (eq :none (%transaction-entry-authority entry)))
       (%reject :invalid-construction-abort-handoff))
     ;; Presence, rather than CAPABILITY's truth value, records ownership.
@@ -56,6 +56,12 @@
   ;; A failure-atomic body or exception class alone does not establish this.
   ;; Stateful providers' registered authority survives the complete GF,
   ;; including exits from :AROUND/:AFTER methods and malformed return values.
+  ;; Binding's nested public constructor cannot provide absence evidence on a
+  ;; never-returned call. No registered cap means unresolved, not abandoned.
+  (when (and (eq :object-model (%transaction-entry-kind entry))
+             (eq :calling (%transaction-entry-phase entry))
+             (eq :none (%transaction-entry-authority entry)))
+    (setf (%transaction-entry-authority entry) :unresolved))
   (when (eq :calling (%transaction-entry-phase entry))
     (setf (%transaction-entry-phase entry)
           (ecase (%transaction-entry-authority entry)
@@ -202,7 +208,23 @@
                (first payload)
                (ecase (%transaction-entry-authority entry)
                  (:abort (%transaction-entry-abort-capability entry))
-                 (:final (second payload)))))))
+                 (:final (second payload))))))
+           (:object-model
+            (let ((payload (%transaction-entry-payload entry)))
+              (let ((result
+                      (multiple-value-list
+                       (release-object-model-binding
+                        (first payload)
+                        (ecase (%transaction-entry-authority entry)
+                          (:abort (%transaction-entry-abort-capability entry))
+                          (:final (second payload)))
+                        configuration))))
+                (when (eq :retained (first result))
+                  (%reject :object-model-binding-release-retained)))
+              ;; Only the normal complete owner operation ACKs release. Drop
+              ;; builder-owned receipt/inventory aliases after that boundary.
+              (setf (second payload) nil (third payload) nil
+                    (%transaction-entry-abort-capability entry) nil))))
          (setf (%transaction-entry-released-p entry) t
                (%transaction-entry-phase entry) :released))
     (unless (%transaction-entry-released-p entry)
@@ -361,7 +383,7 @@ space/model-consuming group before any component initialization occurs."
 
 (defun %bind-configuration-object-model
     (nodes offered-model configuration construction)
-  (declare (ignore construction))
+  (%require-acquisition-entry construction)
   (let ((bindings
           (loop for node across nodes
                 when (%component-node-space-p node)
@@ -387,20 +409,41 @@ space/model-consuming group before any component initialization occurs."
                                  (eq (second description) map))
                       (%reject :object-start-binding-mismatch (list path)))
                     binding))))
-    (let ((bound
-            (handler-case
-                (bind-object-model offered-model
-                                   (%configuration-layout configuration)
-                                   (coerce bindings 'simple-vector))
-              (error (condition)
-                (%reject :bind-object-model-signaled
-                         (list '(:clients :object-model :bind)) condition)))))
-      (unless bound
-        (%reject :nil-bound-object-model
-                 (list '(:clients :object-model :bind))))
-      (setf (%configuration-object-model configuration) bound
-            (%configuration-object-model-bound-p configuration) t)
-      bound)))
+    (let* ((path '(:clients :object-model :bind))
+           (starts (coerce bindings 'simple-vector))
+           (payload (list offered-model nil nil))
+           (entry nil)
+           (receiver
+             (lambda (&optional (bound nil bound-p) (capability nil capability-p)
+                                (extra nil extra-p) &rest overflow)
+               (declare (ignore extra))
+               (setf (second payload) capability (third payload) bound
+                     (%transaction-entry-returned-count entry)
+                     (cond (extra-p (+ 3 (length overflow)))
+                           (capability-p 2) (bound-p 1) (t 0)))
+               (%check-acquisition-return entry (and capability-p (not extra-p))
+                                          path :wrong-object-model-binding-values)
+               (setf (%transaction-entry-authority entry) :final
+                     (%transaction-entry-phase entry) :owned
+                     (%transaction-entry-abort-capability entry) nil)
+               (unless bound (%reject :nil-bound-object-model (list path)))
+               (unless (eq (%configuration-layout configuration)
+                           (handler-case (bound-object-model-layout bound)
+                             (error (condition)
+                               (%reject :bound-object-model-layout-signaled (list path) condition))))
+                 (%reject :bound-object-model-layout-mismatch (list path)))
+               (setf (%configuration-object-model configuration) bound
+                     (%configuration-object-model-bound-p configuration) t)
+               bound)))
+      (setf entry (%record-transaction construction :object-model :bound-object-model payload))
+      (%begin-acquisition construction entry)
+      (unwind-protect
+           (multiple-value-call receiver
+             (handler-case
+                 (bind-object-model-for-construction
+                  offered-model (%configuration-layout configuration) starts construction)
+               (error (condition) (%reject :bind-object-model-signaled (list path) condition))))
+        (%end-acquisition construction entry)))))
 
 (defun %admit-continuing-cohorts (groups coordinator construction)
   (dolist (group groups)
@@ -660,13 +703,39 @@ backing it.  Component/client/host objects are registered by their owners."
 
 (defun %register-bound-model-storage (construction bound-model)
   (handler-case
+      (progn
       (map-construction-auxiliary-storage
        bound-model
        (lambda (object)
          (%register-configuration-auxiliary construction object)))
+      ;; Opaque capabilities name their own retained storage through the same
+      ;; ownership mapper. The builder never decodes a model receipt.
+      (let* ((entry (find :object-model (%context-transaction-log construction)
+                          :key #'%transaction-entry-kind :test #'eq))
+             (payload (and entry (%transaction-entry-payload entry))))
+        (when payload
+          (map-construction-auxiliary-storage
+           (second payload)
+           (lambda (object) (%register-configuration-auxiliary construction object))))))
     (error (condition)
       (%reject :bound-model-auxiliary-registration-failed nil condition)))
   (values))
+
+(defmethod release-object-model-binding :around
+    (offer capability (configuration %configuration))
+  (let* ((construction (%configuration-construction configuration))
+         (entry (find :object-model (%context-transaction-log construction)
+                      :key #'%transaction-entry-kind :test #'eq))
+         (payload (and entry (%transaction-entry-payload entry))))
+    (unless (and entry (eq :releasing (%transaction-entry-phase entry))
+                 (eq offer (first payload))
+                 (eq capability
+                     (ecase (%transaction-entry-authority entry)
+                       (:abort (%transaction-entry-abort-capability entry))
+                       (:final (second payload))))
+                 (member (%context-state construction) '(:unwinding :closing) :test #'eq))
+      (%reject :object-model-binding-release-outside-lifecycle))
+    (call-next-method)))
 
 (defun %validate-final-resource-state (state target-maximum)
   (let ((description (%resource-state-description state)))

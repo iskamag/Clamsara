@@ -154,15 +154,40 @@ nonlocal exit follows CL transfer semantics and violates the nonfailing contract
 (defgeneric register-construction-acquisition-abort
     (construction provider kind identity capability)
   (:documentation "Record the current cold acquisition's abort authority before
-externally retained effects. KIND is :RESOURCE or :LAYOUT; resource ID is the
-declared opaque EQL identity, layout ID is :MANAGED-LAYOUT. PROVIDER must be the
-exact selected resource/address owner. Register once during the complete
+externally retained effects. KIND is :RESOURCE, :LAYOUT or :OBJECT-MODEL;
+resource ID is the declared opaque EQL identity, layout ID is :MANAGED-LAYOUT,
+and model ID is :BOUND-OBJECT-MODEL. PROVIDER must be the exact selected owner.
+Register once during the complete
 provider invocation. NIL is a legal opaque capability. Abort authority remains
 usable through all method qualifiers and result capture until the builder's
 final authority commit. The returned release
 capability may differ; the builder retains it before validation and thereafter
 uses only final release authority. The existing owner release operation also
 aborts its partial acquisition."))
+
+(defgeneric bind-object-model-for-construction
+    (offer layout object-start-bindings construction)
+  (:documentation "Return exactly bound-model, final-release-capability. Stateful
+owners register abort authority before retained effects. The default preserves
+the complete legacy BIND-OBJECT-MODEL operation under its private, failure-atomic
+whole-handoff contract; opaque final capabilities may be NIL or differ from
+abort capabilities. Neither primary completion nor a returned prefix ACKs the
+complete operation."))
+(defmethod bind-object-model-for-construction
+    ((offer t) layout bindings construction)
+  (declare (ignore construction))
+  (let ((model (bind-object-model offer layout bindings)))
+    (values model (%make-legacy-object-model-binding offer model))))
+(defgeneric release-object-model-binding (offer capability configuration)
+  (:documentation "Release exact binding acquisition authority after consumer
+deactivation, independently of published shutdown. Normal full-GF return is
+ACK; refuse held or unknown ownership by signaling, never normal :RETAINED.
+The default is only the private legacy no-external-state profile. Stateful or
+bulk-owning bindings must supply their owner release operation. Unknown exits
+retain capability, original backing and older construction dependencies."))
+(defmethod release-object-model-binding ((offer t) capability configuration)
+  (declare (ignore offer capability configuration))
+  (error 'construction-rejected :reason :unsupported-object-model-binding-release))
 
 ;;; Normative managed-layout protocol.  Offers, installed layouts and release
 ;;; capabilities remain opaque to this declaration layer.

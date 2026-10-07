@@ -166,6 +166,9 @@
   (push '(:bind :model) *ct-log*)
   (make-instance '%ct-bound-model :layout layout :bindings (copy-seq bindings)))
 
+(defmethod bound-object-model-layout ((model %ct-bound-model))
+  (slot-value model 'layout))
+
 (defun %register-installed-layout-auxiliary (construction layout identity)
   (%register-resource-auxiliary construction identity layout)
   (%register-resource-auxiliary construction identity (%ct-solution layout))

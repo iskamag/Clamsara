@@ -13,7 +13,9 @@
 (asdf:defsystem :clamsara/construction/protocol
   :version "0.1.0"
   :depends-on (:clamsara/protocol)
-  :components ((:file "src/construction/protocol")))
+  :serial t
+  :components ((:file "src/construction/protocol")
+               (:file "src/construction/object-model-binding")))
 
 (asdf:defsystem :clamsara/staging-buffer
   :version "0.1.0"
@@ -406,6 +408,7 @@
                              (asdf:test-op :clamsara/construction/test)
                              (asdf:test-op :clamsara/construction/acquisition/test)
                              (asdf:test-op :clamsara/construction/host-acquisition/test)
+                             (asdf:test-op :clamsara/construction/model-binding/test)
                              (asdf:test-op :clamsara/runtime/completed-backing/test)
                              (asdf:test-op :clamsara/host/test)
                              (asdf:test-op :clamsara/host/atomics/test)
@@ -1086,3 +1089,13 @@
   :perform (asdf:test-op (operation component)
              (declare (ignore operation component))
              (uiop:symbol-call :clamsara.construction.host-acquisition.test :run-host-acquisition-tests)))
+
+(asdf:defsystem :clamsara/construction/model-binding/test
+  :depends-on (:clamsara/quality/support :clamsara/word-model)
+  :serial t
+  :components ((:file "test/construction/model-binding")
+               (:file "test/construction/model-binding-tuples"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (uiop:symbol-call :clamsara.construction.model-binding.test :run-model-binding-tests)
+             (uiop:symbol-call :clamsara.construction.model-binding-tuples.test :run-model-binding-tuple-tests)))

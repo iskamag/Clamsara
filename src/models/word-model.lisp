@@ -71,6 +71,14 @@
    (stages :initarg :stages :reader stages)
    (free-stages :initform nil :accessor free-stages)))
 
+(defmethod bind-object-model-for-construction
+    ((offer word-object-model) layout bindings construction)
+  (clamsara::%bind-private-object-model offer layout bindings construction))
+(defmethod initialize-instance :around ((model bound-word-object-model) &rest initargs)
+  (declare (ignore initargs))
+  (clamsara::%capture-private-object-model model)
+  (call-next-method))
+
 (defun require-bound-model (model)
   (unless (model-layout model) (reject :retired-object-model))
   model)
@@ -97,9 +105,12 @@
 
 (defmethod release-bound-object-model ((model bound-word-object-model) configuration)
   (declare (ignore configuration))
+  (clamsara::%retire-object-model-backing model))
+
+(defmethod clamsara::%retire-object-model-backing ((model bound-word-object-model))
   (when (model-layout model)
     (unless (object-model-leases-idle-p model)
-      (return-from release-bound-object-model (values :retained :object-model-leases-held)))
+      (return-from clamsara::%retire-object-model-backing (values :retained :object-model-leases-held)))
     ;; Zero claims proved before the binding marker changes. Administrative
     ;; release operations remain usable while a live claim keeps this non-NIL.
     (setf (slot-value model 'layout) nil))
@@ -208,6 +219,7 @@ Maximum object-size admission remains MAX-OBJECT-BYTES in either profile."
                  maximize (- (route-limit route) (route-base route))))))
 
 (defmethod bind-object-model ((offer word-object-model) layout bindings)
+  (clamsara::%with-private-object-model-preparation (offer layout bindings)
   (when (typep offer 'bound-word-object-model) (reject :already-bound))
   (let ((found nil) (seen (make-hash-table :test #'eq)) (base nil) (limit 0))
     (map-managed-layout-ranges
@@ -233,7 +245,9 @@ Maximum object-size admission remains MAX-OBJECT-BYTES in either profile."
            (original (coerce (reverse (kinds offer)) 'simple-vector))
            (snapshots (map 'simple-vector #'snapshot-kind original))
            (aliases (make-array (* 2 (length original))))
-           (model (make-instance
+           (model (progn
+                   (clamsara::%begin-private-object-model-constructor)
+                   (make-instance
                    'bound-word-object-model :kind-capacity (kind-capacity offer)
                    :location-capacity (location-capacity offer) :handle-capacity (handle-capacity offer)
                    :stage-capacity (stage-capacity offer) :maximum (maximum offer)
@@ -250,7 +264,8 @@ Maximum object-size admission remains MAX-OBJECT-BYTES in either profile."
                    :future-stages (make-array cells :initial-element nil)
                    :locations (make-array (location-capacity offer))
                    :handles (make-array (handle-capacity offer))
-                   :stages (make-array (stage-capacity offer)))))
+                   :stages (make-array (stage-capacity offer))))))
+      (clamsara::%acknowledge-private-object-model-constructor model)
       (setf (kinds model) snapshots)
       (dotimes (i (length original))
         (setf (aref aliases (* 2 i)) (aref original i)
@@ -266,7 +281,7 @@ Maximum object-size admission remains MAX-OBJECT-BYTES in either profile."
                             :bytes (make-array budget :element-type '(unsigned-byte 8) :initial-element 0)
                             :words (make-array (/ budget 8) :initial-element nil)))
           (setf (free-stages model) (aref (stages model) i))))
-      model)))
+      (clamsara::%finish-private-object-model model)))))
 (defmethod bound-object-model-layout ((model bound-word-object-model))
   (require-bound-model model) (model-layout model))
 (defmethod valid-reference-p ((model word-object-model) value)

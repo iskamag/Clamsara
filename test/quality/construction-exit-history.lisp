@@ -23,6 +23,14 @@
     ((client clamsara::simulator-address-space) release)
   (declare (ignore client release))
   (when *watch* (push (list :layout :managed-layout) *events*)))
+(defmethod release-object-model-binding :before
+    (offer capability configuration)
+  (declare (ignore offer capability))
+  (when (and *watch*
+             (eq configuration
+                 (clamsara::construction-configuration
+                  (observed-construction *construction-observation*))))
+    (push (list :object-model :bound-object-model) *events*)))
 
 ;; Ordinary extension components: no published-state writes or private model
 ;; modifications. The model-consumer marker schedules initialization after BIND.

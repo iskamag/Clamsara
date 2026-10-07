@@ -27,6 +27,12 @@ the physical release rechecks its actual owner pools after deactivation."))
   (declare (ignore model configuration))
   (values :retained :unsupported-object-model-retirement))
 
+;;; One physical owner operation, shared by published and failed-private
+;;; lifecycles. Callers must retain the original backing through whole-GF ACK.
+(defgeneric %retire-object-model-backing (model))
+(defmethod %retire-object-model-backing ((model t))
+  (declare (ignore model)) (values :retained :unsupported-object-model-retirement))
+
 ;;; References, representations, and construction-time object descriptions.
 (defgeneric make-object-start-binding (model space metadata))
 (defgeneric describe-object-start-binding (model binding))

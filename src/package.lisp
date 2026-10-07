@@ -303,6 +303,8 @@
    #:describe-metadata-field-offer
    #:describe-object-kind
    #:describe-object-start-binding
+   #:bind-object-model-for-construction
+   #:release-object-model-binding
    #:describe-reference-location
    #:reference-value-valid-p
    #:describe-placement-request

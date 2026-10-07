@@ -41,6 +41,11 @@
   (declare (ignore client release))
   (when *observation*
     (push (list :layout :managed-layout) (observation-events *observation*))))
+(defmethod release-object-model-binding :before ((offer row-offer) capability configuration)
+  (declare (ignore offer capability configuration))
+  (when *observation*
+    (push (list :object-model :bound-object-model)
+          (observation-events *observation*))))
 
 (defstruct (row-world (:include quality-world) (:constructor %make-row-world)
                       (:conc-name row-))

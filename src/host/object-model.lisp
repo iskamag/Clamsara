@@ -269,6 +269,14 @@ actual admitted element count; no per-object layout vector is made."
 
 (defclass host-bound-object-model (host-object-model) ())
 
+(defmethod bind-object-model-for-construction
+    ((offer host-object-model) layout bindings construction)
+  (%bind-private-object-model offer layout bindings construction))
+(defmethod initialize-instance :around ((model host-bound-object-model) &rest initargs)
+  (declare (ignore initargs))
+  (%capture-private-object-model model)
+  (call-next-method))
+
 (defmethod bind-object-model :before ((model host-bound-object-model) layout bindings)
   (declare (ignore layout bindings))
   (error "A bound object-model owner cannot be rebound"))
@@ -302,11 +310,14 @@ actual admitted element count; no per-object layout vector is made."
 
 (defmethod release-bound-object-model ((model host-bound-object-model) configuration)
   (declare (ignore configuration))
+  (%retire-object-model-backing model))
+
+(defmethod %retire-object-model-backing ((model host-bound-object-model))
   ;; Preflight every actual pool before revoking access or detaching any field.
   ;; Historical generations and installed receipts are not active leases.
   (when (host-model-bound-p model)
     (unless (%host-object-model-leases-idle-p model)
-      (return-from release-bound-object-model (values :retained :object-model-leases-held)))
+      (return-from %retire-object-model-backing (values :retained :object-model-leases-held)))
     (setf (slot-value model 'bound-p) nil))
   ;; The manifest still owns every original backing until the whole GF ACK.
   ;; A retry after an unknown qualifier/store exit finishes these same clears.
@@ -865,6 +876,7 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
 
 (defmethod bind-object-model
     ((model host-object-model) layout object-start-bindings)
+  (%with-private-object-model-preparation (model layout object-start-bindings)
   (%host-model model)
   (let ((installed-class (find-class 'simulator-installed-layout nil)))
     (unless (and installed-class (typep layout installed-class))
@@ -978,7 +990,9 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
              (kind-count (host-model-kind-count model))
              (kinds (make-array kind-count))
              (bound
-               (make-instance 'host-bound-object-model
+               (progn
+                 (%begin-private-object-model-constructor)
+                 (make-instance 'host-bound-object-model
                  :profile (host-model-profile model)
                  :capacity (host-model-capacity model)
                  :max-object-bytes (host-model-max-object-bytes model)
@@ -1009,7 +1023,8 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
                  :locations locations :handles handles :stages stages
                  :stage-receipts (make-array total-cells :initial-element 0)
                  :future-stages (%host-make-unsigned-plane total-cells (length stages))
-                 :bound-p t)))
+                 :bound-p t))))
+        (%acknowledge-private-object-model-constructor bound)
         (replace kinds (host-model-kinds model) :end2 kind-count)
         (let ((routes (make-array (length parent-ranges)))
               (descriptor-offset 0) (arena-offset 0))
@@ -1068,7 +1083,7 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
           (let ((handle (%make-host-handle :model bound :pool-index index
                                          :free-next (host-model-free-handles bound))))
             (setf (aref handles index) handle (host-model-free-handles bound) handle)))
-        bound))))
+        (%finish-private-object-model bound))))))
 
 ;;; Dense descriptor/address helpers -----------------------------------------
 

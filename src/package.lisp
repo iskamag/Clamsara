@@ -135,10 +135,12 @@
    #:retire-nursery-object
    #:rebuild-nursery-metadata
    #:nursery-incoming-space
+   #:nursery-incoming-capacity
    #:make-claimore-nursery-space
    #:make-nursery-incoming-directory
    #:make-claimore-reference-plan
    #:map-nursery-incoming-locations
+   #:map-indexed-nursery-incoming-locations
    #:make-immix-space
    #:make-immix-plan
    #:make-generational-nursery-space

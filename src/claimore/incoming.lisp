@@ -32,6 +32,10 @@
 
 (defmethod nursery-incoming-space ((directory nursery-incoming-directory))
   (%ni-space directory))
+(defun nursery-incoming-capacity (directory)
+  "Return DIRECTORY's fixed reserved index-domain bound, not its live count.
+The bound is immutable after construction. Indexed reads may leave holes."
+  (%ni-capacity directory))
 
 (defun make-nursery-incoming-directory (&key space capacity movement-capacity (probe-bound 32))
   "Retain exact outside strong/weak/pair locations before store exposure.
@@ -251,35 +255,43 @@ supplies a DLG-R publication epoch, concurrent reader grace or heap stop."
         (unless source (%ni-fail directory :stale-source) (return-from %ni-read-location (values)))
         (case (%ni-phase directory)
           (:reading-locations (funcall (aref cursor 3) space source (%ni-cell directory 2 row) location))
+          (:reading-indexed-locations
+           (funcall (aref cursor 3) row space source (%ni-cell directory 2 row) location))
           (:reading-sources (funcall (aref cursor 3) space source))
           (:preparing (values))
           (otherwise (%runtime-reject :fatal-invariant)))))) (values))
-(defun %map-nursery-incoming (directory function sourcesp)
+(defun %map-nursery-incoming (directory function sourcesp &optional indexedp)
   ;; Caller owns a covering epoch. This guard serializes only directory scratch;
   ;; it is not a publisher seal, heap writer stop or concurrent reader lease.
-  (unless (eq (%ni-phase directory) :idle) (return-from %map-nursery-incoming (values :retained :directory-busy)))
-  (let ((cursor (%ni-cursor directory)) (model (%ni-model directory)))
-    (setf (%ni-phase directory) (if sourcesp :reading-sources :reading-locations)
-          (aref cursor 3) function (aref cursor 4) nil)
-    (when sourcesp (fill (%ni-seen directory) nil :end (* 2 (%ni-bucket-count directory))))
-    (unwind-protect
-      (progn
-        (dotimes (row (%ni-capacity directory))
-          (when (and (%ni-cell directory 0 row)
-                     (or (not sourcesp) (not (eq (%ni-cell directory 2 row) :strong))))
-            (when sourcesp
-              (multiple-value-bind (first complete)
-                  (%ni-seen-first-p directory (%ni-cell directory 0 row) (%ni-cell directory 1 row))
-                (unless complete (return-from %map-nursery-incoming (values :retained :incoming-probe-bound)))
-                (unless first (go next-row))))
-            (setf (aref cursor 2) row)
-            (unless (eq :present (call-with-reference-location model (%ni-cell directory 5 row)
-                                                              (aref (%ni-visitors directory) 3)))
-              (%ni-fail directory :stale-source))
-            (when (aref cursor 4) (return-from %map-nursery-incoming (values :retained (aref cursor 4)))))
-          next-row)
-        (values :complete nil))
-      (fill cursor nil) (setf (%ni-phase directory) :idle))))
+  (let ((prior-phase (%ni-phase directory)))
+    (unless (or (eq prior-phase :idle) (eq prior-phase :ready))
+      (return-from %map-nursery-incoming (values :retained :directory-busy)))
+    (let ((cursor (%ni-cursor directory)) (model (%ni-model directory)))
+      (setf (%ni-phase directory) (cond (sourcesp :reading-sources)
+                                      (indexedp :reading-indexed-locations)
+                                      (t :reading-locations))
+            (aref cursor 3) function (aref cursor 4) nil)
+      (when sourcesp (fill (%ni-seen directory) nil :end (* 2 (%ni-bucket-count directory))))
+      (unwind-protect
+        (progn
+          (dotimes (row (%ni-capacity directory))
+            (when (and (%ni-cell directory 0 row)
+                       (or (not sourcesp) (not (eq (%ni-cell directory 2 row) :strong))))
+              (when sourcesp
+                (multiple-value-bind (first complete)
+                    (%ni-seen-first-p directory (%ni-cell directory 0 row) (%ni-cell directory 1 row))
+                  (unless complete (return-from %map-nursery-incoming (values :retained :incoming-probe-bound)))
+                  (unless first (go next-row))))
+              (setf (aref cursor 2) row)
+              (unless (eq :present (call-with-reference-location model (%ni-cell directory 5 row)
+                                                                (aref (%ni-visitors directory) 3)))
+                (%ni-fail directory :stale-source))
+              (when (aref cursor 4) (return-from %map-nursery-incoming (values :retained (aref cursor 4)))))
+            next-row)
+          (values :complete nil))
+        ;; A read owns only scratch and each callback-scoped borrow. It cannot
+        ;; cancel a prepared movement owner, even on ERROR/THROW or stale input.
+        (fill cursor nil) (setf (%ni-phase directory) prior-phase)))))
 (defun map-nursery-incoming-locations (directory function)
   "Under covering source/field protection call FUNCTION(space, source, kind,
 fresh-location) once per strong/weak/pair lease. A pair may resolve either half;
@@ -287,6 +299,18 @@ use CALL-WITH-EPHEMERON-COMPANION under pair protection. Neither source nor loca
 may outlive its epoch. Return :COMPLETE/NIL or :RETAINED/reason, never omit stale
 coverage silently. The caller, not this directory, provides concurrent admission."
   (%map-nursery-incoming directory function nil))
+(defun map-indexed-nursery-incoming-locations (directory function)
+  "Under covering source/field protection call FUNCTION(index, space, source,
+kind, fresh-location) once per live strong/weak/pair lease. INDEX is in
+[0, NURSERY-INCOMING-CAPACITY); holes are allowed. The same index names the same
+descriptor only while the caller excludes publication, movement and row reuse.
+It grants neither a retained location nor a checkpoint/publication epoch.
+Use CALL-WITH-EPHEMERON-COMPANION for the other protected pair half. Neither
+source nor location may outlive its epoch. Return :COMPLETE/NIL or
+:RETAINED/reason. Reads from an actually prepared directory preserve its :READY
+ownership on normal return, known refusal and nonlocal exit. The outer movement
+owner must cancel or commit its prepared state, and retain unknown failure."
+  (%map-nursery-incoming directory function nil t))
 (defun %map-nursery-incoming-conditional-sources (directory function)
   (%map-nursery-incoming directory function t))
 

@@ -145,6 +145,16 @@
              (unless (uiop:symbol-call :clamsara.claimore.incoming.test :run-incoming-tests)
                (error "Claimore incoming leases failed"))))
 
+(asdf:defsystem :clamsara/claimore/incoming-indexed/test
+  :version "0.1.0"
+  :description "Fixed indexed reborrowing under real incoming movement ownership."
+  :depends-on (:clamsara/claimore/incoming/test)
+  :components ((:file "test/claimore/incoming-indexed"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (unless (uiop:symbol-call :clamsara.claimore.incoming-indexed.test :run-indexed-incoming-tests)
+               (error "Claimore indexed incoming leases failed"))))
+
 (asdf:defsystem :clamsara/claimore/rebuild/test
   :version "0.1.0"
   :description "Protected physical metadata refresh and optional line-owner composition."

@@ -21,7 +21,12 @@
   ((slide :initarg :slide :reader %plan-slide)))
 (defun %make-nursery-slide (space incoming roots)
   (let ((s (make-instance 'nursery-slide :space space :incoming incoming :roots roots)))
-    (unless (<= (%slide-entries s) (floor (- most-positive-fixnum 16) 8))
+    (unless (and (<= (%slide-entries s) (floor (- most-positive-fixnum 16) 8))
+                 ;; The separately provisioned payload contributes to the
+                 ;; stopped-path counter too. Each owner fitting alone does
+                 ;; not prove that their sum is a nonallocating fixnum.
+                 (<= (* 8 (%slide-entries s))
+                     (- most-positive-fixnum (%space-extent space))))
       (%runtime-reject :invalid-ovc-binding)) s))
 (defun %slide-n (s) (/ (%space-extent (%slide-space s)) (%space-packing-quantum (%slide-space s))))
 (defun %slide-c (s) (nursery-incoming-capacity (%slide-incoming s)))

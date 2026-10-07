@@ -232,6 +232,16 @@
              (unless (uiop:symbol-call :clamsara.runtime.staging-destinations.test :run-staging-destination-tests)
                (error "Staged destination preparation failed"))))
 
+(asdf:defsystem :clamsara/runtime/staged-borrow/test
+  :version "0.1.0"
+  :description "Bounded scalar staged access under real mapper-owned borrows."
+  :depends-on (:clamsara/quality/support :clamsara/word-model)
+  :components ((:file "test/runtime/staged-borrow"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (unless (uiop:symbol-call :clamsara.runtime.staged-borrow.test :run-staged-borrow-tests)
+               (error "Staged scalar borrow histories failed"))))
+
 (asdf:defsystem :clamsara/runtime/test
   :version "0.1.0"
   :depends-on (:clamsara/runtime)
@@ -347,6 +357,7 @@
                              (asdf:test-op :clamsara/runtime/staging-buffer/test)
                              (asdf:test-op :clamsara/runtime/staging-admission/test)
                              (asdf:test-op :clamsara/runtime/staging-checkpoint/test)
+                             (asdf:test-op :clamsara/runtime/staged-borrow/test)
                              (asdf:test-op :clamsara/runtime/reference-identity/test)
                              (asdf:test-op :clamsara/word-model/test)
                              (asdf:test-op :clamsara/runtime/location-identity/test)

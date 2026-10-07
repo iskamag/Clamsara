@@ -380,7 +380,14 @@ Maximum object-size admission remains MAX-OBJECT-BYTES in either profile."
   (unless (and (word-location-p location) (eq model (word-location-owner location))
                (word-location-active-p location)) (reject :location-not-borrowed))
   (let ((stage (word-location-stage location)))
-    (unless (if stage (and (check-stage model stage)
+    (unless (if stage (and (staged-object-p stage)
+                           (eq model (staged-object-owner stage))
+                           (eq :active (staged-object-state stage))
+                           ;; The mapper admitted the complete interval before
+                           ;; publishing this borrow. Its positive borrow count
+                           ;; excludes release/installation until callback exit.
+                           ;; Scalar access must not rescan an object's span.
+                           (plusp (staged-object-borrows stage))
                            (= (word-location-stage-generation location) (staged-object-generation stage)))
                 (and (= (word-location-generation location)
                         (aref (generations model) (word-location-cell location)))

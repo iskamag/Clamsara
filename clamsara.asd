@@ -285,6 +285,16 @@
                                       :run-space-selection-tests)
                (error "Selected space lifecycle failed"))))
 
+(asdf:defsystem :clamsara/runtime/reference-interpretation/test
+  :version "0.1.0"
+  :depends-on (:clamsara/runtime/reference-identity/test :clamsara/word-model)
+  :components ((:file "test/runtime/reference-interpretation"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (unless (uiop:symbol-call :clamsara.runtime.reference-interpretation.test
+                                      :run-reference-interpretation-tests)
+               (error "Retained reference interpretation failed"))))
+
 (asdf:defsystem :clamsara/runtime/location-handle-lifecycle/test
   :version "0.1.0"
   :depends-on (:clamsara/runtime/location-identity/test)
@@ -376,6 +386,7 @@
                              (asdf:test-op :clamsara/runtime/staging-checkpoint/test)
                              (asdf:test-op :clamsara/runtime/staged-borrow/test)
                              (asdf:test-op :clamsara/runtime/reference-identity/test)
+                             (asdf:test-op :clamsara/runtime/reference-interpretation/test)
                              (asdf:test-op :clamsara/word-model/test)
                              (asdf:test-op :clamsara/runtime/location-identity/test)
                              (asdf:test-op :clamsara/runtime/location-handle-lifecycle/test)

@@ -17,6 +17,23 @@ reference or represented immediate word value. This bounded pre-effect query
 does not load a location. Rejecting a value is distinct from recognizing an
 immediate; VALID-REFERENCE-P alone cannot establish raw-value admission."))
 (defgeneric normalize-reference (model reference))
+(defgeneric reference-encoding-address (model value)
+  (:documentation "Read immutable reference syntax without consulting live
+object starts or incarnation state. Return address,T for a syntactically
+admitted reference, NIL,T for a represented immediate, or NIL,NIL for malformed,
+foreign or unsupported syntax. This is not heap-validity or lifetime admission;
+a retained view must resolve the address against its own matching old metadata."))
+(defmethod reference-encoding-address ((model t) value)
+  (declare (ignore model value)) (values nil nil))
+(defgeneric normalize-reference-at-start (model reference canonical-start saved-size)
+  (:documentation "Interpret REFERENCE against a supplied retained canonical
+start and positive saved extent. Return that same start, its reconstruction
+descriptor,T on success, or NIL,NIL,NIL for invalid syntax/extent. Consult no
+live object-start or incarnation map. The caller supplies the matching immutable
+interpretation and backing; this pure query retains neither. Ordinary live
+normalization may reuse this format operation after its own authoritative lookup."))
+(defmethod normalize-reference-at-start ((model t) reference canonical-start saved-size)
+  (declare (ignore model reference canonical-start saved-size)) (values nil nil nil))
 (defgeneric rebuild-reference (model new-start descriptor))
 (defgeneric reference-address (model start))
 (defgeneric reference-from-start (model space address))

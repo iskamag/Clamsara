@@ -941,6 +941,55 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
   (and (typep value 'host-reference)
        (eq model (host-reference-model value))))
 
+(defmethod reference-encoding-address ((model host-object-model) value)
+  (cond
+    ((valid-reference-p model value)
+     (let ((address (host-reference-address value))
+           (index (host-reference-descriptor value))
+           (displacement (host-reference-displacement value))
+           (tag (host-reference-tag value)))
+       (if (and (typep address '(integer 0 #.most-positive-fixnum))
+                (typep index 'fixnum) (< -1 index (length (host-model-base-references model)))
+                (typep displacement '(integer 0 #.most-positive-fixnum))
+                (< displacement most-positive-fixnum)
+                (<= displacement address) (<= displacement (host-model-max-interior-displacement model))
+                (typep tag '(integer 0 #.most-positive-fixnum))
+                (<= tag (host-model-tag-capacity model))
+                ;; Match the bounded reconstruction domains, so formatting an
+                ;; invalid raw encoding cannot manufacture a bignum descriptor.
+                (case (host-reference-kind value)
+                  (:base t)
+                  (:interior (and (plusp displacement) (< displacement #x10000000)))
+                  (:tagged-base (and (plusp tag) (< tag #x10000)))
+                  (:tagged-interior (and (plusp tag) (< tag #x1000)
+                                         (plusp displacement) (< displacement #x100000)))
+                  (otherwise nil))
+                (%host-reference-form-valid-p value (- address displacement) (1+ displacement)))
+           (values address t) (values nil nil))))
+    ((%host-admitted-immediate-value-p value) (values nil t))
+    (t (values nil nil))))
+
+(defmethod normalize-reference-at-start
+    ((model host-object-model) reference canonical-start saved-size)
+  (multiple-value-bind (address valid) (reference-encoding-address model reference)
+    (multiple-value-bind (base valid-base) (reference-encoding-address model canonical-start)
+      (unless (and (eq valid t) address (eq valid-base t) base
+                   (eq :base (host-reference-kind canonical-start))
+                   (typep saved-size '(integer 1 #.most-positive-fixnum))
+                   (<= saved-size (host-model-max-object-bytes model))
+                   (<= base address) (< (- address base) saved-size)
+                   (= (host-reference-descriptor reference) (host-reference-descriptor canonical-start))
+                   (%host-reference-form-valid-p reference base saved-size))
+        (return-from normalize-reference-at-start (values nil nil nil)))
+      (values canonical-start
+              (case (host-reference-kind reference)
+                (:base 0)
+                (:interior (+ #x10000000 (host-reference-displacement reference)))
+                (:tagged-base (+ #x20000000 (host-reference-tag reference)))
+                (:tagged-interior (+ #x30000000 (ash (host-reference-tag reference) 20)
+                                     (host-reference-displacement reference))))
+              t))))
+
 (defmethod normalize-reference ((model host-object-model) reference)
   (%host-bound-model model)
   (unless (valid-reference-p model reference)
@@ -954,18 +1003,11 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
                  (%host-reference-form-valid-p
                   reference start (aref (host-model-sizes model) descriptor)))
       (error "Stale or corrupt hosted reference"))
-    (let ((base (%host-base-reference-by-index model descriptor)))
-      (values
-       base
-       (case (host-reference-kind reference)
-         (:base 0)
-         (:interior (+ #x10000000
-                       (host-reference-displacement reference)))
-         (:tagged-base (+ #x20000000 (host-reference-tag reference)))
-         (:tagged-interior
-          (+ #x30000000
-             (ash (host-reference-tag reference) 20)
-             (host-reference-displacement reference))))))))
+    (multiple-value-bind (base form valid)
+        (normalize-reference-at-start model reference (%host-base-reference-by-index model descriptor)
+                                     (aref (host-model-sizes model) descriptor))
+      (unless (eq valid t) (error "Malformed hosted reference format"))
+      (values base form))))
 
 (defun %host-decode-reference-descriptor (descriptor)
   (cond ((eql descriptor 0) (values :base 0 0))

@@ -349,6 +349,7 @@
    #:map-participant-directory
    #:participant-directory-count
    #:normalize-reference
+   #:reference-encoding-address #:normalize-reference-at-start
    #:object-alignment
    #:object-kind
    #:object-kind-descriptor

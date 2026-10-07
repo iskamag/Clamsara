@@ -28,6 +28,7 @@
   (asdf:load-system :clamsara/runtime/unknown-exits/test :force t)
   (asdf:load-system :clamsara/runtime/root-identity/test :force t)
   (asdf:load-system :clamsara/runtime/reference-identity/test :force t)
+  (asdf:load-system :clamsara/runtime/reference-interpretation/test :force t)
   (asdf:load-system :clamsara/runtime/owner-visitors/test :force t))
 
 (asdf:load-system :clamsara/claimore/peel/test :force :all)
@@ -181,6 +182,7 @@
 (clamsara.claimore.ovc.test:run-ovc-allocation-rounds)
 
 (clamsara.runtime.root-identity.test:run-root-identity-allocation-rounds nil)
+(clamsara.runtime.reference-interpretation.test:run-reference-interpretation-allocation-rounds)
 (clamsara.runtime.root-identity.test:run-root-identity-allocation-rounds t)
 
 (clamsara.runtime.staging-buffer.test:run-staging-buffer-allocation-rounds

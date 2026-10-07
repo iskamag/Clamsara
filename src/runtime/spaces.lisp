@@ -519,6 +519,12 @@
 
 (defclass semispace-plan (sequential-runtime-plan) ())
 
+(defmethod %plan-required-work-capacity ((plan semispace-plan))
+  ;; Only one copying role can be a source domain during a cycle.
+  (loop for space in (%plan-spaces plan)
+        maximize (ceiling (%space-extent space)
+                          (%space-packing-quantum space))))
+
 (defmethod %trace-plan-direct-index ((plan semispace-plan) context space address)
   ;; The two equal roles are mutually exclusive source domains. Their direct
   ;; claim cells share offset zero across cycles.

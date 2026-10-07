@@ -555,16 +555,10 @@ to the first space under a full (:ALL) scope."
 (defgeneric %plan-required-work-capacity (plan))
 
 (defmethod %plan-required-work-capacity ((plan sequential-runtime-plan))
-  "Cells one cycle can discover: SemiSpace's roles are mutually exclusive source
-domains, so the greater equals the largest space; every other plan trusts all of
-its co-resident spaces and needs their sum."
-  (if (typep plan 'semispace-plan)
-      (loop for space in (%plan-spaces plan)
-            maximize (ceiling (%space-extent space)
-                              (%space-packing-quantum space)))
-      (loop for space in (%plan-spaces plan)
-            sum (ceiling (%space-extent space)
-                         (%space-packing-quantum space)))))
+  "Cells one cycle can discover across co-resident spaces."
+  (loop for space in (%plan-spaces plan)
+        sum (ceiling (%space-extent space)
+                     (%space-packing-quantum space))))
 
 (defmethod validate-component ((plan sequential-runtime-plan) configuration)
   (%checked-plan-allocation-routes plan)

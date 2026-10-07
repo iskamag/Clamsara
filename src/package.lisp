@@ -235,6 +235,8 @@
    #:construct-plan
    #:construction-placement
    #:construction-resource
+   #:construction-cleanup-failure
+   #:register-construction-acquisition-abort
    #:coordinator
    #:copy-checkpoint-actor
    #:copy-object-representation
@@ -324,6 +326,7 @@
    #:initialize-object
    #:inline-marks
    #:install-managed-layout
+   #:install-managed-layout-for-construction
    #:release-staged-object
    #:reserve-staged-object-destination
    #:install-staged-object

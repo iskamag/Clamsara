@@ -7,12 +7,14 @@
   (space nil :read-only nil) (map nil :read-only nil)
   (base 0 :read-only t) (limit 0 :read-only t) (generation 0) pending)
 (defstruct (%simulator-layout-release (:constructor %make-simulator-layout-release))
-  client layout (released-p nil))
+  client layout source (phase :pending) (released-p nil))
 (defstruct (%simulator-ownership-capability (:constructor %make-simulator-ownership-capability))
   layout route owner map stop-token (generation 0) (state :unused))
 (defclass simulator-address-space ()
   ((offer :initarg :offer :reader %simulator-arena-offer)
    (active :initform nil :accessor %simulator-active-layout)
+   ;; Exact cold installation lease through the full legacy generic call.
+   (installation :initform nil :accessor %simulator-installation)
    (coordinator :initarg :coordinator :reader %simulator-address-coordinator)
    (ownership-capacity :initarg :ownership-capacity :reader %simulator-ownership-capacity)))
 (defclass simulator-installed-layout ()
@@ -108,8 +110,44 @@
             (error 'construction-rejected :reason :ambiguous-space-ownership))
           (setf previous-limit (%placement-solution-exclusive-limit route))))))
   (values))
+(defmethod install-managed-layout-for-construction
+    ((client simulator-address-space) (solution %reference-layout) construction)
+  (when (%simulator-installation client)
+    (error 'construction-rejected :reason :simulator-installation-not-idle))
+  (let ((receipt (%make-simulator-layout-release :client client :source solution)))
+    ;; Usable even before the lease/layout is populated. No external effect
+    ;; precedes this handoff, and qualifiers execute under this same receipt.
+    (register-construction-acquisition-abort
+     construction client :layout :managed-layout receipt)
+    (unwind-protect
+         (progn
+           (setf (%simulator-installation client) receipt)
+           (install-managed-layout client solution))
+      (when (eq receipt (%simulator-installation client))
+        (setf (%simulator-installation client) nil)))))
+
+(defmethod install-managed-layout :around
+    ((client simulator-address-space) (solution %reference-layout))
+  (let ((receipt (%simulator-installation client)))
+    (when receipt
+      (unless (and (eq solution (%simulator-layout-release-source receipt))
+                   (eq :pending (%simulator-layout-release-phase receipt))
+                   (not (%simulator-layout-release-released-p receipt)))
+        (error 'construction-rejected :reason :invalid-simulator-installation-lease))
+      ;; Claim before ordinary :BEFORE methods or constructor hooks can reenter.
+      (setf (%simulator-layout-release-phase receipt) :entered))
+    (call-next-method)))
+
 (defmethod install-managed-layout
     ((client simulator-address-space) (solution %reference-layout))
+  (let ((receipt (%simulator-installation client)))
+    (when receipt
+      (unless (and (eq solution (%simulator-layout-release-source receipt))
+                   (eq :entered (%simulator-layout-release-phase receipt))
+                   (null (%simulator-layout-release-layout receipt))
+                   (not (%simulator-layout-release-released-p receipt)))
+        (error 'construction-rejected :reason :invalid-simulator-installation-lease))
+      (setf (%simulator-layout-release-phase receipt) :building)))
   (validate-managed-layout client solution)
   (let ((ranges nil))
     (map nil (lambda (placement)
@@ -139,11 +177,15 @@
            (layout (make-instance 'simulator-installed-layout :client client :solution solution
                      :ranges ordered-ranges :address-range-count address-range-count
                      :ownership-reserve reserve))
-           (release (%make-simulator-layout-release :client client :layout layout)))
+           (release (or (%simulator-installation client)
+                        (%make-simulator-layout-release :client client :source solution))))
       (dotimes (i (length reserve))
         (setf (aref reserve i) (%make-simulator-ownership-capability :layout layout)))
-      ;; Last, non-failing effect. Failure before this point installs nothing.
-      (setf (%simulator-active-layout client) layout)
+      ;; Populate exact abort authority before publishing the actual layout.
+      ;; A full-GF qualifier exit may still occur after the publication.
+      (setf (%simulator-layout-release-layout release) layout
+            (%simulator-layout-release-phase release) :prepared
+            (%simulator-active-layout client) layout)
       (values layout release))))
 (defmethod release-managed-layout
     ((client simulator-address-space) (release %simulator-layout-release))
@@ -151,10 +193,14 @@
     (error 'construction-rejected :reason :foreign-layout-release))
   (unless (%simulator-layout-release-released-p release)
     (let ((layout (%simulator-layout-release-layout release)))
-      (when (eq layout (%simulator-active-layout client))
-        (setf (%simulator-active-layout client) nil))
-      (setf (%simulator-layout-active-p layout) nil
-            (%simulator-layout-release-released-p release) t)))
+      ;; An empty pre-effect receipt owns no installed layout. A stale receipt
+      ;; can retire only its own layout, never a reentrant/foreign replacement.
+      (when layout
+        (when (eq layout (%simulator-active-layout client))
+          (setf (%simulator-active-layout client) nil))
+        (setf (%simulator-layout-active-p layout) nil))
+      (setf (%simulator-layout-release-released-p release) t
+            (%simulator-layout-release-phase release) :released)))
   (values))
 (defun %simulator-layout-owner-at-address (layout address)
   (when (%simulator-layout-active-p layout)

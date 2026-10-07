@@ -135,6 +135,23 @@ This does not discover reachable objects or grant ownership of arbitrary aliases
 (defgeneric construction-resource (construction identity))
 (defgeneric construction-placement (construction identity))
 (defgeneric release-construction-resource (construction identity handle))
+(defgeneric construction-cleanup-failure (construction)
+  (:documentation "Return NIL, the first retained cleanup ERROR condition, or
+:NON-LOCAL-EXIT. A fault leaves construction unacknowledged and older owners
+retained. A cleanup ERROR does not replace the original exit. A cleanup
+nonlocal exit follows CL transfer semantics and violates the nonfailing contract."))
+(defgeneric register-construction-acquisition-abort
+    (construction provider kind identity capability)
+  (:documentation "Record the current cold acquisition's abort authority before
+externally retained effects. KIND is :RESOURCE or :LAYOUT; resource ID is the
+declared opaque EQL identity, layout ID is :MANAGED-LAYOUT. PROVIDER must be the
+exact selected resource/address owner. Register once during the complete
+provider invocation. NIL is a legal opaque capability. Abort authority remains
+usable through all method qualifiers and result capture until the builder's
+final authority commit. The returned release
+capability may differ; the builder retains it before validation and thereafter
+uses only final release authority. The existing owner release operation also
+aborts its partial acquisition."))
 
 ;;; Normative managed-layout protocol.  Offers, installed layouts and release
 ;;; capabilities remain opaque to this declaration layer.
@@ -142,6 +159,15 @@ This does not discover reachable objects or grant ownership of arbitrary aliases
 (defgeneric describe-managed-arena-offer (address-space-client offer))
 (defgeneric validate-managed-layout (address-space-client layout))
 (defgeneric install-managed-layout (address-space-client layout))
+(defgeneric install-managed-layout-for-construction
+    (address-space-client layout construction)
+  (:documentation "Construction-aware layout installation. The default calls
+INSTALL-MANAGED-LAYOUT unchanged. A stateful provider registers abort authority
+through CONSTRUCTION before any reservation, mapping or other retained effect."))
+(defmethod install-managed-layout-for-construction
+    ((address-space-client t) layout construction)
+  (declare (ignore construction))
+  (install-managed-layout address-space-client layout))
 (defgeneric release-managed-layout (address-space-client release-capability))
 (defgeneric space-of-reference (layout bound-model start-reference))
 (defgeneric space-of-address (layout address)
@@ -171,8 +197,10 @@ Location owners use it with an already validated borrowed source address."))
 
 ;;; Resource provisioning.  DESCRIPTION is a frozen builder record, and
 ;;; PLACEMENT is NIL or a (BASE . EXCLUSIVE-LIMIT) pair.  The acquisition must
-;;; leave no state if it signals.  Its release capability must be bounded,
-;;; non-failing and idempotent.
+;;; leave no externally retained state throughout the whole handoff (including
+;;; receiver entry/capture) on an unknown exit unless it first
+;;; registers usable abort authority with the builder. Its release capability
+;;; must be bounded, non-failing and idempotent across partial and full effects.
 (defgeneric %acquire-construction-resource
     (clients construction description placement))
 (defgeneric %release-acquired-construction-resource (clients release-capability))

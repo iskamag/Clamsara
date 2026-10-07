@@ -134,6 +134,29 @@
            "Layout still installed")
     (hash-table-count resources)))
 
+(defun assert-retained (probe cleanup-fault)
+  (let* ((construction (observed-construction *construction-observation*))
+         (configuration (clamsara::construction-configuration construction))
+         (reverse-order (reverse (clamsara::%configuration-initialization-order configuration)))
+         (position (position probe reverse-order :test #'eq)))
+    (check (and (eq :unwinding (clamsara::%context-state construction))
+                (eq :failed (clamsara::%configuration-state configuration))
+                (eq cleanup-fault (construction-cleanup-failure construction)))
+           "Cleanup fault falsely certified release or lost retained diagnostic")
+    (check-equal (loop for component in (subseq reverse-order 0 (1+ position))
+                      collect (list :deactivate component))
+                 (reverse *events*) "deactivation stopped at unacknowledged owner")
+    (maphash (lambda (identity state)
+               (declare (ignore identity))
+               (check (and (not (clamsara::%resource-state-released-p state))
+                           (not (clamsara::%simulator-resource-released-p
+                                 (clamsara::%resource-state-release-capability state))))
+                      "Dependency released under failed component cleanup"))
+             (clamsara::%context-resources construction))
+    (check (clamsara::%simulator-layout-active-p
+            (observed-layout *construction-observation*)) "Retained layout released")
+    t))
+
 (defun run-late-case (phase mode cleanup-fault-p)
   (let* ((*watch* t) (*construction-observation* (make-construction-observation)) (*events* nil)
          (tag (gensym "LATE-ESCAPE"))
@@ -145,9 +168,8 @@
     (handler-case
         (handler-bind
             ((error (lambda (condition)
-                      ;; This does not unwind. It must see the completed real
-                      ;; cleanup, and the same condition later reaches HANDLER-CASE.
-                      (assert-cleaned :failed)
+                      (if cleanup-fault-p (assert-retained probe cleanup-fault)
+                          (assert-cleaned :failed))
                       (setf observed condition))))
           (setf outcome
             (multiple-value-list
@@ -159,26 +181,14 @@
     (check (= 1 (initialized probe)) "Initialization not reached exactly once")
     (check (= (if (eq phase :activate) 1 0) (activated probe)) "Wrong activation count")
     (check (= 1 (deactivated probe)) "Cleanup hook missing or repeated")
-    (cond
-      (cleanup-fault-p
-       (check (and caught (eq observed caught)
-                   (typep caught 'clamsara::construction-rejected)
-                   (eq :cleanup-contract-fault (clamsara::construction-rejection-reason caught)))
-              "Cleanup fault not reported after all cleanup")
-       (let ((cause (clamsara::construction-rejection-cause caught)))
-         (check (eq (getf cause :original) (if (eq mode :error) original :non-local-exit))
-                "Cleanup fault lost original failure identity/category")
-         (check-equal (list cleanup-fault) (getf cause :cleanup-faults) "cleanup fault identities")))
-      ((eq mode :error)
-       (check (and (eq original caught) (eq original observed)) "Original ERROR identity changed"))
-      (t
-       (check (and (null caught) (equal outcome (list :late-exit 73 probe)))
-              "THROW values changed")))
-    (let ((released (assert-cleaned :failed)))
-      (format t "~&LATE-PASS ~S~%" (list :phase phase :mode mode :cleanup-fault cleanup-fault-p
-                                       :released released :deactivated (deactivated probe)
-                                       :observer-after-cleanup (and observed t)
-                                       :exact-throw-values (and (eq mode :throw) (not cleanup-fault-p) t))))
+    (if (eq mode :error)
+        (check (and (eq original caught) (eq original observed)) "Original ERROR identity changed")
+        (check (and (null caught) (equal outcome (list :late-exit 73 probe))) "THROW values changed"))
+    (if cleanup-fault-p (assert-retained probe cleanup-fault) (assert-cleaned :failed))
+    (format t "~&LATE-PASS ~S~%" (list :phase phase :mode mode :cleanup-fault cleanup-fault-p
+                                     :retained cleanup-fault-p :deactivated (deactivated probe)
+                                     :observer-after-cleanup (and observed t)
+                                     :exact-throw-values (eq mode :throw)))
     (push (list (observed-construction *construction-observation*) (observed-layout *construction-observation*)) *kept*)))
 
 (defun success-guard-case ()

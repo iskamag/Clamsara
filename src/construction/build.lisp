@@ -13,12 +13,60 @@
     value))
 
 (defun %record-transaction (construction kind identity payload)
+  ;; Both cells are allocated before calling the complete provider GF.
   (let ((entry (%make-transaction-entry
                 :kind kind :identity identity :payload payload
-                :released-p nil)))
-    ;; Newest first is the strict reverse-acquisition traversal.
+                :phase :prepared :authority :none :released-p nil)))
     (push entry (%context-transaction-log construction))
     entry))
+
+(defun %require-acquisition-entry (construction)
+  (unless (and (eq :building (%context-state construction))
+               (null (%context-current-acquisition construction)))
+    (%reject :construction-acquisition-not-idle)))
+
+(defmethod register-construction-acquisition-abort
+    ((construction %construction-context) provider kind identity capability)
+  (let ((entry (%context-current-acquisition construction)))
+    (unless (and (eq :building (%context-state construction))
+                 entry (eq :calling (%transaction-entry-phase entry))
+                 (eq kind (%transaction-entry-kind entry))
+                 (eql identity (%transaction-entry-identity entry))
+                 (eq provider
+                     (ecase kind
+                       (:resource
+                        (configuration-clients
+                         (construction-configuration construction)))
+                       (:layout (first (%transaction-entry-payload entry)))))
+                 (eq :none (%transaction-entry-authority entry)))
+      (%reject :invalid-construction-abort-handoff))
+    ;; Presence, rather than CAPABILITY's truth value, records ownership.
+    (setf (%transaction-entry-abort-capability entry) capability
+          (%transaction-entry-authority entry) :abort)
+    (values capability :recorded)))
+
+(defun %begin-acquisition (construction entry)
+  (%require-acquisition-entry construction)
+  (setf (%context-current-acquisition construction) entry
+        (%transaction-entry-phase entry) :calling))
+
+(defun %end-acquisition (construction entry)
+  ;; Legacy authority requires no externally retained state throughout the
+  ;; whole handoff, including receiver entry/capture, on an unknown exit.
+  ;; A failure-atomic body or exception class alone does not establish this.
+  ;; Stateful providers' registered authority survives the complete GF,
+  ;; including exits from :AROUND/:AFTER methods and malformed return values.
+  (when (eq :calling (%transaction-entry-phase entry))
+    (setf (%transaction-entry-phase entry)
+          (ecase (%transaction-entry-authority entry)
+            (:none :abandoned) ((:abort :final) :owned) (:unresolved :unresolved))))
+  (setf (%context-current-acquisition construction) nil))
+
+(defun %check-acquisition-return (entry exact-p path reason)
+  (unless exact-p
+    (when (eq :none (%transaction-entry-authority entry))
+      (setf (%transaction-entry-authority entry) :unresolved))
+    (%reject reason (list path))))
 
 (defun %resource-placement-pair (description construction)
   (let ((identity (%resource-description-placement-identity description)))
@@ -31,49 +79,67 @@
         (cons base limit)))))
 
 (defun %acquire-resource (description clients construction target-maximum)
+  (%require-acquisition-entry construction)
   (let* ((identity (%resource-description-identity description))
          (placement (%resource-placement-pair description construction))
+         (provider-placement (and placement (cons (car placement) (cdr placement))))
          (path (%resource-description-path description))
-         (values
+         (state (%make-resource-state :description description :acquired-p nil))
+         (entry nil)
+         ;; The receiver and all retained bookkeeping precede provider effects.
+         ;; A conforming five-value return creates no list or new receipt.
+         (receiver
+           (lambda (&optional (handle nil handle-p) (physical-bytes nil physical-p)
+                              (entry-capacity nil entries-p) (auxiliary-bytes nil auxiliary-p)
+                              (capability nil capability-p)
+                              (extra nil extra-p) &rest overflow)
+             (declare (ignore extra))
+             ;; Retain the reported prefix even when shape is invalid. These
+             ;; fields do not become acquired/release authority until exact
+             ;; acknowledgement; pending abort authority remains independent.
+             (setf (%resource-state-release-capability state) capability
+                   (%resource-state-handle state) handle
+                   (%resource-state-physical-bytes state) physical-bytes
+                   (%resource-state-entry-capacity state) entry-capacity
+                   (%resource-state-auxiliary-bytes state) auxiliary-bytes
+                   (%transaction-entry-returned-count entry)
+                   (cond (extra-p (+ 6 (length overflow))) (capability-p 5)
+                         (auxiliary-p 4) (entries-p 3) (physical-p 2) (handle-p 1) (t 0)))
+             (%check-acquisition-return
+              entry (and capability-p (not extra-p)) path
+              :wrong-resource-acquisition-values)
+             ;; One authority store is the ownership commit. Until this store,
+             ;; the original abort remains intact and usable at every boundary.
+             (setf (%transaction-entry-authority entry) :final
+                   (%resource-state-acquired-p state) t
+                   (%transaction-entry-phase entry) :owned
+                   (%transaction-entry-abort-capability entry) nil)
+             ;; Returned capability ownership is stable before any validation.
+             (%check-resource-capacity
+              physical-bytes entry-capacity auxiliary-bytes description
+              target-maximum path :insufficient-or-invalid-resource-capacity)
+             (when (and placement
+                        (> physical-bytes (- (cdr placement) (car placement))))
+               (%reject :resource-does-not-fit-placement (list path)))
+             state)))
+    (when (nth-value 1 (gethash identity (%context-resources construction)))
+      (%reject :duplicate-construction-acquisition (list path)))
+    (setf (gethash identity (%context-resources construction)) state
+          entry (%record-transaction construction :resource identity state))
+    (%begin-acquisition construction entry)
+    (unwind-protect
+         (multiple-value-call receiver
            (handler-case
-               (multiple-value-list
-                (%acquire-construction-resource clients construction description
-                                                (and placement
-                                                     (cons (car placement)
-                                                           (cdr placement)))))
+               (%acquire-construction-resource clients construction description provider-placement)
              (error (condition)
-               (%reject :resource-acquisition-signaled (list path) condition)))))
-    ;; Returning the wrong shape after an effect is a provider contract fault.
-    ;; A conforming provider returns the release capability in the same atomic
-    ;; handoff; it signals before effects otherwise.
-    (unless (= (length values) 5)
-      (%reject :wrong-resource-acquisition-values (list path)))
-    (destructuring-bind
-        (handle physical-bytes entry-capacity auxiliary-bytes release-capability)
-        values
-      (let ((state (%make-resource-state
-                    :description description :handle handle
-                    :physical-bytes physical-bytes
-                    :entry-capacity entry-capacity
-                    :auxiliary-bytes auxiliary-bytes
-                    :release-capability release-capability :released-p nil)))
-        ;; Log before validating any returned field.
-        (setf (gethash identity (%context-resources construction)) state)
-        (%record-transaction construction :resource identity state)
-        (%check-resource-capacity
-         physical-bytes entry-capacity auxiliary-bytes
-         description target-maximum path
-         :insufficient-or-invalid-resource-capacity)
-        (when (and placement
-                   (> physical-bytes (- (cdr placement) (car placement))))
-          (%reject :resource-does-not-fit-placement (list path)))
-        state))))
+               (%reject :resource-acquisition-signaled (list path) condition))))
+      (%end-acquisition construction entry))))
 
 (defmethod release-construction-resource
     ((construction %construction-context) identity handle)
   (let ((state (gethash identity (%context-resources construction))))
-    ;; Cleanup explicitly tolerates absent and repeated local release.
-    (unless state (return-from release-construction-resource (values)))
+    (unless (and state (%resource-state-acquired-p state))
+      (return-from release-construction-resource (values)))
     (when (%resource-state-released-p state)
       (return-from release-construction-resource (values)))
     (unless (eq handle (%resource-state-handle state))
@@ -94,50 +160,85 @@
 (defun %release-transaction-entry (entry configuration)
   (when (%transaction-entry-released-p entry)
     (return-from %release-transaction-entry (values)))
-  (ecase (%transaction-entry-kind entry)
-    (:resource
-     (let ((state (%transaction-entry-payload entry)))
-       (release-construction-resource
-        (%configuration-construction configuration)
-        (%transaction-entry-identity entry)
-        (%resource-state-handle state))))
-    (:layout
-     (destructuring-bind (address-client release-capability)
-         (%transaction-entry-payload entry)
-       (release-managed-layout address-client release-capability))))
-  (setf (%transaction-entry-released-p entry) t)
+  (case (%transaction-entry-phase entry)
+    ((:prepared :abandoned)
+     ;; No provider effect has acquired this reserved bookkeeping.
+     (setf (%transaction-entry-released-p entry) t
+           (%transaction-entry-phase entry) :released)
+     (return-from %release-transaction-entry (values)))
+    ((:owned :release-failed) nil)
+    (otherwise (%reject :unresolved-construction-acquisition)))
+  (setf (%transaction-entry-phase entry) :releasing)
+  (unwind-protect
+       (progn
+         (ecase (%transaction-entry-kind entry)
+           (:resource
+            (let* ((state (%transaction-entry-payload entry))
+                   (construction (%configuration-construction configuration)))
+              (ecase (%transaction-entry-authority entry)
+                (:final
+                 (if (%resource-state-acquired-p state)
+                     (release-construction-resource
+                      construction (%transaction-entry-identity entry)
+                      (%resource-state-handle state))
+                     ;; The authority commit can precede public ready exposure.
+                     (%release-acquired-construction-resource
+                      (configuration-clients configuration)
+                      (%resource-state-release-capability state))))
+                (:abort
+                 (%release-acquired-construction-resource
+                  (configuration-clients configuration)
+                  (%transaction-entry-abort-capability entry))))
+              (setf (%resource-state-released-p state) t)))
+           (:layout
+            (let ((payload (%transaction-entry-payload entry)))
+              (release-managed-layout
+               (first payload)
+               (ecase (%transaction-entry-authority entry)
+                 (:abort (%transaction-entry-abort-capability entry))
+                 (:final (second payload)))))))
+         (setf (%transaction-entry-released-p entry) t
+               (%transaction-entry-phase entry) :released))
+    (unless (%transaction-entry-released-p entry)
+      (setf (%transaction-entry-phase entry) :release-failed)))
   (values))
 
 (defun %install-reference-layout
     (reference-layout address-client configuration construction)
+  (%require-acquisition-entry construction)
   (handler-case (validate-managed-layout address-client reference-layout)
     (error (condition)
       (%reject :managed-layout-validation-signaled
-               (list '(:clients :address-space :validate-managed-layout))
-               condition)))
-  (let ((values
-          (handler-case
-              (multiple-value-list
-               (install-managed-layout address-client reference-layout))
-            (error (condition)
-              ;; A signaling install is required to retain no state.
-              (%reject :managed-layout-install-signaled
-                       (list '(:clients :address-space
-                               :install-managed-layout))
-                       condition)))))
-    (unless (= (length values) 2)
-      (%reject :wrong-managed-layout-install-values
-               (list '(:clients :address-space :install-managed-layout))))
-    (let ((installed-layout (first values))
-          (release-capability (second values)))
-      (unless installed-layout
-        (%reject :nil-installed-layout
-                 (list '(:clients :address-space :install-managed-layout))))
-      ;; Log before any use or later validation.
-      (%record-transaction construction :layout :managed-layout
-                           (list address-client release-capability))
-      (setf (%configuration-layout configuration) installed-layout)
-      installed-layout)))
+               (list '(:clients :address-space :validate-managed-layout)) condition)))
+  (let* ((path '(:clients :address-space :install-managed-layout))
+         (payload (list address-client nil nil))
+         (entry nil)
+         (receiver
+           (lambda (&optional (installed-layout nil installed-p) (capability nil capability-p)
+                              (extra nil extra-p) &rest overflow)
+             (declare (ignore extra))
+             (setf (second payload) capability (third payload) installed-layout
+                   (%transaction-entry-returned-count entry)
+                   (cond (extra-p (+ 3 (length overflow))) (capability-p 2) (installed-p 1) (t 0)))
+             (%check-acquisition-return
+              entry (and capability-p (not extra-p)) path
+              :wrong-managed-layout-install-values)
+             (setf (%transaction-entry-authority entry) :final
+                   (%transaction-entry-phase entry) :owned
+                   (%transaction-entry-abort-capability entry) nil)
+             (unless installed-layout (%reject :nil-installed-layout (list path)))
+             (setf (%configuration-layout configuration) installed-layout)
+             installed-layout)))
+    (setf entry (%record-transaction construction :layout :managed-layout payload))
+    (%begin-acquisition construction entry)
+    (unwind-protect
+         (multiple-value-call receiver
+           (handler-case
+               (install-managed-layout-for-construction
+                address-client reference-layout construction)
+             (error (condition)
+               (%reject :managed-layout-install-signaled (list path) condition))))
+      (%end-acquisition construction entry))))
 
 (defun %checked-claim-sums (barriers resource-table construction target-maximum)
   (let ((sums (make-hash-table :test #'eql)))
@@ -468,7 +569,8 @@ backing it.  Component/client/host objects are registered by their owners."
                      (%resource-state
                       (walk (%resource-state-description object)))
                      (%transaction-entry
-                      (walk (%transaction-entry-payload object)))
+                      (walk (%transaction-entry-payload object))
+                      (walk (%transaction-entry-abort-capability object)))
                      (%capacity-account-entry nil)
                      (t nil))))))
       (walk root)))
@@ -622,25 +724,33 @@ backing it.  Component/client/host objects are registered by their owners."
   account)
 
 (defun %prepublication-unwind (configuration original-failure)
-  "Release abandoned private construction; signal only cleanup-contract faults."
-  (let* ((construction (%configuration-construction configuration))
-         (faults nil))
+  "Release abandoned construction without replacing its original exit.
+A failed cleanup retains its exact entry and all older owners."
+  (declare (ignore original-failure))
+  (let ((construction (%configuration-construction configuration))
+        (returned-p nil))
     (setf (%context-state construction) :unwinding
           (%configuration-state configuration) :failed)
-    ;; Consumers before dependencies, and reverse initialization within cohort.
-    (dolist (component
-             (reverse (%configuration-initialization-order configuration)))
-      (handler-case (deactivate-component component construction)
-        (error (condition) (push condition faults))))
-    ;; The list is already strict reverse acquisition order.
-    (dolist (entry (%context-transaction-log construction))
-      (handler-case (%release-transaction-entry entry configuration)
-        (error (condition) (push condition faults))))
-    (setf (%context-state construction) :released)
-    (when faults
-      (error 'construction-rejected :reason :cleanup-contract-fault
-             :paths nil :cause (list :original original-failure
-                                     :cleanup-faults (nreverse faults))))
+    (unwind-protect
+         (progn
+           (handler-case
+               (progn
+                 (dolist (component
+                          (reverse (%configuration-initialization-order configuration)))
+                   (deactivate-component component construction))
+                 (dolist (entry (%context-transaction-log construction))
+                   (%release-transaction-entry entry configuration))
+                 (setf (%context-state construction) :released))
+             (error (condition)
+               ;; Stop here: no older dependency is released under this owner.
+               ;; Preserve the original exit and expose this retained fault.
+               (setf (%context-cleanup-failure construction) condition)))
+           (setf returned-p t))
+      (unless returned-p
+        ;; A cleanup THROW violates the nonfailing contract. CL's nonlocal
+        ;; cleanup exit supersedes the original transfer, but never certifies
+        ;; release or permits tearing down earlier dependencies.
+        (setf (%context-cleanup-failure construction) :non-local-exit)))
     (values)))
 
 (defmethod construct-plan ((plan component) clients)

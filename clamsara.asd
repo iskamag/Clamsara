@@ -404,6 +404,8 @@
                              (asdf:test-op :clamsara/claimore/publication-views/test)
                              (asdf:test-op :clamsara/runtime/collection-refusals/test)
                              (asdf:test-op :clamsara/construction/test)
+                             (asdf:test-op :clamsara/construction/acquisition/test)
+                             (asdf:test-op :clamsara/construction/host-acquisition/test)
                              (asdf:test-op :clamsara/host/test)
                              (asdf:test-op :clamsara/host/atomics/test)
                              (asdf:test-op :clamsara/host/fields/test)
@@ -1060,3 +1062,17 @@
                           (uiop:symbol-call :clamsara.quality.finalizer-history
                                             :run-finalizer-history-tests))
                (error "Finalizer drain tests failed"))))
+
+(asdf:defsystem :clamsara/construction/acquisition/test
+  :depends-on (:clamsara/construction)
+  :components ((:file "test/construction/acquisition"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (uiop:symbol-call :clamsara.construction.acquisition.test :run-acquisition-tests)))
+
+(asdf:defsystem :clamsara/construction/host-acquisition/test
+  :depends-on (:clamsara/quality/support)
+  :components ((:file "test/construction/host-acquisition"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (uiop:symbol-call :clamsara.construction.host-acquisition.test :run-host-acquisition-tests)))

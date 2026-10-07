@@ -16,7 +16,7 @@
    (outside-callbacks :initform nil :accessor outside-callbacks)
    (outside-visitor :initform nil :accessor outside-visitor)
    (outside-mode :initform nil :accessor outside-mode)))
-(defmethod clamsara::%require-plan-allocation-admission :after
+(defmethod clamsara::%plan-allocation-admission-refusal :after
     ((plan selected-plan) cycle scope)
   (declare (ignore cycle scope))
   (when *allocation-admission-observer* (funcall *allocation-admission-observer* plan)))

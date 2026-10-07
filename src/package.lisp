@@ -14,6 +14,7 @@
    #:enter-publication #:leave-publication #:seal-publication-owner #:publication-owner-ready-p
    #:advance-publication-owner #:close-publication-owner #:call-with-publication-permit
    #:visit-publication-interpretation #:visit-publication-retirement
+   #:bind-claimore-publication #:claimore-publication-owner #:claimore-publication-plan
    #:visit-nursery-incoming-location #:visit-indexed-nursery-incoming-location
    #:visit-finalizer-registration
    ;; Optional workload APIs share this package, including on reload.

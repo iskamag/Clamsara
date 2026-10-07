@@ -430,14 +430,15 @@ rather than clearing the range (collectors.tex, MarkSweep mark epoch)."
     (and (<= 0 index) (< index (length (%gen-promotion-addresses plan)))
          index)))
 
-(defmethod %require-plan-allocation-admission ((plan generational-plan) cycle scope)
-  (call-next-method)
+(defmethod %plan-allocation-admission-refusal ((plan generational-plan) cycle scope)
+  (let ((refusal (call-next-method)))
+    (when refusal (return-from %plan-allocation-admission-refusal refusal)))
   ;; Minor collection does not trace mature as a selected space, but its
   ;; promotion provider replaces mature allocator state at commit. Its
   ;; existing unpublished raw claim must settle before that owner is prepared.
   (when (and (eq scope :minor)
              (%allocator-last-valid-p (%space-allocator (%gen-mature plan))))
-    (%runtime-reject :allocation-busy))
+    (return-from %plan-allocation-admission-refusal :allocation-busy))
   (values))
 
 (defun %gen-reserve-nursery-start (plan address)

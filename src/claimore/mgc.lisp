@@ -164,10 +164,11 @@ The reference stop is not an owner-local publisher/reader handshake."
   (ceiling (%space-extent (%mgc-space (%mgc-query plan))) (%plan-packing-quantum plan)))
 (defmethod %plan-collection-space-p ((plan claimore-reference-plan) scope space)
   (declare (ignore scope)) (eq space (%mgc-space (%mgc-query plan))))
-(defmethod %require-plan-allocation-admission ((plan claimore-reference-plan) cycle scope)
+(defmethod %plan-allocation-admission-refusal ((plan claimore-reference-plan) cycle scope)
   (declare (ignore cycle scope))
   ;; Outside initialization also publishes incoming leases; admit all publishers.
-  (unless (%plan-raw-allocations-idle-p plan) (%runtime-reject :allocation-busy))
+  (unless (%plan-raw-allocations-idle-p plan)
+    (return-from %plan-allocation-admission-refusal :allocation-busy))
   (setf (%mgc-ready-p (%mgc-query plan)) nil (%mgc-cycle (%mgc-query plan)) nil) (values))
 (defmethod %finish-allocation-metadata :after ((space runtime-space) context reference)
   (let ((plan (%context-plan context)))

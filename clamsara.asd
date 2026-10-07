@@ -367,6 +367,7 @@
                              (asdf:test-op :clamsara/claimore/mgc/test)
                              (asdf:test-op :clamsara/claimore/ovc/test)
                              (asdf:test-op :clamsara/claimore/publication/test)
+                             (asdf:test-op :clamsara/claimore/publication-cycle/test)
                              (asdf:test-op :clamsara/construction/test)
                              (asdf:test-op :clamsara/host/test)
                              (asdf:test-op :clamsara/host/atomics/test)
@@ -552,6 +553,22 @@
              (declare (ignore operation component))
              (unless (uiop:symbol-call :clamsara.claimore.publication.test :run-publication-tests)
                (error "Claimore owner publication failed"))))
+
+(asdf:defsystem :clamsara/claimore/publication-cycle
+  :version "0.1.0"
+  :depends-on (:clamsara/claimore/publication :clamsara/claimore/ovc)
+  :components ((:file "src/claimore/publication-cycle")))
+
+(asdf:defsystem :clamsara/claimore/publication-cycle/test
+  :version "0.1.0"
+  :depends-on (:clamsara/claimore/publication-cycle :clamsara/host/concurrent-atomics
+               :clamsara/claimore/mgc/test)
+  :components ((:file "test/claimore/publication-cycle"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (unless (uiop:symbol-call :clamsara.claimore.publication-cycle.test
+                                      :run-publication-cycle-tests)
+               (error "Claimore collection publication binding failed"))))
 
 (asdf:defsystem :clamsara/runtime/participants/test
   :version "0.1.0"

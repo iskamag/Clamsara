@@ -25,15 +25,17 @@
   (loop for space in (%plan-spaces plan)
         always (not (%allocator-last-valid-p (%space-allocator space)))))
 
-(defgeneric %require-plan-allocation-admission (plan cycle scope))
-(defmethod %require-plan-allocation-admission
+(defgeneric %plan-allocation-admission-refusal (plan cycle scope)
+  (:documentation "Return NIL for admission or an owned no-effect refusal reason.
+Unknown callback exits remain nonlocal exits, not refusal receipts."))
+(defmethod %plan-allocation-admission-refusal
     ((plan sequential-runtime-plan) cycle scope)
   (declare (ignore plan scope))
   ;; The default owns only the selected spaces. Compositions also admit any
   ;; unselected allocator whose state their actual preparation/commit changes.
   (loop for space across (%cycle-spaces cycle) while space do
     (when (%allocator-last-valid-p (%space-allocator space))
-      (%runtime-reject :allocation-busy)))
+      (return-from %plan-allocation-admission-refusal :allocation-busy)))
   (values))
 
 (defun %require-cycle-reuse (cycle)
@@ -720,10 +722,10 @@
                            :collection)
       (when rejection
         (setf (%plan-state plan) :open)
-        (%runtime-reject
-         (case rejection
-           (:busy :collection-busy)
-           (otherwise :preflight-failed))))
+        (return-from %execute-cycle
+          (values :rejected (case rejection
+                             (:busy :collection-busy)
+                             (otherwise :preflight-failed)))))
       (setf (%cycle-stop-token cycle) token)
       (multiple-value-bind (same-token coverage await-failure)
           (await-safepoint coordinator token)
@@ -798,13 +800,38 @@
   (declare (ignore configuration scope cause result-record algorithm))
   (%runtime-reject :foreign-result-record))
 
+(defgeneric %collect-plan (plan configuration scope cause algorithm)
+  (:documentation "Execute an admitted collection through ordinary plan MOP methods.
+Public argument checks precede this operation. An owner-specific around method
+may acquire publication authority before the common driver reads roots or heap
+interpretations; it must retain that authority on unknown exits. Return status
+and reason only after every surrounding owner settles; the public entry then
+updates the caller's result record once."))
+
 (defmethod collect (configuration scope cause
                     (record sequential-cycle-result) &key algorithm)
   (multiple-value-bind (plan selected)
       (%validate-collection-entry configuration scope cause record algorithm)
-    ;; Admission changes private owner state only after every public rejection
-    ;; above.  The caller record remains untouched until a terminal boundary.
-    (let ((cycle (%plan-cycle plan)))
+    (multiple-value-bind (status reason)
+        (%collect-plan plan configuration scope cause selected)
+      (when (and (eq status :complete)
+                 (or (%plan-admission-closed-p plan) (not (eq :open (%plan-state plan)))))
+        ;; An ordinary qualified callback may revoke admission and return.
+        ;; Preserve its fence rather than letting a later normal return bless
+        ;; completion. The actual stop may already have been released.
+        (%retain-unknown-cycle (%plan-cycle plan))
+        (setf status :retained reason :fatal-invariant))
+      (if (eq status :rejected)
+          ;; Owner-qualified known no-effect receipts settle all around owners
+          ;; before preserving the public rejection and untouched result.
+          (%runtime-reject reason)
+          (%fill-result record (%plan-cycle plan) status reason)))))
+
+(defmethod %collect-plan ((plan sequential-runtime-plan) configuration scope cause
+                         selected)
+  ;; Admission changes private owner state only after every public rejection
+  ;; above.  The caller record remains untouched until a terminal boundary.
+  (let ((cycle (%plan-cycle plan)))
       (%require-cycle-reuse cycle)
       (%require-next-trace-generation (%cycle-trace cycle))
       ;; The owner query is a callback too. Guard reentry before invoking it.
@@ -816,14 +843,14 @@
                ;; The callback may revoke admission. The existing guard checks
                ;; the state still owned here, coordinator admission and pins.
                (%require-ordinary-runtime-entry plan :admitting)
-               (%require-plan-allocation-admission plan cycle scope)
+               (let ((refusal (%plan-allocation-admission-refusal plan cycle scope)))
+                 (when refusal (return-from %collect-plan (values :rejected refusal))))
                (%require-ordinary-runtime-entry plan :admitting)
                (%begin-cycle cycle configuration scope cause selected)
                (setf (%plan-state plan) :collecting begun-p t)
-               (multiple-value-bind (status reason) (%execute-cycle cycle)
-                 (%fill-result record cycle status reason)))
+               (%execute-cycle cycle))
           (when (and (not begun-p) (eq (%plan-state plan) :admitting))
-            (setf (%plan-state plan) :open)))))))
+            (setf (%plan-state plan) :open))))))
 
 (defmethod automatic-collect (configuration scope cause)
   (let ((plan (%configuration-runtime-plan configuration)))

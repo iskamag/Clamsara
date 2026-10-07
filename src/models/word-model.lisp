@@ -79,17 +79,26 @@
   (declare (ignore layout bindings))
   (reject :object-model-already-bound))
 
-(defmethod release-bound-object-model ((model bound-word-object-model) configuration)
-  (declare (ignore configuration))
-  (when (model-layout model)
-    (unless (and (zerop (next-handle model))
+(defun object-model-leases-idle-p (model)
+  (and (zerop (next-handle model))
                  (loop for location across (locations model) always (not (word-location-active-p location)))
                  (loop for handle across (handles model) always
                        (and (not (location-handle-active-p handle)) (zerop (location-handle-borrows handle))))
                  (loop for stage across (stages model) always
                        (and (eq :free (staged-object-state stage)) (zerop (staged-object-borrows stage))
                             (null (staged-object-scratch-address stage)) (null (staged-object-future-address stage))))
-                 (every #'null (future-stages model)))
+                 (every #'null (future-stages model))))
+
+(defmethod bound-object-model-retirement-readiness ((model bound-word-object-model) configuration)
+  (declare (ignore configuration))
+  (if (or (null (model-layout model)) (object-model-leases-idle-p model))
+      (values :complete nil)
+      (values :retained :object-model-leases-held)))
+
+(defmethod release-bound-object-model ((model bound-word-object-model) configuration)
+  (declare (ignore configuration))
+  (when (model-layout model)
+    (unless (object-model-leases-idle-p model)
       (return-from release-bound-object-model (values :retained :object-model-leases-held)))
     ;; Zero claims proved before the binding marker changes. Administrative
     ;; release operations remain usable while a live claim keeps this non-NIL.

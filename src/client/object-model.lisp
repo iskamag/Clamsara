@@ -18,6 +18,15 @@ array aliases remain caller-owned. This is not a never-returned binding abort.")
   (declare (ignore model configuration))
   (values :retained :unsupported-object-model-retirement))
 
+(defgeneric bound-object-model-retirement-readiness (model configuration)
+  (:documentation "No-effect owner-local check of actual model leases before
+destructive component deactivation. Return exactly :COMPLETE/NIL or
+:RETAINED/stable-reason. This grants neither detachment nor release authority;
+the physical release rechecks its actual owner pools after deactivation."))
+(defmethod bound-object-model-retirement-readiness ((model t) configuration)
+  (declare (ignore model configuration))
+  (values :retained :unsupported-object-model-retirement))
+
 ;;; References, representations, and construction-time object descriptions.
 (defgeneric make-object-start-binding (model space metadata))
 (defgeneric describe-object-start-binding (model binding))

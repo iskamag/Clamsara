@@ -174,20 +174,32 @@ The source configuration/model stays owned until all its views are released."
   (loop for consumer across (%retained-consumers view) do
     (funcall function consumer) (funcall function (%retained-consumer-reader consumer)))
   (values))
+(defun %retained-view-drained-p (view)
+  (and (member (%retained-state view) '(:empty :cancelled :released) :test #'eq)
+       (zerop (%retained-active-consumers view))
+       (every #'null (%retained-stages (%retained-payload view)))))
+
+(defmethod drain-component ((view retained-nursery-view) configuration)
+  (declare (ignore configuration))
+  ;; Consumer and adoption authority belongs to the actual caller. Readiness
+  ;; never forges a successor, retires its permit or discards a sealed cut.
+  (if (%retained-view-drained-p view)
+      (values :complete nil)
+      (values :retained :retained-view-still-owned)))
+
 (defmethod deactivate-component :before ((view retained-nursery-view) construction)
   (declare (ignore construction))
-  (unless (and (member (%retained-state view) '(:empty :cancelled :released) :test #'eq)
-               (zerop (%retained-active-consumers view)))
+  ;; Defensive admission for direct or prepublication cleanup calls. Public
+  ;; shutdown settles the ordinary owner result before any deactivation.
+  (unless (%retained-view-drained-p view)
     (%runtime-reject :retained-view-still-owned)))
 
 (defmethod deactivate-component ((view retained-nursery-view) construction)
   (declare (ignore construction))
   (let ((source (%retained-source view)) (payload (%retained-payload view))
         (roots (%retained-roots view)))
-    ;; The existing :BEFORE method owns view/consumer admission. The payload
-    ;; buffer additionally proves zero actual interval owners before detachment.
-    (unless (every #'null (%retained-stages payload))
-      (%runtime-reject :retained-view-still-owned))
+    ;; The shared :BEFORE predicate owns view/consumer/stage admission. The
+    ;; buffer's physical owner operation rechecks its actual interval plane.
     (%retire-fixed-staging-buffer (%retained-buffer payload))
     (setf (slot-value source 'rows) nil (slot-value source 'index) nil
           (slot-value payload 'stages) nil (slot-value payload 'buffer) nil

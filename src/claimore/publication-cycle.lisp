@@ -91,26 +91,43 @@ save a historical interpretation, or replace private-actor stop/root coverage."
               (values nil (if (eq :released released) :configuration-closed :retained) reason)))))
       (values receipt status generation epoch))))
 
-(defmethod deactivate-component :before ((plan claimore-publication-plan-mixin) construction)
-  (declare (ignore construction))
-  (let ((binding (%plan-publication plan)) (settled nil))
+(defun %drain-collection-publication (binding)
+  (let ((settled nil))
     (unwind-protect
       (progn
-      ;; Fence new joins BEFORE the ordinary plan/resource teardown. Earlier
-      ;; permits may finish; their existence makes shutdown refuse with all
-      ;; backing still retained, rather than guessing them quiescent.
+      ;; Fence new joins BEFORE any component/resource teardown. Earlier
+      ;; permits can finish through their administrative LEAVE operation.
       (multiple-value-bind (epoch status) (seal-publication-owner (%cp-owner binding))
         (unless (and (eq :ready status) (publication-owner-ready-p (%cp-owner binding) epoch))
           (setf settled t)
-          (error (%cp-busy binding)))
-        (setf (%cp-phase binding) :retired settled t)))
+          (return-from %drain-collection-publication (values :retained :collection-busy)))
+        (setf (%cp-phase binding) :retired settled t)
+        (values :complete nil)))
       (unless settled (%retain-publication-collection binding)))))
+
+(defun %collection-publication-drained-p (binding)
+  (and (eq :retired (%cp-phase binding))
+       (not (%po-fault-p (%cp-owner binding)))
+       (loop for permit across (%po-permits (%cp-owner binding)) always
+             (zerop (%po-load (%cp-owner binding) (%pp-state permit))))))
+
+(defmethod drain-component ((plan claimore-publication-plan-mixin) configuration)
+  (declare (ignore configuration))
+  (%drain-collection-publication (%plan-publication plan)))
+(defmethod drain-component ((binding claimore-collection-publication) configuration)
+  (declare (ignore configuration))
+  (if (%collection-publication-drained-p binding)
+      (values :complete nil)
+      (values :retained :collection-busy)))
+(defmethod deactivate-component :before ((plan claimore-publication-plan-mixin) construction)
+  (declare (ignore construction))
+  ;; Preserve the defensive direct/prepublication path, using the same owner
+  ;; operation rather than a second seal algorithm or an exception whitelist.
+  (unless (eq :complete (%drain-collection-publication (%plan-publication plan)))
+    (error (%cp-busy (%plan-publication plan)))))
 (defmethod deactivate-component :before ((binding claimore-collection-publication) construction)
   (declare (ignore construction))
-  (unless (and (eq :retired (%cp-phase binding))
-               (not (%po-fault-p (%cp-owner binding)))
-               (loop for permit across (%po-permits (%cp-owner binding)) always
-                     (zerop (%po-load (%cp-owner binding) (%pp-state permit)))))
+  (unless (%collection-publication-drained-p binding)
     (error (%cp-busy binding))))
 
 (defmethod publication-interpretation-valid-p ((binding claimore-collection-publication))

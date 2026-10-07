@@ -205,6 +205,7 @@
    #:bind-mutator
    #:bind-object-model
    #:bound-object-model-layout
+   #:bound-object-model-retirement-readiness
    #:release-bound-object-model
    #:object-allocation-rejection
    #:provider-root-kind
@@ -293,6 +294,7 @@
    #:cycle-result-scope
    #:cycle-result-status
    #:deactivate-component
+   #:drain-component
    #:describe-barrier-contribution
    #:describe-barrier-reservation-claim
    #:describe-construction-constraint

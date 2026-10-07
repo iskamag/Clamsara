@@ -144,6 +144,11 @@
 (defclass %ct-model () ())
 (defclass %ct-bound-model ()
   ((layout :initarg :layout) (bindings :initarg :bindings)))
+(defmethod bound-object-model-retirement-readiness ((model %ct-bound-model) configuration)
+  ;; This independent construction owner has only frozen binding geometry;
+  ;; it exposes no runtime borrow, handle, staging or consumer operations.
+  (declare (ignore model configuration))
+  (values :complete nil))
 (defmethod release-bound-object-model ((model %ct-bound-model) configuration)
   (declare (ignore configuration))
   (setf (slot-value model 'layout) nil (slot-value model 'bindings) nil)

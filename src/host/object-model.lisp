@@ -279,12 +279,8 @@ actual admitted element count; no per-object layout vector is made."
   (declare (ignore name size-rule alignment-rule strong-layout weak-descriptions ephemeron-descriptions))
   (error "A bound object-model catalogue cannot be extended"))
 
-(defmethod release-bound-object-model ((model host-bound-object-model) configuration)
-  (declare (ignore configuration))
-  ;; Preflight every actual pool before revoking access or detaching any field.
-  ;; Historical generations and installed receipts are not active leases.
-  (when (host-model-bound-p model)
-    (unless (and (not (host-model-variant-publishing-p model))
+(defun %host-object-model-leases-idle-p (model)
+  (and (not (host-model-variant-publishing-p model))
                  (zerop (host-model-handle-count model))
                  (loop for location across (host-model-locations model)
                        always (not (host-reference-location-active location)))
@@ -296,7 +292,20 @@ actual admitted element count; no per-object layout vector is made."
                                    (zerop (host-staged-object-borrows stage))
                                    (null (host-staged-object-scratch-address stage))
                                    (null (host-staged-object-future-address stage))))
-                 (every #'zerop (host-model-future-stages model)))
+                 (every #'zerop (host-model-future-stages model))))
+
+(defmethod bound-object-model-retirement-readiness ((model host-bound-object-model) configuration)
+  (declare (ignore configuration))
+  (if (or (not (host-model-bound-p model)) (%host-object-model-leases-idle-p model))
+      (values :complete nil)
+      (values :retained :object-model-leases-held)))
+
+(defmethod release-bound-object-model ((model host-bound-object-model) configuration)
+  (declare (ignore configuration))
+  ;; Preflight every actual pool before revoking access or detaching any field.
+  ;; Historical generations and installed receipts are not active leases.
+  (when (host-model-bound-p model)
+    (unless (%host-object-model-leases-idle-p model)
       (return-from release-bound-object-model (values :retained :object-model-leases-held)))
     (setf (slot-value model 'bound-p) nil))
   ;; The manifest still owns every original backing until the whole GF ACK.

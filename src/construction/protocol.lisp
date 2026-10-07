@@ -39,6 +39,15 @@ This does not discover reachable objects or grant ownership of arbitrary aliases
 (defgeneric initialize-component (component context))
 (defgeneric validate-component (component configuration))
 (defgeneric activate-component (component context))
+(defgeneric drain-component (component configuration)
+  (:documentation "Before any published component deactivation, close or settle
+this owner's admitted shutdown obligations without detaching dependency backing.
+Return exactly :COMPLETE/NIL or :RETAINED/stable-reason. COMPLETE grants safe
+deactivation under this closed configuration; retries are idempotent. A live
+consumer remains owned and administratively releasable on RETAINED. The default
+component declares no outstanding shutdown obligation; an owner retaining
+consumers or operations must supply its own method. Unknown full-generic exits
+do not acknowledge readiness, cancel authority or certify absence of effects."))
 (defgeneric deactivate-component (component context))
 
 (defmethod component-dependencies ((component component))
@@ -61,6 +70,8 @@ This does not discover reachable objects or grant ownership of arbitrary aliases
   (declare (ignore component configuration)) (values))
 (defmethod activate-component ((component component) context)
   (declare (ignore component context)) (values))
+(defmethod drain-component ((component component) configuration)
+  (declare (ignore component configuration)) (values :complete nil))
 (defmethod deactivate-component ((component component) context)
   (declare (ignore component context)) (values))
 

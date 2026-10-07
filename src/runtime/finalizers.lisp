@@ -184,9 +184,16 @@ by registration. Exhaustion rejects before publishing a record."
     ;; Registry-owned FINALIZER-ROOT-LOCATION records remain manifested above.
   (values)))
 
+(defun %finalizer-registry-drained-p (registry)
+  (zerop (%registry-pending-count registry)))
+(defmethod drain-component ((registry sequential-finalizer-registry) configuration)
+  (declare (ignore configuration))
+  (if (%finalizer-registry-drained-p registry)
+      (values :complete nil)
+      (values :retained :finalizers-still-pending)))
 (defmethod deactivate-component ((registry sequential-finalizer-registry) context)
   (declare (ignore context))
-  (when (plusp (%registry-pending-count registry)) (%runtime-reject :finalizers-still-pending))
+  (unless (%finalizer-registry-drained-p registry) (%runtime-reject :finalizers-still-pending))
   (when (%registry-provider-token registry)
     (unregister-root-provider (%registry-root-client registry)
                               (%registry-provider-token registry))

@@ -214,6 +214,15 @@
              (unless (uiop:symbol-call :clamsara.runtime.staging-admission.test :run-staging-admission-tests)
                (error "Staging resource admission failed"))))
 
+(asdf:defsystem :clamsara/runtime/staging-checkpoint/test
+  :version "0.1.0"
+  :depends-on (:clamsara/runtime/staging-admission/test :clamsara/runtime/checkpoint-ephemerons/test)
+  :components ((:file "test/runtime/staging-checkpoint"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (unless (uiop:symbol-call :clamsara.runtime.staging-checkpoint.test :run-staging-checkpoint-tests)
+               (error "Staging checkpoint budgets failed"))))
+
 (asdf:defsystem :clamsara/runtime/staging-destinations/test
   :version "0.1.0"
   :depends-on (:clamsara/runtime/staging-ownership/test)
@@ -337,6 +346,7 @@
                              (asdf:test-op :clamsara/runtime/root-identity/test)
                              (asdf:test-op :clamsara/runtime/staging-buffer/test)
                              (asdf:test-op :clamsara/runtime/staging-admission/test)
+                             (asdf:test-op :clamsara/runtime/staging-checkpoint/test)
                              (asdf:test-op :clamsara/runtime/reference-identity/test)
                              (asdf:test-op :clamsara/word-model/test)
                              (asdf:test-op :clamsara/runtime/location-identity/test)

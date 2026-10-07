@@ -140,8 +140,12 @@
 (defmethod object-model-checkpoint-valid-p ((model host-object-model) configuration mode)
   (handler-case
       (let* ((cells (length (host-model-sizes model))) (live 0)
+             (stage-byte-budget (if (host-model-external-staging-only-p model) 0
+                                    (host-model-max-object-bytes model)))
              (valid
                (and (object-model-checkpoint-supported-p model mode)
+                    (member (host-model-external-staging-only-p model) '(nil t))
+                    (typep (host-model-max-object-bytes model) '(integer 1 #.most-positive-fixnum))
                     (eq model (configuration-object-model configuration))
                     (eq (host-model-layout model) (configuration-layout configuration))
                     (not (host-model-variant-publishing-p model))
@@ -166,6 +170,10 @@
                     (%host-checkpoint-handle-pool-p model)
                     (loop for stage across (host-model-stages model) always
                       (and (host-staged-object-p stage) (eq model (host-staged-object-model stage))
+                           (typep (host-staged-object-bytes stage) '(simple-array (unsigned-byte 8) (*)))
+                           (typep (host-staged-object-words stage) 'simple-vector)
+                           (= (length (host-staged-object-bytes stage)) stage-byte-budget)
+                           (= (length (host-staged-object-words stage)) (ceiling stage-byte-budget 8))
                            (member (host-staged-object-state stage) '(:free :active :installed))
                            (or (eq (host-staged-object-state stage) :free)
                                (and (typep (host-staged-object-generation stage)

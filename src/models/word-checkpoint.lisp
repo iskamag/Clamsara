@@ -124,8 +124,12 @@
 (defmethod object-model-checkpoint-valid-p ((model bound-word-object-model) configuration mode)
   (handler-case
       (let* ((cells (/ (- (model-limit model) (model-base model)) 8))
+             (stage-byte-budget (if (external-staging-only-p model) 0 (maximum model)))
              (valid
                (and (object-model-checkpoint-supported-p model mode)
+                    (member (external-staging-only-p model) '(nil t))
+                    (typep (maximum model) '(integer 8 #.most-positive-fixnum))
+                    (zerop (mod (maximum model) 8))
                     (eq model (configuration-object-model configuration))
                     (eq (model-layout model) (configuration-layout configuration))
                     (typep cells '(integer 1 #.most-positive-fixnum))
@@ -145,8 +149,10 @@
                     (loop for stage across (stages model) for i from 0 always
                       (and (staged-object-p stage) (eq model (staged-object-owner stage))
                            (= i (staged-object-index stage))
-                           (= (length (staged-object-bytes stage)) (maximum model))
-                           (= (length (staged-object-words stage)) (/ (maximum model) 8))
+                           (typep (staged-object-bytes stage) '(simple-array (unsigned-byte 8) (*)))
+                           (typep (staged-object-words stage) 'simple-vector)
+                           (= (length (staged-object-bytes stage)) stage-byte-budget)
+                           (= (length (staged-object-words stage)) (/ stage-byte-budget 8))
                            (or (and (eq :free (staged-object-state stage))
                                     (null (staged-object-address stage)) (null (staged-object-kind stage))
                                     (typep (staged-object-generation stage) '(integer 0 #.most-positive-fixnum))

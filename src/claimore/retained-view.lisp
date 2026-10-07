@@ -493,19 +493,33 @@ The covering-stop binding below executes only after committed space reclamation.
 (defgeneric bind-retained-nursery-capture (plan capture)
   (:documentation "Cold bind a fixed reusable view cohort to MGC completion.
 An extended plan supplies its own method/static composite class. The supplied
-reference method rejects unknown mixins before changing class."))
-(defmethod bind-retained-nursery-capture ((plan claimore-reference-plan) capture)
+reference method rejects unknown mixins before changing class. Every binding
+method first calls %REQUIRE-RETAINED-NURSERY-BINDING: binding is permitted only
+in :CONSTRUCTION with no configuration, before the ownership graph is frozen."))
+(defun %require-retained-nursery-binding (plan capture)
+  "Shared cold owner/lifecycle/geometry preflight for ordinary bind methods.
+Keep each method's exact static-class opt-in separate from this authority test."
+  (unless (typep plan 'claimore-reference-plan)
+    (%runtime-reject :invalid-retained-view-binding))
+  ;; Reject before capture access or class mutation. Neither a still-initialized
+  ;; plan nor an artificially restored :CONSTRUCTION phase may attach owners
+  ;; after a configuration has acquired/frozen the original component graph.
+  (unless (and (eq :construction (%plan-state plan)) (null (%plan-configuration plan)))
+    (%runtime-reject :retained-view-binding-not-cold))
   (unless (typep capture 'retained-nursery-capture)
     (%runtime-reject :invalid-retained-view-binding))
   (let ((view (aref (%retained-capture-views capture) 0)))
-  (unless (eq (%retained-space (%retained-source view)) (%mgc-space (%mgc-query plan)))
-    (%runtime-reject :invalid-retained-view-binding))
+    (unless (eq (%retained-space (%retained-source view)) (%mgc-space (%mgc-query plan)))
+      (%runtime-reject :invalid-retained-view-binding)))
+  (values))
+(defmethod bind-retained-nursery-capture ((plan claimore-reference-plan) capture)
+  (%require-retained-nursery-binding plan capture)
   (unless (or (eq (class-of plan) (find-class 'claimore-sliding-plan))
               (eq (class-of plan) (find-class 'claimore-reference-plan)))
     (%runtime-reject :retained-view-plan-composition-required))
   (change-class plan (if (typep plan 'claimore-sliding-plan)
                         'retained-view-sliding-plan 'retained-view-reference-plan)
-                :retained-capture capture)))
+                :retained-capture capture))
 (defmethod %prepare-plan-reclamation :around ((plan retained-view-plan-mixin) cycle)
   (if (and (eq :mgc (%cycle-algorithm cycle))
            (eq :empty (%retained-state (%plan-retained-view plan))))

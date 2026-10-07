@@ -454,6 +454,68 @@
       (check (eq :complete (shutdown-configuration configuration)) "Acknowledged private retirement did not allow shutdown")))
   1)
 
+(defun late-bind-history (abi starts sliding)
+  (let* ((rig (r::fixture abi starts 256 16
+                (lambda (space) (make-nursery-incoming-directory :space space :capacity 32 :movement-capacity 32))
+                nil 128
+                (lambda (nursery incoming spaces roots coordinator registry q)
+                  (make-claimore-reference-plan :nursery nursery :incoming incoming :spaces spaces
+                    :ovc-root-capacity (when sliding 1024)
+                    :root-client roots :coordinator coordinator :registry registry
+                    :diagnostics (make-simulator-diagnostics) :trace-capacity 16 :conditional-capacity 32
+                    :finalizer-capacity 8 :packing-quantum q
+                    :allocation-routes (list (list :nursery nursery :all) (list :outside (second spaces) :all))))
+                32 nil (lambda () (model-offer abi))))
+         (plan (r::rig-plan rig)) (configuration (r::rig-configuration rig))
+         (capture (make-retained-nursery-capture (r::rig-space rig) :root-capacity 1024))
+         (before-class (class-of plan)) (before-state (clamsara::%plan-state plan))
+         (order (clamsara::%configuration-initialization-order configuration))
+         (construction (clamsara::%configuration-construction configuration))
+         (state (gethash :configuration-auxiliary (clamsara::%context-resources construction)))
+         (manifest (clamsara::%simulator-resource-manifest (clamsara::%resource-state-release-capability state)))
+         (manifest-copy (copy-seq manifest))
+         (object (r::allocate rig)) (model (r::rig-model rig)))
+    (r::root rig 0 object) (set-byte abi model object 15 77)
+    (let ((condition (handler-case (progn (bind-retained-nursery-capture plan capture) nil)
+                       (runtime-rejection (c) c))))
+      (unless condition
+        (error "Published plan changed from ~S to ~S; new payload model=~S, frozen manifest unchanged=~S"
+               (class-name before-class) (class-name (class-of plan))
+               (clamsara::%retained-payload-model
+                 (clamsara::%retained-payload (retained-nursery-capture-view capture 0)))
+               (equalp manifest manifest-copy)))
+      (check (eq :retained-view-binding-not-cold (runtime-rejection-reason condition)) "Late bind used the wrong refusal"))
+    (check (and (eq before-class (class-of plan)) (eq before-state (clamsara::%plan-state plan))
+                (eq configuration (clamsara::%plan-configuration plan))
+                (eq order (clamsara::%configuration-initialization-order configuration))
+                (equalp manifest manifest-copy) (not (typep plan 'retained-view-plan-mixin))
+                (zerop (held-stage-count model))) "Late bind changed actual owners or frozen inventory")
+    (dotimes (i 2)
+      (let ((view (retained-nursery-capture-view capture i)))
+        (check (and (eq :empty (clamsara::%retained-state view))
+                    (null (clamsara::%retained-payload-model (clamsara::%retained-payload view)))
+                    (null (clamsara::%retained-buffer (clamsara::%retained-payload view)))) "Late bind initialized unowned backing")))
+    ;; Lifecycle rejection precedes invalid capture access/type as well.
+    (check (eq :retained-view-binding-not-cold
+               (handler-case (progn (bind-retained-nursery-capture plan nil) nil)
+                 (runtime-rejection (c) (runtime-rejection-reason c)))) "Invalid capture obscured late lifecycle refusal")
+    ;; Independent cold corruption control: phase alone cannot reopen the
+    ;; already-bound configuration's ownership graph. Restore outside entry.
+    (unwind-protect
+         (progn
+           (setf (clamsara::%plan-state plan) :construction)
+           (check (eq :retained-view-binding-not-cold
+                      (handler-case (progn (bind-retained-nursery-capture plan nil) nil)
+                        (runtime-rejection (c) (runtime-rejection-reason c))))
+                  "Configuration ownership was ignored when phase looked cold"))
+      (setf (clamsara::%plan-state plan) before-state))
+    (check (and (valid-reference-p model object) (= 16 (object-size model object))) "Late bind changed actual heap")
+    (check (= 77 (ecase abi
+                   (:host (clamsara::host-object-payload-read model object 15))
+                   (:word (clamsara.word-model:word-model-payload-byte model object 15)))) "Late bind changed payload")
+    (r::close-rig rig))
+  1)
+
 (defun run-retained-view-tests ()
   (let ((additional 0))
   (dolist (abi '(:host :word))
@@ -465,6 +527,8 @@
       (incf additional (staged-byte-history abi starts))
       (incf additional (consumer-capacity-history abi starts))
       (incf additional (inventory-shutdown-history abi starts))
+      (incf additional (late-bind-history abi starts nil))
+      (incf additional (late-bind-history abi starts t))
       (dolist (kind '(:error :throw))
         (incf additional (unknown-copy-history abi starts kind))
         (incf additional (unknown-release-history abi starts kind)))))

@@ -65,6 +65,7 @@
    #:workload-provider-temporary-capacity
    #:workload-provider-temporary-locations
    #:workload-runtime
+   #:make-workload-runtime-receiver
    #:make-workload-runtime
    #:close-workload-runtime
    #:run-workload-smoke

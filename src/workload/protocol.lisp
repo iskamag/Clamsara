@@ -168,13 +168,38 @@ No benchmark source is read or compiled here."
     (unless context
       (error 'workload-capability-error :operation 'bind-mutator
              :reason :rejected))
-    (make-instance 'workload-environment
+    (let ((environment
+            (make-instance 'workload-environment
                    :configuration configuration :model model
                    :barrier barrier :root-client root-client
                    :root-provider root-provider :root-token root-token
                    :root-locations root-locations :execution execution :allocation-domain allocation-domain
                    :context context :kinds kinds :word-bytes word-bytes
                    :array-header-bytes array-header-bytes :stack-size stack-size)))
+      ;; Ordinary construction/initialization hooks may return or initialize
+      ;; another owner's object. Only the exact admitted inputs may become this
+      ;; workload's authority. Subclasses with those bindings remain valid.
+      (unless (and (typep environment 'workload-environment)
+                   (eq configuration (workload-configuration environment))
+                   (eq model (workload-model environment))
+                   (eq barrier (workload-barrier environment))
+                   (eq context (workload-context environment))
+                   (eq root-client (workload-root-client environment))
+                   (eq root-provider (workload-root-provider environment))
+                   (eq root-token (workload-root-token environment))
+                   (eq root-locations (workload-root-locations environment))
+                   (eq execution (workload-execution environment))
+                   (eq allocation-domain (workload-allocation-domain environment))
+                   (eq kinds (workload-kinds environment))
+                   (eql word-bytes (workload-word-bytes environment))
+                   (eql array-header-bytes (workload-array-header-bytes environment))
+                   (eql stack-size (workload-stack-size environment))
+                   (not (workload-closed-p environment)))
+        ;; Keep unknown constructor effects/binding prefixes owned. There is
+        ;; no authority to close a substituted environment or guess cancellation.
+        (error 'workload-capability-error :operation 'make-workload-environment
+               :reason :environment-binding-substituted))
+      environment)))
 
 (defun close-workload-environment (environment)
   "Unbind ENVIRONMENT once.  A stop-owned context reports RETRY explicitly."

@@ -12,13 +12,35 @@
   roots root-provider root-token configuration context environment
   model clients plan coordinator address-space from-space to-space)
 
+(defun make-workload-runtime-receiver ()
+  "Reserve a caller-owned record before MAKE-WORKLOAD-RUNTIME installation.
+No services are constructed here. Keep this receiver across unknown exits to
+retain the exact services published before Maclina setup begins."
+  (%make-workload-runtime))
+
+(defun %fresh-workload-runtime-receiver-p (receiver)
+  (and (workload-runtime-p receiver)
+       (null (workload-runtime-roots receiver))
+       (null (workload-runtime-root-provider receiver))
+       (null (workload-runtime-root-token receiver))
+       (null (workload-runtime-configuration receiver))
+       (null (workload-runtime-context receiver))
+       (null (workload-runtime-environment receiver))
+       (null (workload-runtime-model receiver))
+       (null (workload-runtime-clients receiver))
+       (null (workload-runtime-plan receiver))
+       (null (workload-runtime-coordinator receiver))
+       (null (workload-runtime-address-space receiver))
+       (null (workload-runtime-from-space receiver))
+       (null (workload-runtime-to-space receiver))))
+
 (defun make-workload-runtime
     (&key (base 4096) (extent (* 32 1024 1024)) (quantum 16)
           (page-size 256) (object-capacity nil)
           (max-object-bytes (* 8 1024 1024))
           (root-capacity 131072) (root-provider-capacity 4)
           (execution :workload) (allocation-domain :default)
-          plan-factory plan-extent)
+          plan-factory plan-extent receiver)
   "Construct a real workload environment.
 
 The default plan is the SemiSpace reference collector over two equal `extent`
@@ -29,7 +51,16 @@ already-constructed roots/coordinator/diagnostics/registry) and PLAN-EXTENT
 and the host model's opaque variable-size generic, single-float and integer
 array kinds, plus scan-zero bignums with immediate sign/limb words. Variable
 sizes use opaque rules and indexed layouts, never a slot vector proportional to
-element count."
+element count.
+
+Supply a fresh MAKE-WORKLOAD-RUNTIME-RECEIVER to retain ownership across unknown
+Maclina installation exits. Before setup executes, that exact record holds the
+environment, configuration, contexts and all constructed services. Original
+ERROR/THROW exits are unchanged and do not acknowledge teardown. This receipt
+does not promise recovery of an earlier unknown construction/registration exit."
+  (when (and receiver (not (%fresh-workload-runtime-receiver-p receiver)))
+    (error 'workload-capability-error :operation 'make-workload-runtime
+           :reason :runtime-receiver-not-fresh))
   (unless (and (plusp extent) (plusp quantum) (zerop (mod extent quantum))
                (zerop (mod base quantum)) (> extent (* 2 quantum)))
     (error 'workload-capability-error :operation 'make-workload-runtime
@@ -39,13 +70,18 @@ element count."
            :reason :unsupported-host-limb-width))
   (let* ((required-object-capacity (ceiling (* 2 extent) quantum))
          (effective-object-capacity (or object-capacity
-                                        required-object-capacity)))
+                                        required-object-capacity))
+         (runtime (or receiver (make-workload-runtime-receiver))))
     (unless (and (integerp effective-object-capacity)
                  (>= effective-object-capacity required-object-capacity))
       (error 'workload-capability-error :operation 'make-workload-runtime
              :reason (list :object-capacity-too-small
                            effective-object-capacity
                            required-object-capacity)))
+    ;; Reserve the supplied identity before extensible cold constructors or
+    ;; a caller plan factory can reenter. An earlier unknown construction exit
+    ;; keeps this reservation; it never makes the same receiver fresh again.
+    (setf (workload-runtime-configuration runtime) :constructing)
     (let* ((finalizer-capacity 128)
            (semi-domain-0
            (make-metadata-domain :base base :limit (+ base extent)
@@ -202,15 +238,26 @@ element count."
                              root-provider)
             :array-header-bytes 16
             :kinds kinds)))
-    ;; Maclina setup initializes the fixed VM and retargets the provider before
-    ;; any source form or benchmark allocation executes.
-    (setup-workload-maclina environment)
-    (%make-workload-runtime
-     :roots roots :root-provider root-provider :root-token root-token
-     :configuration configuration :context context :environment environment
-     :model model :clients clients :plan plan :coordinator coordinator
-     :address-space address-space :from-space (and (not plan-factory) semi-from)
-     :to-space (and (not plan-factory) semi-to)))))
+      ;; Publish the caller's exact owner before any environment-local native
+      ;; method or VM setup effects. Unknown setup exits leave this inventory
+      ;; reachable without intercepting/replacing the original exit.
+      (setf (workload-runtime-roots runtime) roots
+            (workload-runtime-root-provider runtime) root-provider
+            (workload-runtime-root-token runtime) root-token
+            (workload-runtime-configuration runtime) configuration
+            (workload-runtime-context runtime) context
+            (workload-runtime-environment runtime) environment
+            (workload-runtime-model runtime) model
+            (workload-runtime-clients runtime) clients
+            (workload-runtime-plan runtime) plan
+            (workload-runtime-coordinator runtime) coordinator
+            (workload-runtime-address-space runtime) address-space
+            (workload-runtime-from-space runtime) (and (not plan-factory) semi-from)
+            (workload-runtime-to-space runtime) (and (not plan-factory) semi-to))
+      ;; Setup initializes the fixed VM and retargets the provider before any
+      ;; source form or benchmark allocation executes.
+      (setup-workload-maclina environment)
+      runtime)))
 
 (defun close-workload-runtime (runtime)
   "Collect dead workload payload, then release this runtime's owned services.
@@ -224,6 +271,9 @@ and retry. The discharge collection may move live objects on rejection."
         (context (workload-runtime-context runtime))
         (provider (workload-runtime-root-provider runtime)))
     (unless configuration (return-from close-workload-runtime (values)))
+    (when (eq configuration :constructing)
+      (error 'workload-error :operation 'close-workload-runtime
+             :reason :incomplete-runtime-construction))
     (let ((vm (workload-provider-vm provider)))
       (when (or (plusp (workload-provider-frame-count provider))
                 (and vm (or (plusp (maclina.vm-cross::vm-stack-top vm))

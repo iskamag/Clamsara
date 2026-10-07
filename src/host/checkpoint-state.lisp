@@ -39,10 +39,15 @@
            (%host-checkpoint-value-p model
              (aref words (+ first (/ (host-weak-location-description-offset description) 8)))))
          (loop for description across (host-object-kind-description-ephemeron-descriptions kind) always
-           (and (%host-checkpoint-value-p model
-                  (aref words (+ first (/ (host-ephemeron-description-key-offset description) 8))))
-                (%host-checkpoint-value-p model
-                  (aref words (+ first (/ (host-ephemeron-description-value-offset description) 8)))))))))
+           ;; Inactivity belongs to the value encoding. An uncleared dead key
+           ;; remains a represented word without granting referent liveness.
+           (let ((value (aref words (+ first (/ (host-ephemeron-description-value-offset description) 8)))))
+             (and (%host-checkpoint-value-p model value)
+                  (let ((key (aref words (+ first (/ (host-ephemeron-description-key-offset description) 8)))))
+                    (if (reference-encoding-equal-p
+                         model value (host-ephemeron-description-cleared-value description))
+                        (%host-admitted-reference-value-p model key)
+                        (%host-checkpoint-value-p model key)))))))))
 
 (defun %host-checkpoint-handle-pool-p (model)
   (let ((pool (host-model-handles model)) (active 0) (free 0)

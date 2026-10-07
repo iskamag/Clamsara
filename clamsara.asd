@@ -336,6 +336,7 @@
                              (asdf:test-op :clamsara/runtime/space-selection/test)
                              (asdf:test-op :clamsara/runtime/conditionals/test)
                              (asdf:test-op :clamsara/runtime/checkpoint/test)
+                             (asdf:test-op :clamsara/runtime/checkpoint-ephemerons/test)
                              (asdf:test-op :clamsara/acceptance/test)
                              (asdf:test-op :clamsara/quality/driver-quiescence/test)
                              (asdf:test-op :clamsara/quality/stateful/test)
@@ -374,6 +375,17 @@
                           (uiop:symbol-call :clamsara.runtime.checkpoint-owner.test
                                            :run-checkpoint-owner-tests))
                (error "Collector checkpoint protocol failed"))))
+
+(asdf:defsystem :clamsara/runtime/checkpoint-ephemerons/test
+  :version "0.1.0"
+  :description "Value-first inactive ephemerons after collection and settled restart."
+  :depends-on (:clamsara/quality/support :clamsara/word-model)
+  :components ((:file "test/runtime/checkpoint-ephemerons"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (unless (uiop:symbol-call :clamsara.runtime.checkpoint-ephemerons.test
+                                      :run-checkpoint-ephemeron-tests)
+               (error "Inactive ephemeron checkpoint failed"))))
 
 (asdf:defsystem :clamsara/quality/barrier-final/test
   :version "0.1.0"

@@ -38,6 +38,27 @@
                    (* 2 (length (kind-description-ephemerons kind))))) (kind-description-bytes kind))))
 (defmethod object-model-checkpoint-supported-p ((model bound-word-object-model) mode)
   (and (eq mode :settled) (eq (class-of model) (find-class 'bound-word-object-model))))
+
+(defun checkpoint-kind-words-p (model kind words first)
+  (let* ((ordinary-count (+ (length (kind-description-strong kind))
+                            (length (kind-description-weak kind))))
+         (pairs (kind-description-ephemerons kind))
+         (tail (+ ordinary-count (* 2 (length pairs)))))
+    (and (loop for i below ordinary-count always
+           (checkpoint-word-value-p model (aref words (+ first i))))
+         (loop for pair across pairs for i from ordinary-count by 2 always
+           ;; Do not resolve inactive key bits through the installed heap.
+           ;; Their scalar representation remains checked without rooting them.
+           (let ((value (aref words (+ first i 1))))
+             (and (checkpoint-word-value-p model value)
+                  (let ((key (aref words (+ first i))))
+                    (if (reference-encoding-equal-p model value (ephemeron-description-value pair))
+                        (or (immediate-p key) (valid-reference-p model key))
+                        (checkpoint-word-value-p model key))))))
+         ;; Keep the previous admission of represented padding words too.
+         (loop for i from tail below (/ (kind-description-bytes kind) 8) always
+           (checkpoint-word-value-p model (aref words (+ first i)))))))
+
 (defun checkpoint-handle-pool-p (model)
   (let ((pool (handles model)) (limit (length (handles model))) (active 0) (free 0))
     (unless (loop for handle across pool for index from 0 always
@@ -134,8 +155,8 @@
                                     (typep (staged-object-generation stage) '(integer 1 #.most-positive-fixnum))
                                     (checkpoint-kind-p model (staged-object-kind stage))
                                     (= (staged-object-size stage) (kind-description-bytes (staged-object-kind stage)))
-                                    (loop for j below (/ (staged-object-size stage) 8) always
-                                      (checkpoint-word-value-p model (aref (staged-object-words stage) j)))))))
+                                    (checkpoint-kind-words-p model (staged-object-kind stage)
+                                                             (staged-object-words stage) 0)))))
                     (loop for i below cells for address = (+ (model-base model) (* 8 i))
                           for size = (aref (sizes model) i) always
                       (and (typep (aref (generations model) i) '(integer 0 #.most-positive-fixnum))
@@ -154,8 +175,7 @@
                                       (plusp (aref (generations model) i))
                                       (checkpoint-word-value-p model (word-reference address))
                                       (<= size (- (model-limit model) address))
-                                      (loop for j below (/ size 8) always
-                                        (checkpoint-word-value-p model (aref (words model) (+ i j)))))))
+                                      (checkpoint-kind-words-p model kind (words model) i))))
                            (or (and (= -1 (aref (installed-stage-indices model) i))
                                     (eql 0 (aref (installed-stage-generations model) i)))
                                (and (<= 0 (aref (installed-stage-indices model) i))

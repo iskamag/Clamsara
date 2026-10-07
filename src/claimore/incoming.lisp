@@ -29,6 +29,15 @@
    (refusal :initform (make-condition 'runtime-rejection :reason :invalid-reference-value)
             :reader %ni-refusal)))
 
+(defmethod deactivate-component ((directory nursery-incoming-directory) construction)
+  (declare (ignore construction))
+  (unless (and (eq :idle (%ni-phase directory)) (zerop (%ni-count directory))
+               (null (%ni-journal directory)))
+    (%runtime-reject :incoming-locations-still-owned))
+  (setf (%ni-rows directory) nil (%ni-buckets directory) nil (%ni-seen directory) nil
+        (%ni-free directory) nil)
+  (fill (%ni-cursor directory) nil) (values))
+
 (defmethod visit-reference-location ((directory nursery-incoming-directory) id location)
   (declare (ignore id)) (%ni-stage-moved-location directory location))
 (defmethod visit-weak-descriptor ((directory nursery-incoming-directory) id location clear)

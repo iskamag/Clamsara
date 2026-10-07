@@ -42,6 +42,12 @@ authorize reopening allocation. A space invocation visits its fixed owner set.")
   ((facts :initarg :facts :reader %nr-rule-facts)
    (refusal :initform (make-condition 'runtime-rejection :reason :invalid-reference-value)
             :reader %nr-refusal)))
+
+(defmethod deactivate-component ((facts nursery-relations) construction)
+  (declare (ignore construction))
+  (fill (%nr-planes facts) nil)
+  (setf (%nr-indices facts) nil (%nr-representatives facts) nil
+        (%nr-rebuild-cycle facts) nil) (values))
 (defclass claimore-nursery-space (marksweep-space)
   ((relations :initarg :relations :reader %nursery-relations)
    (metadata-owners :initarg :metadata-owners :reader %nursery-metadata-owners)))

@@ -144,6 +144,10 @@
 (defclass %ct-model () ())
 (defclass %ct-bound-model ()
   ((layout :initarg :layout) (bindings :initarg :bindings)))
+(defmethod release-bound-object-model ((model %ct-bound-model) configuration)
+  (declare (ignore configuration))
+  (setf (slot-value model 'layout) nil (slot-value model 'bindings) nil)
+  (values :complete nil))
 (defmethod make-object-start-binding
     ((model %ct-model) space metadata)
   (declare (ignore model))

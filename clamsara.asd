@@ -406,6 +406,7 @@
                              (asdf:test-op :clamsara/construction/test)
                              (asdf:test-op :clamsara/construction/acquisition/test)
                              (asdf:test-op :clamsara/construction/host-acquisition/test)
+                             (asdf:test-op :clamsara/runtime/completed-backing/test)
                              (asdf:test-op :clamsara/host/test)
                              (asdf:test-op :clamsara/host/atomics/test)
                              (asdf:test-op :clamsara/host/fields/test)
@@ -774,6 +775,15 @@
                           (uiop:symbol-call :clamsara.runtime.retained-failure.test
                                             :run-retained-failure-test))
                (error "Collector lifecycle tests failed"))))
+
+(asdf:defsystem :clamsara/runtime/completed-backing/test
+  :version "0.1.0"
+  :depends-on (:clamsara/quality/support :clamsara/word-model :clamsara/claimore/retained-view/test)
+  :components ((:file "test/runtime/completed-backing"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (unless (uiop:symbol-call :clamsara.runtime.completed-backing.test :run-completed-backing-tests)
+               (error "Completed backing retirement failed"))))
 
 (asdf:defsystem :clamsara/tools
   :version "0.1.0"

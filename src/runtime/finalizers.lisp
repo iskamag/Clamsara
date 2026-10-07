@@ -186,10 +186,16 @@ by registration. Exhaustion rejects before publishing a record."
 
 (defmethod deactivate-component ((registry sequential-finalizer-registry) context)
   (declare (ignore context))
+  (when (plusp (%registry-pending-count registry)) (%runtime-reject :finalizers-still-pending))
   (when (%registry-provider-token registry)
     (unregister-root-provider (%registry-root-client registry)
                               (%registry-provider-token registry))
     (setf (%registry-provider-token registry) nil))
+  (setf (%registry-registrations registry) nil (%registry-referents registry) nil
+        (%registry-supports registry) nil (%registry-callbacks registry) nil
+        (%registry-states registry) nil (%registry-tokens registry) nil
+        (%registry-pending registry) nil (%registry-token-reserve registry) nil
+        (%registry-locations registry) nil)
   (values))
 
 (defmethod map-provider-roots ((registry sequential-finalizer-registry) function)

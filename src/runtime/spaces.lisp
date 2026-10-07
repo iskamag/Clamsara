@@ -46,6 +46,20 @@
   ((promotion-allocator :initform nil :accessor %space-promotion-allocator)
    (promotion-cycle :initform nil :accessor %space-promotion-cycle)))
 
+(defmethod deactivate-component ((allocator runtime-allocator) context)
+  (declare (ignore context))
+  (setf (%allocator-last-valid-p allocator) nil) (values))
+(defmethod deactivate-component :after ((allocator free-list-runtime-allocator) context)
+  (declare (ignore context))
+  (setf (%free-starts allocator) nil (%free-limits allocator) nil) (values))
+(defmethod deactivate-component ((space runtime-space) context)
+  (when (%space-allocator space) (deactivate-component (%space-allocator space) context))
+  (values))
+(defmethod deactivate-component :after ((space promotion-space) context)
+  (when (%space-promotion-allocator space)
+    (deactivate-component (%space-promotion-allocator space) context))
+  (setf (%space-promotion-cycle space) nil) (values))
+
 (defmethod %prepare-allocation-metadata ((space runtime-space) context address charged-bytes)
   (declare (ignore space context address charged-bytes)) (values))
 (defmethod %finish-allocation-metadata ((space runtime-space) context reference)
@@ -635,6 +649,12 @@
    (reclaim-cursor :initform 0 :accessor %marksweep-reclaim-cursor)
    (reclaim-free-start :initform 0 :accessor %marksweep-reclaim-free-start)
    (reclaim-callback :initform nil :accessor %marksweep-reclaim-callback)))
+
+(defmethod deactivate-component :after ((space marksweep-space) context)
+  (declare (ignore context))
+  (setf (%marksweep-active-starts space) nil (%marksweep-active-limits space) nil
+        (%marksweep-candidate-starts space) nil (%marksweep-candidate-limits space) nil
+        (%marksweep-reclaim-cycle space) nil) (values))
 
 (defmethod component-resources ((space marksweep-space))
   (let ((entries (* 4 (%marksweep-descriptor-capacity space))))

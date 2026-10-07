@@ -141,10 +141,14 @@
           (check (zerop operations) "Companion/query loaded or stored a reference")
           (multiple-value-bind (stage bytes) (copy-object-to-staging model source 16384 128)
             (declare (ignore bytes))
-            (map-staged-ephemeron-descriptors model stage
-              (lambda (id key value cp ck cv)
-                (declare (ignore id value cp ck cv))
-                (check (rejected-p (lambda () (call-with-ephemeron-companion model key #'values))) "Staged companion accepted")))))))))
+            (unwind-protect
+                 (map-staged-ephemeron-descriptors model stage
+                   (lambda (id key value cp ck cv)
+                     (declare (ignore id value cp ck cv))
+                     (check (rejected-p (lambda () (call-with-ephemeron-companion model key #'values))) "Staged companion accepted")))
+              (check (equal '(:released :complete nil)
+                            (multiple-value-list (release-staged-object model stage)))
+                     "Companion fixture did not release its exact stage"))))))))
 
 (defun movement-hash-history (factory)
   (let ((*mutable-id* (list :stable)))
@@ -170,10 +174,13 @@
              (host-p (typep model 'clamsara::host-object-model))
              (address (+ 80 (reference-address model source)))
              (destination (and host-p (allocate-holder world)))
-             (future (or destination (clamsara.word-model:word-reference address))))
+             (future (or destination (clamsara.word-model:word-reference address)))
+             (stage-releasable t))
         (when host-p (metadata-reset (space-object-start-map (world-space world)) address))
         (multiple-value-bind (stage bytes) (copy-object-to-staging model source 16384 128)
           (declare (ignore bytes))
+          (unwind-protect
+               (progn
           ;; Cancel a prepared future lease and reuse exactly the same finite pool.
           (multiple-value-bind (handle status reason)
               (make-staged-reference-location-handle model stage :ephemeron-key :middle future)
@@ -184,7 +191,9 @@
                 (value (make-staged-reference-location-handle model stage :ephemeron-value :middle future)))
             (check (and key value) "Released future capacity not reusable")
             (unless host-p (setf destination (allocate-holder world)))
+            (setf stage-releasable nil)
             (install-staged-object model stage destination)
+            (setf stage-releasable t)
             (when host-p (metadata-set (space-object-start-map (world-space world)) address 1))
             (dolist (handle (list key value))
               (check (eq :present
@@ -192,7 +201,11 @@
                            (lambda (loc)
                              (check (= 2 (nth-value 4 (describe-reference-location model loc))) "Installed hash/ordinal lost")
                              (call-with-ephemeron-companion model loc #'values)))) "Installed pair handle stale")
-              (release-ok model handle))))))))
+              (release-ok model handle))))
+            (when stage-releasable
+              (check (equal '(:released :complete nil)
+                            (multiple-value-list (release-staged-object model stage)))
+                     "Staged lifecycle fixture did not release its exact stage"))))))))
 
 (defun physical-pool-history (factory)
   (let ((*mutable-id* (list :stable)))

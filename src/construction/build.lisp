@@ -151,6 +151,12 @@
       (%reject :resource-release-outside-lifecycle
                (list (%resource-description-path
                       (%resource-state-description state)))))
+    (when (and (eq identity :configuration-auxiliary)
+               (eq (%context-state construction) :closing)
+               (not (member (%configuration-runtime-state
+                             (construction-configuration construction))
+                            '(:model-released :backing-retired) :test #'eq)))
+      (%reject :object-model-backing-still-owned))
     (%release-acquired-construction-resource
      (configuration-clients (construction-configuration construction))
      (%resource-state-release-capability state))
@@ -891,6 +897,45 @@ A failed cleanup retains its exact entry and all older owners."
               '%drain-configuration-runtime :runtime-drain-unavailable)
              configuration)))
 
+(defmethod release-bound-object-model :around
+    (model (configuration %configuration))
+  ;; The framework owns lifecycle admission; the ordinary model method owns
+  ;; its representation and actual leases. Neither inspects the other's slots.
+  (unless (and (eq model (%configuration-object-model configuration))
+               (%configuration-object-model-bound-p configuration)
+               (eq :closing (%configuration-state configuration))
+               (eq :drained (%configuration-runtime-state configuration))
+               (= (%configuration-shutdown-deactivation-index configuration)
+                  (length (%configuration-initialization-order configuration))))
+    (%reject :object-model-retirement-outside-lifecycle))
+  (call-next-method))
+
+(defun %retire-construction-resource-aliases (configuration)
+  ;; All whole release calls have acknowledged. Keep numeric accounts and IDs,
+  ;; but remove the builder's strong aliases in two linear passes (no per-entry
+  ;; account search). Retrying an interrupted pass is idempotent.
+  (maphash (lambda (identity state)
+             (declare (ignore identity))
+             (setf (%resource-state-handle state) nil
+                   (%resource-state-acquired-p state) nil))
+           (%context-resources (%configuration-construction configuration)))
+  (loop for account across (%configuration-capacity-account configuration)
+        do (setf (%capacity-account-entry-handle account) nil))
+  (values))
+
+(defmethod shutdown-configuration :around ((configuration %configuration))
+  ;; Full owner methods may invoke public lifecycle operations themselves.
+  ;; Keep one invocation's authority through every qualifier and unknown exit,
+  ;; so an inner call cannot acknowledge backing before an outer call does.
+  (let ((construction (%configuration-construction configuration)))
+    (when (%context-current-acquisition construction)
+      (%reject :shutdown-busy))
+    (setf (%context-current-acquisition construction) configuration)
+    (unwind-protect
+         (call-next-method)
+      (when (eq configuration (%context-current-acquisition construction))
+        (setf (%context-current-acquisition construction) nil)))))
+
 (defmethod shutdown-configuration ((configuration %configuration))
   (case (%configuration-state configuration)
     (:complete (return-from shutdown-configuration (values :complete nil)))
@@ -906,31 +951,48 @@ A failed cleanup retains its exact entry and all older owners."
     (:closing nil)
     (otherwise
      (%reject :configuration-not-published)))
-  (multiple-value-bind (status reason)
-      (%drain-runtime-for-shutdown configuration)
-    (case status
-      (:retained
-       (return-from shutdown-configuration (values :retained reason)))
-      (:complete nil)
-      (otherwise
-       (%reject :invalid-runtime-drain-result))))
+  (unless (%configuration-runtime-state configuration)
+    (multiple-value-bind (status reason)
+        (%drain-runtime-for-shutdown configuration)
+      (case status
+        (:retained
+         (return-from shutdown-configuration (values :retained reason)))
+        (:complete
+         (unless (null reason) (%reject :invalid-runtime-drain-result))
+         (setf (%configuration-runtime-state configuration) :drained))
+        (otherwise (%reject :invalid-runtime-drain-result)))))
   ;; Drained: consumers before dependencies, then exact transaction reverse.
   (let ((construction (%configuration-construction configuration)))
-    (loop with reverse-order =
-            (reverse (%configuration-initialization-order configuration))
-          for index from (%configuration-shutdown-deactivation-index
-                          configuration)
-          below (length reverse-order)
-          for component = (nth index reverse-order)
-          do (deactivate-component component construction)
-             (setf (%configuration-shutdown-deactivation-index configuration)
-                   (1+ index)))
-    (loop for entry in (%context-transaction-log construction)
-          for index from 0
-          when (>= index (%configuration-shutdown-release-index configuration))
-            do (%release-transaction-entry entry configuration)
-               (setf (%configuration-shutdown-release-index configuration)
+    (when (eq :drained (%configuration-runtime-state configuration))
+      (loop for component in
+              (nthcdr (%configuration-shutdown-deactivation-index configuration)
+                      (reverse (%configuration-initialization-order configuration)))
+            for index from (%configuration-shutdown-deactivation-index configuration)
+            do (deactivate-component component construction)
+               (setf (%configuration-shutdown-deactivation-index configuration)
                      (1+ index)))
+      (let ((receipt (multiple-value-list
+                      (release-bound-object-model
+                       (%configuration-object-model configuration) configuration))))
+        (unless (and (= 2 (length receipt))
+                     (member (first receipt) '(:complete :retained) :test #'eq)
+                     (if (eq :complete (first receipt)) (null (second receipt))
+                         (second receipt)))
+          (%reject :invalid-object-model-retirement-result))
+        (when (eq :retained (first receipt))
+          (return-from shutdown-configuration (values :retained (second receipt))))
+        (setf (%configuration-runtime-state configuration) :model-released)))
+    (when (eq :model-released (%configuration-runtime-state configuration))
+      (loop for entry in (%context-transaction-log construction)
+            for index from 0
+            when (>= index (%configuration-shutdown-release-index configuration))
+              do (%release-transaction-entry entry configuration)
+                 (setf (%configuration-shutdown-release-index configuration)
+                       (1+ index)))
+      (%retire-construction-resource-aliases configuration)
+      (setf (%configuration-runtime-state configuration) :backing-retired))
+    (unless (eq :backing-retired (%configuration-runtime-state configuration))
+      (%reject :invalid-runtime-retirement-state))
     (setf (%context-state construction) :released
           (%configuration-state configuration) :complete)
     (values :complete nil)))

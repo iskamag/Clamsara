@@ -52,6 +52,14 @@
    (cursor-line :initform 0 :accessor %immix-cursor-line)
    (last-cursor-line :initform 0 :accessor %immix-last-cursor-line)))
 
+(defmethod deactivate-component :after ((allocator immix-runtime-allocator) context)
+  (declare (ignore context))
+  (setf (%immix-allocator-free allocator) nil) (values))
+(defmethod deactivate-component :after ((space immix-space) context)
+  (declare (ignore context))
+  (setf (%immix-free-lines space) nil (%immix-candidate-free-lines space) nil
+        (%immix-current-cycle space) nil) (values))
+
 (defun %immix-line-count (space)
   (ceiling (%space-extent space) (%immix-line-size space)))
 

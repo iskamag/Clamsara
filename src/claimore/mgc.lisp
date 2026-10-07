@@ -16,6 +16,11 @@
 (defclass claimore-reference-plan (sequential-runtime-plan)
   ((query :initarg :query :reader %mgc-query)))
 
+(defmethod deactivate-component ((query nursery-mgc-query) construction)
+  (declare (ignore construction))
+  (setf (%mgc-pins query) nil (%mgc-cycle query) nil (%mgc-ready-p query) nil)
+  (fill (%mgc-cursor query) nil) (values))
+
 (declaim (ftype function %make-nursery-slide))
 (defun make-claimore-reference-plan (&key nursery incoming spaces (pass-limit 16) ovc-root-capacity
       root-client coordinator diagnostics registry trace-capacity conditional-capacity

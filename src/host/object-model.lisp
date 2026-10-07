@@ -69,7 +69,7 @@ actual admitted element count; no per-object layout vector is made."
 
 (defstruct (host-base-reference-pool (:constructor %make-host-base-reference-pool)
                                    (:print-object %print-host-base-reference-pool))
-  (references nil :read-only t) (owners nil :read-only t))
+  references (owners nil :read-only t))
 
 (defstruct (host-base-reference-owner (:constructor %make-host-base-reference-owner)
                                     (:print-object %print-host-base-reference-owner))
@@ -268,6 +268,56 @@ actual admitted element count; no per-object layout vector is made."
    (bound-p :initarg :bound-p :initform nil :reader host-model-bound-p)))
 
 (defclass host-bound-object-model (host-object-model) ())
+
+(defmethod bind-object-model :before ((model host-bound-object-model) layout bindings)
+  (declare (ignore layout bindings))
+  (error "A bound object-model owner cannot be rebound"))
+
+(defmethod make-object-kind-description :before
+    ((model host-bound-object-model) name &key size-rule alignment-rule strong-layout
+                                             weak-descriptions ephemeron-descriptions)
+  (declare (ignore name size-rule alignment-rule strong-layout weak-descriptions ephemeron-descriptions))
+  (error "A bound object-model catalogue cannot be extended"))
+
+(defmethod release-bound-object-model ((model host-bound-object-model) configuration)
+  (declare (ignore configuration))
+  ;; Preflight every actual pool before revoking access or detaching any field.
+  ;; Historical generations and installed receipts are not active leases.
+  (when (host-model-bound-p model)
+    (unless (and (not (host-model-variant-publishing-p model))
+                 (zerop (host-model-handle-count model))
+                 (loop for location across (host-model-locations model)
+                       always (not (host-reference-location-active location)))
+                 (loop for handle across (host-model-handles model)
+                       always (and (not (host-location-handle-active handle))
+                                   (zerop (host-location-handle-borrows handle))))
+                 (loop for stage across (host-model-stages model)
+                       always (and (eq :free (host-staged-object-state stage))
+                                   (zerop (host-staged-object-borrows stage))
+                                   (null (host-staged-object-scratch-address stage))
+                                   (null (host-staged-object-future-address stage))))
+                 (every #'zerop (host-model-future-stages model)))
+      (return-from release-bound-object-model (values :retained :object-model-leases-held)))
+    (setf (slot-value model 'bound-p) nil))
+  ;; The manifest still owns every original backing until the whole GF ACK.
+  ;; A retry after an unknown qualifier/store exit finishes these same clears.
+  (let ((pool (%host-model-base-reference-pool model)))
+    (when pool (setf (host-base-reference-pool-references pool) nil)))
+  (when (host-model-stages model)
+    (loop for stage across (host-model-stages model) do
+      (setf (host-staged-object-bytes stage) nil (host-staged-object-words stage) nil)))
+  (setf (slot-value model 'arena) nil (slot-value model 'words) nil
+        (slot-value model 'sizes) nil (slot-value model 'alignments) nil
+        (slot-value model 'descriptor-kinds) nil (slot-value model 'descriptor-generations) nil
+        (slot-value model 'descriptor-counts) nil (slot-value model 'header-bits) nil
+        (slot-value model 'variants) nil (slot-value model 'variant-code-keys) nil
+        (slot-value model 'variant-code-rows) nil (slot-value model 'locations) nil
+        (slot-value model 'handles) nil (slot-value model 'free-handles) nil
+        (slot-value model 'stages) nil (slot-value model 'free-stages) nil
+        (slot-value model 'stage-receipts) nil (slot-value model 'future-stages) nil
+        (slot-value model 'bindings) nil (slot-value model 'routes) nil
+        (slot-value model 'layout) nil)
+  (values :complete nil))
 
 (defun host-model-base-references (model)
   (let ((pool (%host-model-base-reference-pool model)))
@@ -1173,6 +1223,7 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
        (host-reference-address reference)))
 
 (defmethod bound-object-model-layout ((model host-bound-object-model))
+  (%host-bound-model model)
   (host-model-layout model))
 
 (defun %simulator-model-layout (model)
@@ -1193,7 +1244,17 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
            (displacement (host-reference-displacement value))
            (tag (host-reference-tag value)))
        (if (and (typep address '(integer 0 #.most-positive-fixnum))
-                (typep index 'fixnum) (< -1 index (length (host-model-base-references model)))
+                (typep index 'fixnum) (<= 0 index)
+                ;; Immutable installed syntax domain survives pool retirement.
+                (let* ((pool (%host-model-base-reference-pool model))
+                       (owners (and pool (host-base-reference-pool-owners pool)))
+                       (last (and owners (plusp (length owners))
+                                  (aref owners (1- (length owners))))))
+                  ;; Installed owners are frozen in contiguous descriptor order.
+                  ;; The final endpoint is the same old vector-length domain,
+                  ;; without retaining that vector or scanning physical routes.
+                  (and last (< index (+ (host-base-reference-owner-descriptor-offset last)
+                                       (host-base-reference-owner-count last)))))
                 (typep displacement '(integer 0 #.most-positive-fixnum))
                 (< displacement most-positive-fixnum)
                 (<= displacement address) (<= displacement (host-model-max-interior-displacement model))
@@ -1697,6 +1758,7 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
          (and route (%host-route-start-p route start)))))
 
 (defun %host-validate-location (model location)
+  (%host-bound-model model)
   (unless (and (typep location 'host-reference-location)
                (eq model (host-reference-location-model location))
                (host-reference-location-active location))

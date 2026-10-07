@@ -327,7 +327,13 @@
                 (dolist (handle handles)
                   (check (eq :present (call-with-reference-location model handle
                                            (lambda (location) (load-reference model location))))
-                         "Installed handle missing"))
+                         "Installed handle missing")
+                  (check (equal '(:released :complete nil)
+                                (multiple-value-list (release-reference-location-handle model handle)))
+                         "Kind fixture did not release its exact installed handle"))
+                (check (equal '(:released :complete nil)
+                              (multiple-value-list (release-staged-object model stage)))
+                       "Kind fixture did not release its exact installed stage")
                 ;; Only temporary model-test destination is unpublished/retired.
                 ;; Real root/source objects are unchanged and collected below.
                 (metadata-reset map address)

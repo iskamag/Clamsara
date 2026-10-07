@@ -36,6 +36,8 @@
     (let* ((model (world-model world)) (a (allocate-node world 1)) (b (allocate-node world 2))
            (dead (allocate-node world 3)) (holder (allocate-conditional world))
            (eph-value (allocate-node world 4)) (handle nil) (escaped nil))
+      (unwind-protect
+           (progn
       (check (not (typep model 'clamsara::host-object-model)) "Independent model inherited host")
       (set-node-slot world a 1 b) (set-node-slot world a 2 b) (set-node-slot world b 1 a)
       (set-word-model-payload-byte model a 31 209)
@@ -88,7 +90,11 @@
       ;; Repeated move/death/reuse histories keep the same roots and representation.
       (dotimes (i 20)
         (let ((node (allocate-node world (+ 20 i)))) (set-world-root world 4 node))
-        (complete world) (check-equal (+ 20 i) (read-node-slot world (read-world-root world 4) 0))))))
+        (complete world) (check-equal (+ 20 i) (read-node-slot world (read-world-root world 4) 0))))
+        (when handle
+          (check (equal '(:released :complete nil)
+                        (multiple-value-list (release-reference-location-handle model handle)))
+                 "Graph fixture did not release its exact location handle"))))))
 
 (defun run-finalizer (algorithm)
   (with-quality-world (world :algorithm algorithm :extent 512 :model-factory #'model-offer)
@@ -104,9 +110,12 @@
 (defun run-staging ()
   (with-quality-world (world :algorithm :marksweep :extent 512 :model-factory #'model-offer)
     (let* ((model (world-model world)) (source (allocate-node world 5))
-           (destination nil) (future (word-reference (+ 4096 32))) (handle nil))
+           (destination nil) (future (word-reference (+ 4096 32))) (handle nil)
+           (stage-releasable t))
       (set-node-slot world source 1 source) (set-word-model-payload-byte model source 31 222)
       (multiple-value-bind (stage consumed) (copy-object-to-staging model source 8192 128)
+        (unwind-protect
+             (progn
         (check (= consumed 32) "Stage byte count")
         (multiple-value-bind (h status reason)
             (make-staged-reference-location-handle model stage :strong :left future)
@@ -117,16 +126,30 @@
         (setf destination (allocate-node world 6))
         (check (eql future destination) "Destination reservation mismatch")
         (check (eq :stale (call-with-reference-location model handle #'values)) "Ordinary allocation published staged handle")
+        (setf stage-releasable nil)
         (install-staged-object model stage destination)
+        (setf stage-releasable t)
         (check (eq :present (call-with-reference-location model handle
                              (lambda (location) (check (null (load-reference model location)) "Staged rewrite lost")))) "Future handle not installed")
         (check (= 222 (word-model-payload-byte model destination 31)) "Staged payload lost")
         (check-equal 5 (read-node-slot world destination 0)))
+          (when handle
+            (check (equal '(:released :complete nil)
+                          (multiple-value-list (release-reference-location-handle model handle)))
+                   "Staging fixture did not release its exact installed handle")
+            (setf handle nil))
+          (when stage-releasable
+            (check (equal '(:released :complete nil)
+                          (multiple-value-list (release-staged-object model stage)))
+                   "Staging fixture did not release its exact stage"))))
       (let* ((conditional (allocate-conditional world))
              (future (word-reference (+ (reference-address model conditional) 48))))
         (map-weak-descriptors model conditional
           (lambda (id location cleared) (declare (ignore id cleared)) (store-reference-raw model location source)))
         (multiple-value-bind (stage consumed) (copy-object-to-staging model conditional 8320 128)
+          (setf stage-releasable t)
+          (unwind-protect
+               (progn
           (check (= consumed 48) "Conditional staged size")
           (dolist (bad (list (list :unknown :left future)
                             (list :weak :missing future)
@@ -145,19 +168,31 @@
               (store-reference-raw model kl source) (store-reference-raw model vl destination)))
           (multiple-value-bind (h status reason)
               (make-staged-reference-location-handle model stage :ephemeron-value :eph future)
+            (unwind-protect
+                 (progn
             (check (and (eq status :complete) (null reason)) "Future conditional handle")
             (check (eq :stale (call-with-reference-location model h #'values)) "Conditional future resolved early")
             (let ((new (allocate-conditional world)))
               (check (eql new future) "Conditional future address")
               (check (eq :stale (call-with-reference-location model h #'values)) "Ordinary conditional allocation published staged handle")
+              (setf stage-releasable nil)
               (install-staged-object model stage new)
+              (setf stage-releasable t)
               (check (eq :cleared (weak-value model new)) "Staged weak correction lost")
               (multiple-value-bind (key value) (eph-values model new)
                 (check (and (= key source) (= value destination)) "Staged ephemeron values lost"))
               (check (eq :present (call-with-reference-location model h
                                    (lambda (location) (check (= destination (load-reference model location)) "Conditional future resolved wrong key"))))
                      "Conditional future stayed stale")
-              (set-world-root world 2 new)))))
+              (set-world-root world 2 new)))
+              (when h
+                (check (equal '(:released :complete nil)
+                              (multiple-value-list (release-reference-location-handle model h)))
+                       "Conditional fixture did not release its exact installed handle")))))
+            (when stage-releasable
+              (check (equal '(:released :complete nil)
+                            (multiple-value-list (release-staged-object model stage)))
+                     "Conditional fixture did not release its exact stage")))))
       (set-world-root world 0 source) (set-world-root world 1 destination) (complete world))))
 
 (defun run-allocation-rejection ()
@@ -215,6 +250,10 @@
            (set-world-root world 0 object)
            (complete world)
            (check-equal 44 (read-node-slot world (read-world-root world 0) 0)))
+      (when handle
+        (check (equal '(:released :complete nil)
+                      (multiple-value-list (release-reference-location-handle model handle)))
+               "Lifetime fixture did not release its exact location handle"))
       (close-quality-world world))
     (check (valid-reference-p model object) "Closed representation became immediate")
     (handler-case (progn (normalize-reference model object) (error "Released layout stayed live"))

@@ -205,6 +205,7 @@
    #:bind-mutator
    #:bind-object-model
    #:bound-object-model-layout
+   #:release-bound-object-model
    #:object-allocation-rejection
    #:provider-root-kind
    #:provider-root-load

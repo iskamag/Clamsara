@@ -66,10 +66,20 @@
                "Representation copy violated field clearing/source retention/payload")
         (field-write model neighbor destination 1)
         (let ((stage (copy-object-to-staging model source
-                                           (reference-address model destination) 32)))
-          (install-staged-object model stage destination)
-          (check (= 0 (field-read model neighbor destination))
-                 "Staged copy retained old destination field"))
+                                           (reference-address model destination) 32))
+              (releasable t))
+          (unwind-protect
+               (progn
+                 (setf releasable nil)
+                 (install-staged-object model stage destination)
+                 (setf releasable t)
+                 (check (= 0 (field-read model neighbor destination))
+                        "Staged copy retained old destination field"))
+            ;; Unknown full INSTALL exits preserve the exact scratch owner.
+            (when releasable
+              (check (equal '(:released :complete nil)
+                            (multiple-value-list (release-staged-object model stage)))
+                     "Field-copy fixture did not release its exact staging receipt"))))
         (check (rejected-p (lambda () (field-write model mark source 2)))
                "Invalid field value was admitted")
         (check (rejected-p (lambda () (field-read model mark (1+ address))))
@@ -152,7 +162,12 @@
                         (handler-case (progn (funcall function) nil)
                           (clamsara::host-protocol-error (condition)
                             (clamsara::host-error-reason condition))))
-                    "Field operation borrowed a released layout")))
+                    "Field operation borrowed a released layout"))
+           (let ((catalogue (offered-metadata-fields model)))
+             (check (rejected-p (lambda () (neighbor-field model)))
+                    "Retired field catalogue was reopened")
+             (check (equal catalogue (offered-metadata-fields model))
+                    "Rejected retired field offer changed the catalogue")))
       (close-quality-world world))))
 
 (defun run-host-field-tests ()

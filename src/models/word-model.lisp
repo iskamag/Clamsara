@@ -71,6 +71,41 @@
    (stages :initarg :stages :reader stages)
    (free-stages :initform nil :accessor free-stages)))
 
+(defun require-bound-model (model)
+  (unless (model-layout model) (reject :retired-object-model))
+  model)
+
+(defmethod bind-object-model :before ((model bound-word-object-model) layout bindings)
+  (declare (ignore layout bindings))
+  (reject :object-model-already-bound))
+
+(defmethod release-bound-object-model ((model bound-word-object-model) configuration)
+  (declare (ignore configuration))
+  (when (model-layout model)
+    (unless (and (zerop (next-handle model))
+                 (loop for location across (locations model) always (not (word-location-active-p location)))
+                 (loop for handle across (handles model) always
+                       (and (not (location-handle-active-p handle)) (zerop (location-handle-borrows handle))))
+                 (loop for stage across (stages model) always
+                       (and (eq :free (staged-object-state stage)) (zerop (staged-object-borrows stage))
+                            (null (staged-object-scratch-address stage)) (null (staged-object-future-address stage))))
+                 (every #'null (future-stages model)))
+      (return-from release-bound-object-model (values :retained :object-model-leases-held)))
+    ;; Zero claims proved before the binding marker changes. Administrative
+    ;; release operations remain usable while a live claim keeps this non-NIL.
+    (setf (slot-value model 'layout) nil))
+  (when (stages model)
+    (loop for stage across (stages model) do
+      (setf (staged-object-bytes stage) nil (staged-object-words stage) nil)))
+  (setf (slot-value model 'routes) nil (slot-value model 'aliases) nil
+        (slot-value model 'bytes) nil (slot-value model 'words) nil
+        (slot-value model 'sizes) nil (slot-value model 'object-kinds) nil
+        (slot-value model 'generations) nil (slot-value model 'installed-stage-indices) nil
+        (slot-value model 'installed-stage-generations) nil (slot-value model 'future-stages) nil
+        (slot-value model 'locations) nil (slot-value model 'handles) nil
+        (free-handles model) nil (slot-value model 'stages) nil (free-stages model) nil)
+  (values :complete nil))
+
 (defun make-word-object-model (&key (kind-capacity 32) (location-capacity 32)
                                    (handle-capacity 1024) (stage-capacity 16) (external-staging-only-p nil)
                                    (max-object-bytes 256))
@@ -223,7 +258,8 @@ Maximum object-size admission remains MAX-OBJECT-BYTES in either profile."
                             :words (make-array (/ budget 8) :initial-element nil)))
           (setf (free-stages model) (aref (stages model) i))))
       model)))
-(defmethod bound-object-model-layout ((model bound-word-object-model)) (model-layout model))
+(defmethod bound-object-model-layout ((model bound-word-object-model))
+  (require-bound-model model) (model-layout model))
 (defmethod valid-reference-p ((model word-object-model) value)
   (declare (ignore model)) (typep value '(integer #.most-negative-fixnum -1)))
 (defmethod reference-encoding-address ((model word-object-model) value)
@@ -245,6 +281,7 @@ Maximum object-size admission remains MAX-OBJECT-BYTES in either profile."
         (return-from normalize-reference-at-start (values nil nil nil)))
       (values canonical-start (logior (logand (lognot reference) 15) (ash (- address base) 4)) t))))
 (defmethod reference-value-valid-p ((model bound-word-object-model) value)
+  (require-bound-model model)
   (if (valid-reference-p model value)
       (handler-case (progn (normalize-reference model value) t)
         (word-model-error () nil))
@@ -261,11 +298,13 @@ Maximum object-size admission remains MAX-OBJECT-BYTES in either profile."
   (unless (zerop (logand (lognot reference) 15)) (reject :not-canonical-start))
   (encoded-address reference))
 (defun address-cell (model address)
+  (require-bound-model model)
   (unless (and (typep address 'fixnum) (<= (model-base model) address)
                (< address (model-limit model)) (zerop (mod (- address (model-base model)) 8)))
     (reject :invalid-address))
   (/ (- address (model-base model)) 8))
 (defun owned-route (model address)
+  (require-bound-model model)
   (let* ((owner (space-of-reference (model-layout model) model (word-reference address)))
          (binding (find owner (routes model) :key #'route-space :test #'eq))
          (geometry (loop for range across (routes model)
@@ -289,6 +328,7 @@ Maximum object-size admission remains MAX-OBJECT-BYTES in either profile."
          (loop for cell from first below (+ first (/ size 8)) always
            (eq owner (aref (future-stages model) cell))))))
 (defmethod normalize-reference ((model bound-word-object-model) reference)
+  (require-bound-model model)
   (unless (valid-reference-p model reference) (reject :invalid-reference))
   (let* ((tag (logand (lognot reference) 15)) (address (encoded-address reference))
          (route (owned-route model address)) (base address))
@@ -340,10 +380,12 @@ Maximum object-size admission remains MAX-OBJECT-BYTES in either profile."
                      (eql kind (kind-description-name (aref (aliases model) (* 2 i))))) return snapshot)
       (reject :invalid-kind)))
 (defmethod object-kind-descriptor ((model bound-word-object-model) kind)
+  (require-bound-model model)
   (let ((snapshot (kind-snapshot model kind)))
     (loop for i below (length (kinds model))
           when (eq snapshot (aref (kinds model) i)) return (aref (aliases model) (* 2 i)))))
 (defmethod object-allocation-rejection ((model bound-word-object-model) descriptor size alignment)
+  (require-bound-model model)
   (let ((kind (kind-snapshot model descriptor)))
     (cond ((not (eql size (kind-description-bytes kind))) :invalid-size)
           ((or (not (power-two-p alignment)) (< alignment (kind-description-alignment kind))) :invalid-alignment)
@@ -404,6 +446,7 @@ Maximum object-size admission remains MAX-OBJECT-BYTES in either profile."
   (setf (word-location-active-p location) nil (word-location-stage location) nil)
   (values))
 (defun check-location (model location)
+  (require-bound-model model)
   (unless (and (word-location-p location) (eq model (word-location-owner location))
                (word-location-active-p location)) (reject :location-not-borrowed))
   (let ((stage (word-location-stage location)))
@@ -527,6 +570,7 @@ Maximum object-size admission remains MAX-OBJECT-BYTES in either profile."
 (defmethod reference-encoding-equal-p ((model word-object-model) left right)
   (declare (ignore model)) (eql left right))
 (defmethod reference-equal ((model bound-word-object-model) left right)
+  (require-bound-model model)
   (if (and (valid-reference-p model left) (valid-reference-p model right))
       (= (normalize-reference model left) (normalize-reference model right)) (eql left right)))
 (defmethod cas-reference-raw ((model bound-word-object-model) location old new order)
@@ -566,6 +610,7 @@ Maximum object-size admission remains MAX-OBJECT-BYTES in either profile."
              :start2 s :end2 (+ s (/ size 8))))
   (values))
 (defun check-stage (model stage)
+  (require-bound-model model)
   (unless (and (staged-object-p stage) (eq model (staged-object-owner stage))
                (eq :active (staged-object-state stage)) (staged-object-kind stage)
                (loop for range across (routes model)
@@ -575,8 +620,10 @@ Maximum object-size admission remains MAX-OBJECT-BYTES in either profile."
                                      (staged-object-size stage) stage)
   stage)
 (defmethod make-object-staging-buffer ((model bound-word-object-model) capacity quantum)
+  (require-bound-model model)
   (clamsara::%make-fixed-staging-buffer model capacity quantum))
 (defmethod object-staging-address ((model bound-word-object-model) buffer offset)
+  (require-bound-model model)
   (clamsara::%fixed-staging-address model buffer offset))
 (defun stage-byte-storage (stage)
   (let ((address (staged-object-scratch-address stage)))
@@ -592,6 +639,8 @@ Maximum object-size admission remains MAX-OBJECT-BYTES in either profile."
 (defun stage-word-offset (stage) (/ (stage-byte-offset stage) 8))
 
 (defmethod object-staging-capacity ((model bound-word-object-model))
+  (unless (model-layout model)
+    (return-from object-staging-capacity (values nil nil nil)))
   (let* ((pool (stages model)) (capacity (length pool)) (limit (maximum model))
          (stage (free-stages model)) (free-count 0) (usable 0) (usable-p t))
     (unless (and (typep capacity '(integer 1 #.most-positive-fixnum))
@@ -737,6 +786,7 @@ Maximum object-size admission remains MAX-OBJECT-BYTES in either profile."
       (values (word-reference address) :complete nil))))
 
 (defmethod release-staged-object ((model bound-word-object-model) stage)
+  (require-bound-model model)
   (unless (and (staged-object-p stage) (eq model (staged-object-owner stage)))
     (return-from release-staged-object (values nil :failed :foreign-stage)))
   (when (eq :free (staged-object-state stage))
@@ -842,6 +892,7 @@ Maximum object-size admission remains MAX-OBJECT-BYTES in either profile."
         (release-location location) (decf (location-handle-borrows handle)))) :present))
 
 (defmethod release-reference-location-handle ((model bound-word-object-model) handle)
+  (require-bound-model model)
   (unless (and (location-handle-p handle) (eq model (location-handle-owner handle)))
     (return-from release-reference-location-handle (values nil :failed :foreign-handle)))
   (unless (location-handle-active-p handle)

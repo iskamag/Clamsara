@@ -19,6 +19,12 @@
             :reader %slide-refusal)))
 (defclass claimore-sliding-plan (claimore-reference-plan)
   ((slide :initarg :slide :reader %plan-slide)))
+
+(defmethod deactivate-component ((s nursery-slide) construction)
+  (declare (ignore construction))
+  (when (%slide-cycle s) (error (%slide-refusal s)))
+  (%retire-fixed-staging-buffer (%slide-buffer s))
+  (setf (%slide-bank s) nil (%slide-buffer s) nil) (values))
 (defun %make-nursery-slide (space incoming roots)
   (let ((s (make-instance 'nursery-slide :space space :incoming incoming :roots roots)))
     (unless (and (<= (%slide-entries s) (floor (- most-positive-fixnum 16) 8))

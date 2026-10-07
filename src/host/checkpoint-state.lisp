@@ -25,7 +25,7 @@
                          (%host-reference-form-valid-p value start size)
                          (eql 1 (metadata-ref (%simulator-layout-range-map (host-route-parent route)) start)))))))))
 (defmethod object-model-checkpoint-root-valid-p ((model host-object-model) value)
-  (not (null (%host-checkpoint-value-p model value))))
+  (and (host-model-bound-p model) (not (null (%host-checkpoint-value-p model value)))))
 (defun %host-checkpoint-kind-words-p (model kind size words first)
   (let ((layout (host-object-kind-description-strong-layout kind)))
     (and (%host-kind-offsets-fit-p kind size)
@@ -138,6 +138,7 @@
                            (<= generation (host-staged-object-generation (aref (host-model-stages model) index)))))))))))
 
 (defmethod object-model-checkpoint-valid-p ((model host-object-model) configuration mode)
+  (unless (host-model-bound-p model) (return-from object-model-checkpoint-valid-p nil))
   (handler-case
       (let* ((cells (length (host-model-sizes model))) (live 0)
              (stage-byte-budget (%host-stage-byte-budget model))

@@ -41,10 +41,18 @@
    (mask :initarg :mask :reader %space-storage-mask)
    (word-mask :initarg :word-mask :reader %space-storage-word-mask)))
 
+(defgeneric %retire-runtime-space-storage (storage))
+(defmethod %retire-runtime-space-storage ((storage t))
+  ;; Ordinary array aliases are caller-owned; the cycle detaches its field.
+  (declare (ignore storage)) (values))
+(defmethod %retire-runtime-space-storage ((storage packed-runtime-space-storage))
+  (setf (slot-value storage 'words) nil) (values))
+
 (defun %runtime-space-word-p (storage word)
   (and (typep word 'fixnum) (<= 0 word (%space-storage-word-mask storage))))
 
 (defun %runtime-space-position (storage index)
+  (unless (%space-storage-words storage) (%runtime-reject :resource-capacity-mismatch))
   (unless (and (typep index 'fixnum) (<= 0 index) (< index (%space-storage-capacity storage)))
     (%runtime-reject :resource-capacity-mismatch))
   (multiple-value-bind (word slot) (floor index (%space-storage-slots storage))

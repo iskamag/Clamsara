@@ -10,9 +10,19 @@
 (defstruct (fixed-staging-address (:constructor %make-staging-address (buffer offset)))
   (buffer nil :read-only t) (offset 0 :type fixnum :read-only t))
 (defstruct (fixed-staging-buffer (:constructor %make-staging-buffer))
-  (model nil :read-only t) (bytes nil :read-only t) (words nil :read-only t)
-  (quantum 8 :type fixnum :read-only t) (addresses nil :read-only t)
-  (owners nil :read-only t))
+  (model nil :read-only t) bytes words
+  (quantum 8 :type fixnum :read-only t) addresses owners)
+
+(defun %retire-fixed-staging-buffer (buffer)
+  (when buffer
+    (unless (every #'null (fixed-staging-buffer-owners buffer))
+      (%staging-buffer-reject :staging-interval-owned))
+    ;; Retained opaque addresses keep this small owner/geometry, not H payload.
+    (setf (fixed-staging-buffer-bytes buffer) nil
+          (fixed-staging-buffer-words buffer) nil
+          (fixed-staging-buffer-addresses buffer) nil
+          (fixed-staging-buffer-owners buffer) nil))
+  (values))
 
 (defun %make-fixed-staging-buffer (model capacity quantum)
   ;; Fresh payload ownership prevents two wrappers from reserving the same bytes

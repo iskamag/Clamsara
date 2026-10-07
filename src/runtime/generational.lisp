@@ -50,6 +50,12 @@
 ;; method bodies are behavior; instances hold only a plan and validation state.
 (defclass generational-visitor (traversal-visitor)
   ((plan :initarg :plan :reader %generational-visitor-plan)))
+
+(defmethod deactivate-component :after ((plan generational-plan) context)
+  (declare (ignore context))
+  (setf (%gen-card-marks plan) nil (%gen-card-active-p plan) nil
+        (%gen-mature-source-starts plan) nil (%gen-promotion-addresses plan) nil
+        (%gen-promotion-present plan) nil (%gen-enumeration-cycle plan) nil) (values))
 (defclass generational-promotion-visitor (generational-visitor) ())
 (defclass generational-mature-visitor (generational-visitor) ())
 (defclass generational-card-visitor (generational-visitor) ())

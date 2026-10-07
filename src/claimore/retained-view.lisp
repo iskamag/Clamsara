@@ -180,6 +180,21 @@ The source configuration/model stays owned until all its views are released."
                (zerop (%retained-active-consumers view)))
     (%runtime-reject :retained-view-still-owned)))
 
+(defmethod deactivate-component ((view retained-nursery-view) construction)
+  (declare (ignore construction))
+  (let ((source (%retained-source view)) (payload (%retained-payload view))
+        (roots (%retained-roots view)))
+    ;; The existing :BEFORE method owns view/consumer admission. The payload
+    ;; buffer additionally proves zero actual interval owners before detachment.
+    (unless (every #'null (%retained-stages payload))
+      (%runtime-reject :retained-view-still-owned))
+    (%retire-fixed-staging-buffer (%retained-buffer payload))
+    (setf (slot-value source 'rows) nil (slot-value source 'index) nil
+          (slot-value payload 'stages) nil (slot-value payload 'buffer) nil
+          (slot-value roots 'ordinals) nil (slot-value roots 'generations) nil
+          (slot-value roots 'values) nil))
+  (values))
+
 (defmethod visit-metadata-entry ((source retained-nursery-source) address value)
   (declare (ignore value))
   (let* ((model (%retained-model source)) (space (%retained-space source))

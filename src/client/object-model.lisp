@@ -5,6 +5,19 @@
 
 (in-package #:clamsara)
 
+(defgeneric release-bound-object-model (model configuration)
+  (:documentation "Under acknowledged shutdown drain and component deactivation,
+retire this exact configured owner's bulk backing. Return :COMPLETE/NIL or
+:RETAINED/stable-reason before disposal. Prove zero actual borrows, handles,
+stages and interpretation consumers; preserve immutable reference syntax.
+The construction manifest owns detached storage until the whole generic call
+acknowledges. ERROR/THROW preserves that ownership and the original exit; retry
+continues the same terminal owner, never rebinding it. Arbitrary external raw
+array aliases remain caller-owned. This is not a never-returned binding abort."))
+(defmethod release-bound-object-model ((model t) configuration)
+  (declare (ignore model configuration))
+  (values :retained :unsupported-object-model-retirement))
+
 ;;; References, representations, and construction-time object descriptions.
 (defgeneric make-object-start-binding (model space metadata))
 (defgeneric describe-object-start-binding (model binding))

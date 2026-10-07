@@ -215,7 +215,9 @@
    (placements :initform (make-hash-table :test #'eql)
                :reader %context-placements)
    (transaction-log :initform nil :accessor %context-transaction-log)
-   ;; One dynamically active cold provider invocation, not a provider registry.
+   ;; Exact current cold owner handoff: a provider invocation while building,
+   ;; or the configuration's whole shutdown invocation after publication.
+   ;; This is not a provider registry or concurrent admission lock.
    (current-acquisition :initform nil :accessor %context-current-acquisition)
    (cleanup-failure :initform nil :accessor %context-cleanup-failure)
    (target-maximum :initarg :target-maximum :accessor %context-target-maximum)

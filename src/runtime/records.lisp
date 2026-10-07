@@ -592,12 +592,52 @@ to the first space under a full (:ALL) scope."
   (values))
 
 (defmethod deactivate-component ((plan sequential-runtime-plan) context)
-  (declare (ignore context))
   (when (or (%plan-admission-closed-p plan)
             (%plan-checkpoint-lease plan)
             (eq (%plan-state plan) :checkpoint-inactive))
     (%runtime-reject :collection-busy))
   (setf (%plan-state plan) :closed)
+  (let ((cycle (%plan-cycle plan)))
+    (when cycle
+      ;; Construction already inventories this independent small diagnostic
+      ;; vector. Do not create persistent storage during retirement or retain
+      ;; the cycle counters' displaced runtime-index backing.
+      (let ((record (%plan-automatic-result plan)))
+        (cond
+          (record
+           (let ((counts (%result-counts record)))
+             (unless (= (length counts) (length (%cycle-counts cycle)))
+               (%runtime-reject :invalid-cycle-result-storage))
+             (replace counts (%cycle-counts cycle))
+             (setf (slot-value cycle 'counts) counts)))
+          ((and (eq :unwinding (%context-state context))
+                (eq :failed (%configuration-state (construction-configuration context))))
+           ;; An unpublished interrupted initializer may not have constructed
+           ;; its result record. No public diagnostic receipt exists yet.
+           (setf (slot-value cycle 'counts) nil))
+          (t (%runtime-reject :missing-cycle-result-storage))))
+      (let ((trace (%cycle-trace cycle)))
+        (when trace
+          (%retire-runtime-space-storage (%trace-source-spaces trace))
+          (%retire-runtime-space-storage (%trace-work-spaces trace))
+          (setf (slot-value trace 'source-spaces) nil (slot-value trace 'work-spaces) nil
+                (slot-value trace 'source-addresses) nil (slot-value trace 'work-addresses) nil
+                (slot-value trace 'states) nil)))
+      (%retire-runtime-space-storage (%cycle-death-spaces cycle))
+      (setf (slot-value cycle 'spaces) nil
+            (slot-value cycle 'movement-old) nil (slot-value cycle 'movement-new) nil
+            (slot-value cycle 'death-spaces) nil (slot-value cycle 'death-starts) nil
+            (slot-value cycle 'retirement-starts) nil
+            (slot-value cycle 'conditional-source) nil (slot-value cycle 'conditional-kind) nil
+            (slot-value cycle 'conditional-id) nil (slot-value cycle 'conditional-original-key) nil
+            (slot-value cycle 'conditional-original-value) nil
+            (slot-value cycle 'conditional-new-key) nil (slot-value cycle 'conditional-new-value) nil
+            (slot-value cycle 'conditional-clear-key-p) nil
+            (slot-value cycle 'finalizer-token) nil (slot-value cycle 'finalizer-original) nil
+            (slot-value cycle 'finalizer-corrected) nil (slot-value cycle 'finalizer-candidate-p) nil
+            (slot-value cycle 'finalizer-index) nil)))
+  (setf (%plan-cycle plan) nil (%plan-retained-cycle plan) nil
+        (%plan-automatic-result plan) nil)
   (values))
 
 (defmethod make-cycle-result-record ((plan sequential-runtime-plan))

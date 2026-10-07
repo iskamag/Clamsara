@@ -73,6 +73,8 @@
              (handle nil) (escaped nil) (calls 0) (raw-operations 0)
              (clamsara.quality.support::*reference-operation-observer*
                (lambda (operation) (declare (ignore operation)) (incf raw-operations))))
+        (unwind-protect
+             (progn
         (map-holder model holder
           (lambda (strength id location offset)
             (let ((actual (description model location address strength id generation)))
@@ -109,6 +111,8 @@
                              (lambda (loc) (description model loc address :strong :same generation))))
                "Resolver query lost identity")
         (multiple-value-bind (stage bytes) (copy-object-to-staging model holder 16384 128)
+          (unwind-protect
+               (progn
           (check (= bytes 48) "Stage size")
           (flet ((reject-stage (loc)
                    (check (rejected-p (lambda () (describe-reference-location model loc)))
@@ -122,6 +126,9 @@
             (map-staged-ephemeron-descriptors model stage
               (lambda (id key value clear-p ck cv)
                 (declare (ignore id clear-p ck cv)) (reject-stage key) (reject-stage value)))))
+            (check (equal '(:released :complete nil)
+                          (multiple-value-list (release-staged-object model stage)))
+                   "Identity fixture did not release its exact stage")))
         (when (typep model 'clamsara::host-object-model)
           (multiple-value-bind (numeric status reason)
               (allocate-object (world-context world) :location-numeric 32 16
@@ -139,12 +146,18 @@
           (map-reference-locations model replacement
             (lambda (id loc)
               (check (> (description model loc address :strong id) generation) "Incarnation aliased")))
-          (check (eq :stale (call-with-reference-location model handle #'values)) "Old handle resolved new source"))))))
+          (check (eq :stale (call-with-reference-location model handle #'values)) "Old handle resolved new source")))
+          (when handle
+            (check (equal '(:released :complete nil)
+                          (multiple-value-list (release-reference-location-handle model handle)))
+                   "Identity fixture did not release its exact location handle")))))))
 
 (defun movement-history (factory)
   (with-quality-world (world :model-factory factory :configure-model #'configure-model)
     (let* ((model (world-model world)) (holder (allocate-holder world))
            (address (reference-address model holder)) (handle nil))
+      (unwind-protect
+           (progn
       (map-reference-locations model holder
         (lambda (id loc)
           (description model loc address :strong id)
@@ -158,7 +171,11 @@
             (declare (ignore offset))
             ;; Different starts may have equal generation integers: use the tuple.
             (description model loc new-address strength id)))
-        (check (eq :stale (call-with-reference-location model handle #'values)) "Old handle mutated")))))
+        (check (eq :stale (call-with-reference-location model handle #'values)) "Old handle mutated")))
+        (when handle
+          (check (equal '(:released :complete nil)
+                        (multiple-value-list (release-reference-location-handle model handle)))
+                 "Movement fixture did not release its exact old handle"))))))
 
 (defclass query-rule (clamsara.quality.barrier-history::rule) ())
 (defvar *query-count* 0)

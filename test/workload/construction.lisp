@@ -38,7 +38,7 @@
       (eq :runtime-receiver-not-fresh
           (clamsara::workload-error-reason condition)))))
 
-(defmethod initialize-instance :after ((environment workload-environment) &key)
+(defun constructor-initialize-after (environment)
   (when *foreign-environment*
     ;; A real same-class result with foreign initialized service references.
     (dolist (slot '(clamsara::configuration clamsara::model clamsara::barrier
@@ -169,11 +169,26 @@
     (close-workload-runtime runtime)) t)
 
 (defun run-workload-construction-tests ()
-  (successful-receiver-history)
-  (reentrant-construction-history)
-  (failed-installation-history :error)
-  (failed-installation-history :throw)
-  (foreign-environment-history)
-  (valid-subclass-history)
-  (format t "~&WORKLOAD-CONSTRUCTION 6 real caller-owner histories PASS~%")
-  t)
+  ;; This exact native hook belongs to these histories. Do not leave a public
+  ;; class method installed for later adapter fixtures or replace a foreign
+  ;; same-signature method just to obtain our constructor observation.
+  (let ((generic #'initialize-instance)
+        (specializers (list (find-class 'workload-environment))))
+    (assert (null (find-method generic '(:after) specializers nil)))
+    (let ((method
+            (eval '(defmethod initialize-instance :after
+                       ((environment workload-environment) &key)
+                     (constructor-initialize-after environment)))))
+      (unwind-protect
+           (progn
+             (successful-receiver-history)
+             (reentrant-construction-history)
+             (failed-installation-history :error)
+             (failed-installation-history :throw)
+             (foreign-environment-history)
+             (valid-subclass-history)
+             (format t "~&WORKLOAD-CONSTRUCTION 6 real caller-owner histories PASS~%")
+             t)
+        ;; Exact receipt ownership; a replacement/foreign method is untouched.
+        (when (eq generic (closer-mop:method-generic-function method))
+          (remove-method generic method))))))

@@ -80,14 +80,6 @@
               ;; The constructor still fills LOCATIONS after this :AFTER.
               (assert (eq tokens (clamsara::workload-provider-locations p)))
               (assert (= capacity (clamsara::workload-provider-capacity p)))))))
-       (initialize-instance (:after) (clamsara::workload-environment)
-        (defmethod initialize-instance :after
-            ((environment clamsara::workload-environment) &key &allow-other-keys)
-          (when *cap-constructing*
-            ;; This precedes SETUP-WORKLOAD-MACLINA / INITIALIZE-VM. It changes
-            ;; setup geometry, not an already constructed/published VM vector.
-            (let ((size (getf (cap-owner-spec *cap-constructing*) :stack)))
-              (when size (setf (slot-value environment 'clamsara::stack-size) size))))))
        (allocate-object (:before) (clamsara::sequential-execution-context t t t t)
         (defmethod allocate-object :before
             ((context clamsara::sequential-execution-context) kind bytes alignment descriptor)
@@ -207,6 +199,7 @@
         (let ((*cap-constructing* o))
           (setf (cap-owner-runtime o)
                 (make-workload-runtime :extent 16384 :max-object-bytes 8192
+                                       :stack-size (getf spec :stack 65536)
                                        :root-capacity (getf spec :roots 4096))))
         (cap-note o :constructed)
         (assert (eq (cap-owner-provider o)

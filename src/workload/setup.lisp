@@ -39,6 +39,7 @@ retain the exact services published before Maclina setup begins."
           (page-size 256) (object-capacity nil)
           (max-object-bytes (* 8 1024 1024))
           (root-capacity 131072) (root-provider-capacity 4)
+          (stack-size 65536)
           (execution :workload) (allocation-domain :default)
           plan-factory plan-extent receiver)
   "Construct a real workload environment.
@@ -51,7 +52,7 @@ already-constructed roots/coordinator/diagnostics/registry) and PLAN-EXTENT
 and the host model's opaque variable-size generic, single-float and integer
 array kinds, plus scan-zero bignums with immediate sign/limb words. Variable
 sizes use opaque rules and indexed layouts, never a slot vector proportional to
-element count.
+element count. STACK-SIZE is the explicit cold Maclina VM stack capacity.
 
 Supply a fresh MAKE-WORKLOAD-RUNTIME-RECEIVER to retain ownership across unknown
 Maclina installation exits. Before setup executes, that exact record holds the
@@ -61,6 +62,9 @@ does not promise recovery of an earlier unknown construction/registration exit."
   (when (and receiver (not (%fresh-workload-runtime-receiver-p receiver)))
     (error 'workload-capability-error :operation 'make-workload-runtime
            :reason :runtime-receiver-not-fresh))
+  (unless (typep stack-size '(integer 0 #.most-positive-fixnum))
+    (error 'workload-capability-error :operation 'make-workload-runtime
+           :reason :invalid-stack-size))
   (unless (and (plusp extent) (plusp quantum) (zerop (mod extent quantum))
                (zerop (mod base quantum)) (> extent (* 2 quantum)))
     (error 'workload-capability-error :operation 'make-workload-runtime
@@ -236,7 +240,7 @@ does not promise recovery of an earlier unknown construction/registration exit."
             :root-provider root-provider :root-token root-token
             :root-locations (workload-provider-temporary-locations
                              root-provider)
-            :array-header-bytes 16
+            :array-header-bytes 16 :stack-size stack-size
             :kinds kinds)))
       ;; Publish the caller's exact owner before any environment-local native
       ;; method or VM setup effects. Unknown setup exits leave this inventory

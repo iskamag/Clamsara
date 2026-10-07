@@ -389,6 +389,7 @@
                              (asdf:test-op :clamsara/claimore/publication/test)
                              (asdf:test-op :clamsara/claimore/publication-cycle/test)
                              (asdf:test-op :clamsara/claimore/retained-view/test)
+                             (asdf:test-op :clamsara/claimore/publication-views/test)
                              (asdf:test-op :clamsara/construction/test)
                              (asdf:test-op :clamsara/host/test)
                              (asdf:test-op :clamsara/host/atomics/test)
@@ -590,6 +591,22 @@
              (unless (uiop:symbol-call :clamsara.claimore.publication-cycle.test
                                       :run-publication-cycle-tests)
                (error "Claimore collection publication binding failed"))))
+
+(asdf:defsystem :clamsara/claimore/publication-views
+  :version "0.1.0"
+  :depends-on (:clamsara/claimore/publication-cycle :clamsara/claimore/retained-view)
+  :components ((:file "src/claimore/publication-views")))
+
+(asdf:defsystem :clamsara/claimore/publication-views/test
+  :version "0.1.0"
+  :depends-on (:clamsara/claimore/publication-views :clamsara/host/concurrent-atomics
+               :clamsara/claimore/retained-view/test)
+  :components ((:file "test/claimore/publication-views"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (unless (uiop:symbol-call :clamsara.claimore.publication-views.test
+                                      :run-publication-view-tests)
+               (error "Claimore publication and retained view composition failed"))))
 
 (asdf:defsystem :clamsara/runtime/participants/test
   :version "0.1.0"

@@ -61,6 +61,7 @@
     (copy-object-representation (model source destination))
     (make-object-staging-buffer (model byte-capacity packing-quantum))
     (object-staging-address (model buffer byte-offset))
+    (object-staging-capacity (model))
     (copy-object-to-staging (model source address byte-capacity))
     (map-staged-reference-locations (model staged-object function))
     (map-staged-weak-descriptors (model staged-object function))

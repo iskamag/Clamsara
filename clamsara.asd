@@ -205,6 +205,15 @@
              (unless (uiop:symbol-call :clamsara.runtime.staging-ownership.test :run-staging-ownership-tests)
                (error "Staged ownership failed"))))
 
+(asdf:defsystem :clamsara/runtime/staging-admission/test
+  :version "0.1.0"
+  :depends-on (:clamsara/runtime/staging-buffer/test)
+  :components ((:file "test/runtime/staging-admission"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (unless (uiop:symbol-call :clamsara.runtime.staging-admission.test :run-staging-admission-tests)
+               (error "Staging resource admission failed"))))
+
 (asdf:defsystem :clamsara/runtime/staging-destinations/test
   :version "0.1.0"
   :depends-on (:clamsara/runtime/staging-ownership/test)
@@ -327,6 +336,7 @@
                              (asdf:test-op :clamsara/runtime/unknown-exits/test)
                              (asdf:test-op :clamsara/runtime/root-identity/test)
                              (asdf:test-op :clamsara/runtime/staging-buffer/test)
+                             (asdf:test-op :clamsara/runtime/staging-admission/test)
                              (asdf:test-op :clamsara/runtime/reference-identity/test)
                              (asdf:test-op :clamsara/word-model/test)
                              (asdf:test-op :clamsara/runtime/location-identity/test)

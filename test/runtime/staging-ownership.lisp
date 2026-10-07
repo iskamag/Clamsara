@@ -41,7 +41,8 @@
             (check (= used 80) "Wrong scratch extent")
             (refused (world-model foreign) stage :foreign-stage)
             (refused model nil :foreign-stage)
-            (check (rejected-p (lambda () (copy-object-to-staging model source 16464 80)))
+            (check (equal '(nil 0 :failed :capacity-exhausted)
+                          (multiple-value-list (copy-object-to-staging model source 16464 80)))
                    "Full scratch pool did not reject")
             (map-staged-weak-descriptors model stage
               (lambda (id loc cleared) (declare (ignore id loc cleared)) (refused model stage :stage-borrowed)))
@@ -115,7 +116,8 @@
     (with-quality-world (world :algorithm :marksweep :model-factory #'word-offer :configure-model #'configure)
       (let* ((model (world-model world)) (source (holder world)) (inner nil)
              (*alignment-hook* (lambda (m object) (setf inner (copy-object-to-staging m object 16464 80)))))
-        (check (rejected-p (lambda () (copy-object-to-staging model source 16384 80)))
+        (check (equal '(nil 0 :failed :capacity-exhausted)
+                      (multiple-value-list (copy-object-to-staging model source 16384 80)))
                "Reentrant copy overwrote acquired scratch")
         (check inner "Inner owner lost")
         (let ((*alignment-hook* nil))
@@ -134,10 +136,8 @@
                             (metadata-reset (space-object-start-map (world-space world))
                                             (reference-address m object)))))
     (push world *revoked-worlds*) ; no guessed reconstruction or teardown
-    (check (eq :stale-reference
-               (handler-case (progn (copy-object-to-staging model source 16384 80) :unexpected)
-                 (clamsara.word-model:word-model-error (condition)
-                   (clamsara.word-model:word-model-error-reason condition))))
+    (check (equal '(nil 0 :failed :stale-source)
+                  (multiple-value-list (copy-object-to-staging model source 16384 80)))
            "Revoked source published scratch")
     (check (and (eq head (clamsara.word-model::free-stages model))
                 (eq :free (clamsara.word-model::staged-object-state head))
@@ -157,7 +157,8 @@
           (check (typep (clamsara::%host-stage-receipt model copied
                          (clamsara::host-staged-object-generation copied)) 'fixnum) "Receipt overflowed")
           (released model copied))
-        (check (rejected-p (lambda () (copy-object-to-staging model source 16464 80))) "Exhausted receipt wrapped")
+        (check (equal '(nil 0 :failed :generation-exhausted)
+                      (multiple-value-list (copy-object-to-staging model source 16464 80))) "Exhausted receipt wrapped")
         (check (eq stage (clamsara::host-model-free-stages model)) "Exhaustion lost free owner")
         (check (object-model-checkpoint-valid-p model (world-configuration world) :settled)
                "Valid exhausted pool rejected")

@@ -221,6 +221,7 @@
    #:copy-checkpoint-actor
    #:copy-object-representation
    #:copy-object-to-staging
+   #:object-staging-capacity
    #:make-object-staging-buffer
    #:object-staging-address
    #:staging-buffer-error

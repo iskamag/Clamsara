@@ -112,6 +112,8 @@ actual admitted element count; no per-object layout vector is made."
                     :reader host-model-handle-capacity)
    (stage-capacity :initarg :stage-capacity
                    :reader host-model-stage-capacity)
+   (external-staging-only-p :initarg :external-staging-only-p :initform nil
+                            :reader host-model-external-staging-only-p)
    (max-interior-displacement :initarg :max-interior-displacement
                               :reader host-model-max-interior-displacement)
    (tag-capacity :initarg :tag-capacity :reader host-model-tag-capacity)
@@ -180,7 +182,7 @@ actual admitted element count; no per-object layout vector is made."
 (defun make-host-object-model
     (&key (capacity 65536) (max-object-bytes 65536)
        (variant-capacity 1024) (location-capacity 8)
-       (handle-capacity 1024) (stage-capacity 4)
+       (handle-capacity 1024) (stage-capacity 4) (external-staging-only-p nil)
        (max-interior-displacement 64) max-displacement
        (tag-capacity 8) (kind-capacity 64) (slot-capacity 64)
        (profile :sequential-host))
@@ -193,6 +195,9 @@ Zero offers only base encodings. Otherwise H must cover at least one complete
 row of C installed descriptor cells. Each canonical nonbase code reserves C
 records before its first value escapes; at most FLOOR(H/C) historical codes
 are admitted. Nonbase rows require fixnum addresses and 46-bit fixnum codes.
+EXTERNAL-STAGING-ONLY-P provisions descriptors without per-stage payload buffers;
+copying then requires a client-owned MAKE-OBJECT-STAGING-BUFFER address. The
+maximum object-size admission stays unchanged, and all backing is inventoried.
 MAX-DISPLACEMENT is accepted only as a compatibility alias; the established
 caller ABI is MAX-INTERIOR-DISPLACEMENT."
   (let ((maximum-displacement
@@ -204,6 +209,7 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
                         (list capacity max-object-bytes
                               location-capacity handle-capacity stage-capacity
                               kind-capacity slot-capacity))
+                 (member external-staging-only-p '(nil t))
                  (typep variant-capacity '(integer 0 #.most-positive-fixnum))
                  (integerp maximum-displacement)
                  (<= 0 maximum-displacement)
@@ -214,6 +220,7 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
       :variant-capacity variant-capacity
       :location-capacity location-capacity
       :handle-capacity handle-capacity :stage-capacity stage-capacity
+      :external-staging-only-p external-staging-only-p
       :max-interior-displacement maximum-displacement
       :tag-capacity tag-capacity :kind-capacity kind-capacity
       :slot-capacity slot-capacity :kinds (make-array kind-capacity))))
@@ -712,6 +719,7 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
                  :location-capacity (host-model-location-capacity model)
                  :handle-capacity (host-model-handle-capacity model)
                  :stage-capacity (host-model-stage-capacity model)
+                 :external-staging-only-p (host-model-external-staging-only-p model)
                  :max-interior-displacement
                  (host-model-max-interior-displacement model)
                  :tag-capacity (host-model-tag-capacity model)
@@ -751,11 +759,13 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
           (setf (aref stages index)
                 (%make-host-stage
                  :model bound :pool-index index :free-next (host-model-free-stages bound)
-                 :bytes (make-array (host-model-max-object-bytes bound)
+                 :bytes (make-array (if (host-model-external-staging-only-p bound) 0
+                                       (host-model-max-object-bytes bound))
                                     :element-type '(unsigned-byte 8)
                                     :initial-element 0)
                  :words (make-array
-                         (ceiling (host-model-max-object-bytes bound) 8)
+                         (if (host-model-external-staging-only-p bound) 0
+                             (ceiling (host-model-max-object-bytes bound) 8))
                          :initial-element nil)))
           (setf (host-model-free-stages bound) (aref stages index)))
         (let ((routes (make-array (length parent-ranges)))
@@ -1924,6 +1934,28 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
 (defun %host-available-stage (model)
   (host-model-free-stages model))
 
+(defmethod object-staging-capacity ((model host-bound-object-model))
+  (let* ((stages (host-model-stages model)) (capacity (length stages))
+         (maximum (host-model-max-object-bytes model)) (stage (host-model-free-stages model))
+         (free-count 0) (usable 0) (usable-p t))
+    (unless (and (typep capacity '(integer 1 #.most-positive-fixnum))
+                 (typep maximum '(integer 1 #.most-positive-fixnum)))
+      (return-from object-staging-capacity (values nil nil nil)))
+    (loop while stage do
+      (when (= free-count capacity) (return-from object-staging-capacity (values nil nil nil)))
+      (unless (and (host-staged-object-p stage) (eq model (host-staged-object-model stage))
+                   (eq :free (host-staged-object-state stage)) (eql 0 (host-staged-object-borrows stage)))
+        (return-from object-staging-capacity (values nil nil nil)))
+      (let ((index (host-staged-object-pool-index stage)) (generation (host-staged-object-generation stage)))
+        (unless (and (typep index 'fixnum) (<= 0 index) (< index capacity) (eq stage (aref stages index))
+                     (typep generation '(integer 0 #.most-positive-fixnum))
+                     (<= generation (floor (- most-positive-fixnum index) capacity)))
+          (return-from object-staging-capacity (values nil nil nil)))
+        (when (= generation (floor (- most-positive-fixnum index) capacity)) (setf usable-p nil)))
+      (when usable-p (incf usable)) (incf free-count)
+      (setf stage (host-staged-object-free-next stage)))
+    (values capacity usable maximum)))
+
 (defmethod copy-object-to-staging
     ((model host-object-model) source address byte-capacity)
   (%host-bound-model model)
@@ -1932,16 +1964,27 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
          (alignment (aref (host-model-alignments model) descriptor))
          (scratch (and (fixed-staging-address-p address) address))
          (stage (%host-available-stage model)))
-    (unless (and stage (integerp byte-capacity) (>= byte-capacity size)
-                 (if scratch
-                     (and (zerop (mod (fixed-staging-address-offset scratch) alignment))
-                          (%staging-interval-free-p model scratch size))
-                     (and (integerp address) (<= size (length (host-staged-object-bytes stage))))))
-      (error "Staged representation capacity exhausted"))
+    (unless (and (typep byte-capacity '(integer 0 #.most-positive-fixnum)) (>= byte-capacity size))
+      (return-from copy-object-to-staging (values nil 0 :failed :invalid-staging-capacity)))
+    (when (and (host-model-external-staging-only-p model) (not scratch))
+      (return-from copy-object-to-staging (values nil 0 :failed :external-scratch-required)))
+    (if scratch
+        (progn
+          (unless (zerop (mod (fixed-staging-address-offset scratch) alignment))
+            (return-from copy-object-to-staging (values nil 0 :failed :invalid-staging-alignment)))
+          (multiple-value-bind (free reason) (%staging-interval-free-p model scratch size)
+            (unless free (return-from copy-object-to-staging (values nil 0 :failed reason)))))
+        (unless (typep address '(integer 0 #.most-positive-fixnum))
+          (return-from copy-object-to-staging (values nil 0 :failed :invalid-staging-address))))
+    (unless stage (return-from copy-object-to-staging (values nil 0 :failed :capacity-exhausted)))
+    (unless (and (eq :free (host-staged-object-state stage)) (eql 0 (host-staged-object-borrows stage)))
+      (error "Staged free owner is invalid"))
+    (when (and (not scratch) (< (length (host-staged-object-bytes stage)) size))
+      (return-from copy-object-to-staging (values nil 0 :failed :invalid-staging-capacity)))
     (when (>= (host-staged-object-generation stage)
               (floor (- most-positive-fixnum (host-staged-object-pool-index stage))
                      (length (host-model-stages model))))
-      (error "Staged representation generation exhausted"))
+      (return-from copy-object-to-staging (values nil 0 :failed :generation-exhausted)))
     (let* ((start (%host-descriptor-start model descriptor))
            (byte-start (%host-arena-byte-index-at-address model start))
            (word-start (%host-arena-word-index-at-address model start)))
@@ -1964,7 +2007,7 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
       (dotimes (index (ceiling size 8))
         (setf (aref (%host-stage-word-storage stage) (+ (%host-stage-word-offset stage) index))
               (aref (host-model-words model) (+ word-start index))))
-      (values stage size))))
+      (values stage size :complete nil))))
 
 (defun %host-validate-active-stage (model stage)
   (unless (and (typep stage 'host-staged-object)

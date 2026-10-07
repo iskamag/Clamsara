@@ -396,8 +396,8 @@
                (clamsara::host-staged-object-generation
                 (aref (clamsara::host-model-stages model) 0))))
          (check
-          (signals-error-p
-           (lambda () (copy-object-to-staging model source 0 31)))
+          (equal '(nil 0 :failed :invalid-staging-capacity)
+                 (multiple-value-list (copy-object-to-staging model source 0 31)))
           "undersized staged-copy preflight did not reject")
          (check
           (and (eq :free
@@ -550,8 +550,8 @@
          (let ((generation (clamsara::host-staged-object-generation stage))
                (words (copy-seq (clamsara::host-staged-object-words stage))))
            (check
-            (signals-error-p
-             (lambda () (copy-object-to-staging model second 0 32)))
+            (equal '(nil 0 :failed :capacity-exhausted)
+                   (multiple-value-list (copy-object-to-staging model second 0 32)))
             "staging-capacity exhaustion did not reject")
            (check
             (and (eq :active (clamsara::host-staged-object-state stage))

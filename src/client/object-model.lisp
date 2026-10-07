@@ -1,6 +1,7 @@
 ;;;; src/client/object-model.lisp -- paper-v14 client object protocol.
 ;;;; This file declares only the portable generic interface.  It deliberately
-;;;; provides no fallback methods: an unbound operation is not a capability.
+;;;; provides no executable fallback capability. Optional owner queries return
+;;;; conservative unsupported results; ordinary unbound operations still fail.
 
 (in-package #:clamsara)
 
@@ -86,7 +87,23 @@ alias payload storage. This creates no heap allocation route or checkpoint view.
 this client's buffer, without allocation. It grants no interval ownership.
 COPY-OBJECT-TO-STAGING reserves the entire charged interval until stage release;
 foreign, out-of-range and unaligned queries reject before effects."))
-(defgeneric copy-object-to-staging (model source address byte-capacity))
+(defgeneric object-staging-capacity (model)
+  (:documentation "Return the fixed descriptor bound, currently usable free-chain
+prefix and maximum admitted object bytes as nonnegative fixnums, or three NILs
+for unsupported/invalid backing. This bounded nonallocating owner query is not a
+reservation: callbacks may consume capacity afterward. Construction checks the
+selected mover's bound; preflight checks its actual survivor count, not whole
+image idleness. Exhausted monotone generations are unavailable even when free."))
+(defmethod object-staging-capacity ((model t))
+  (declare (ignore model)) (values nil nil nil))
+(defgeneric copy-object-to-staging (model source address byte-capacity)
+  (:documentation "Under covering source protection, claim exact scratch and copy
+one representation. Return stage/used-bytes/:COMPLETE/NIL. Known pre-effect
+refusal returns NIL/0/:FAILED/reason and changes no stage, interval or payload.
+Recheck owner/source/capacity after public callbacks; a capacity query grants no
+reservation. Unknown ERROR/THROW, including a post-claim or method-after exit,
+retains ownership and its original exit: never infer release from a signal.
+Only an explicitly returned stage is a receipt the caller can release."))
 (defgeneric reserve-staged-object-destination (model staged-object address)
   (:documentation "Under covering movement and layout protection, reserve an
 active exclusive stage's future representation at ADDRESS. Return its canonical

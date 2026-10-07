@@ -48,6 +48,7 @@
    (location-capacity :initarg :location-capacity :reader location-capacity)
    (handle-capacity :initarg :handle-capacity :reader handle-capacity)
    (stage-capacity :initarg :stage-capacity :reader stage-capacity)
+   (external-staging-only-p :initarg :external-staging-only-p :initform nil :reader external-staging-only-p)
    (maximum :initarg :maximum :reader maximum)))
 (defclass bound-word-object-model (word-object-model)
   ((layout :initarg :layout :reader model-layout)
@@ -71,15 +72,19 @@
    (free-stages :initform nil :accessor free-stages)))
 
 (defun make-word-object-model (&key (kind-capacity 32) (location-capacity 32)
-                                   (handle-capacity 1024) (stage-capacity 16)
+                                   (handle-capacity 1024) (stage-capacity 16) (external-staging-only-p nil)
                                    (max-object-bytes 256))
+  "Construct a fixed-word offer. EXTERNAL-STAGING-ONLY-P provisions only stage
+descriptors; copying requires a client-owned fixed staging-buffer address.
+Maximum object-size admission remains MAX-OBJECT-BYTES in either profile."
   (dolist (n (list kind-capacity location-capacity handle-capacity stage-capacity
                   max-object-bytes))
     (unless (typep n '(integer 1 #.most-positive-fixnum)) (reject :invalid-capacity)))
   (unless (zerop (mod max-object-bytes 8)) (reject :invalid-capacity))
+  (unless (member external-staging-only-p '(nil t)) (reject :invalid-capacity))
   (make-instance 'word-object-model :kind-capacity kind-capacity
                  :location-capacity location-capacity :handle-capacity handle-capacity
-                 :stage-capacity stage-capacity :maximum max-object-bytes))
+                 :stage-capacity stage-capacity :external-staging-only-p external-staging-only-p :maximum max-object-bytes))
 
 (defmethod make-weak-location-description ((model word-object-model) identity kind cleared)
   (declare (ignore model))
@@ -180,6 +185,7 @@
                    'bound-word-object-model :kind-capacity (kind-capacity offer)
                    :location-capacity (location-capacity offer) :handle-capacity (handle-capacity offer)
                    :stage-capacity (stage-capacity offer) :maximum (maximum offer)
+                   :external-staging-only-p (external-staging-only-p offer)
                    :layout layout :routes (coerce (nreverse found) 'simple-vector) :aliases aliases
                    :base base :limit limit
                    :bytes (make-array extent :element-type '(unsigned-byte 8) :initial-element 0)
@@ -204,8 +210,10 @@
       (dotimes (i (length (stages model)))
         (setf (aref (stages model) i)
               (make-stage :owner model :index i :free-next (free-stages model)
-                          :bytes (make-array (maximum model) :element-type '(unsigned-byte 8) :initial-element 0)
-                          :words (make-array (/ (maximum model) 8) :initial-element nil)))
+                          :bytes (make-array (if (external-staging-only-p model) 0 (maximum model))
+                                            :element-type '(unsigned-byte 8) :initial-element 0)
+                          :words (make-array (if (external-staging-only-p model) 0 (/ (maximum model) 8))
+                                            :initial-element nil)))
         (setf (free-stages model) (aref (stages model) i)))
       model)))
 (defmethod bound-object-model-layout ((model bound-word-object-model)) (model-layout model))
@@ -549,6 +557,26 @@
     (if address (clamsara::fixed-staging-address-offset address) 0)))
 (defun stage-word-offset (stage) (/ (stage-byte-offset stage) 8))
 
+(defmethod object-staging-capacity ((model bound-word-object-model))
+  (let* ((pool (stages model)) (capacity (length pool)) (limit (maximum model))
+         (stage (free-stages model)) (free-count 0) (usable 0) (usable-p t))
+    (unless (and (typep capacity '(integer 1 #.most-positive-fixnum))
+                 (typep limit '(integer 1 #.most-positive-fixnum)))
+      (return-from object-staging-capacity (values nil nil nil)))
+    (loop while stage do
+      (when (= free-count capacity) (return-from object-staging-capacity (values nil nil nil)))
+      (unless (and (staged-object-p stage) (eq model (staged-object-owner stage))
+                   (eq :free (staged-object-state stage)) (eql 0 (staged-object-borrows stage)))
+        (return-from object-staging-capacity (values nil nil nil)))
+      (let ((index (staged-object-index stage)) (generation (staged-object-generation stage)))
+        (unless (and (typep index 'fixnum) (<= 0 index) (< index capacity) (eq stage (aref pool index))
+                     (typep generation '(integer 0 #.most-positive-fixnum)))
+          (return-from object-staging-capacity (values nil nil nil)))
+        (when (= generation most-positive-fixnum) (setf usable-p nil)))
+      (when usable-p (incf usable)) (incf free-count)
+      (setf stage (staged-object-free-next stage)))
+    (values capacity usable limit)))
+
 (defmethod copy-object-to-staging ((model bound-word-object-model) source address byte-capacity)
   (let* ((source-address (reference-address model source))
          (cell (canonical-cell model source-address t)) (size (aref (sizes model) cell))
@@ -556,20 +584,35 @@
          (scratch (and (clamsara::fixed-staging-address-p address) address))
          ;; Public queries may reenter this owner. Do not choose free backing yet.
          (alignment (object-alignment model source)))
-    (unless (and (typep byte-capacity '(integer 0 #.most-positive-fixnum)) (<= size byte-capacity)
-                 (if scratch
-                     (and (zerop (mod (clamsara::fixed-staging-address-offset scratch) alignment))
-                          (clamsara::%staging-interval-free-p model scratch size))
-                     (and (typep address '(integer 0 #.(ash most-positive-fixnum -4)))
-                          (zerop (mod address alignment)) (not (owned-route model address)))))
-      (reject :invalid-staging-capacity))
+    (unless (and (typep byte-capacity '(integer 0 #.most-positive-fixnum)) (<= size byte-capacity))
+      (return-from copy-object-to-staging (values nil 0 :failed :invalid-staging-capacity)))
+    (when (and (external-staging-only-p model) (not scratch))
+      (return-from copy-object-to-staging (values nil 0 :failed :external-scratch-required)))
+    (unless (and (typep alignment 'fixnum) (power-two-p alignment))
+      (return-from copy-object-to-staging (values nil 0 :failed :invalid-staging-alignment)))
+    (if scratch
+        (progn
+          (unless (zerop (mod (clamsara::fixed-staging-address-offset scratch) alignment))
+            (return-from copy-object-to-staging (values nil 0 :failed :invalid-staging-alignment)))
+          (multiple-value-bind (free reason) (clamsara::%staging-interval-free-p model scratch size)
+            (unless free (return-from copy-object-to-staging (values nil 0 :failed reason)))))
+        (unless (and (typep address '(integer 0 #.(ash most-positive-fixnum -4)))
+                     (zerop (mod address alignment)) (not (owned-route model address)))
+          (return-from copy-object-to-staging (values nil 0 :failed :invalid-staging-address))))
     ;; Re-admit the authoritative source after the last public query.
-    (unless (= cell (canonical-cell model source-address t)) (reject :stale-reference))
+    (unless (and (owned-route model source-address)
+                 (eql 1 (metadata-ref (authoritative-map model source-address) source-address))
+                 (= size (aref (sizes model) cell)) (eq kind (aref (object-kinds model) cell))
+                 (= generation (aref (generations model) cell)))
+      (return-from copy-object-to-staging (values nil 0 :failed :stale-source)))
     (let ((stage (free-stages model)))
-      (unless (and stage (eq :free (staged-object-state stage))
-                   (= size (aref (sizes model) cell)) (eq kind (aref (object-kinds model) cell))
-                   (= generation (aref (generations model) cell))) (reject :invalid-staging-capacity))
-      (when (= (staged-object-generation stage) most-positive-fixnum) (reject :generation-exhausted))
+      (unless stage (return-from copy-object-to-staging (values nil 0 :failed :capacity-exhausted)))
+      (unless (and (eq :free (staged-object-state stage)) (eql 0 (staged-object-borrows stage)))
+        (reject :invalid-staging-owner))
+      (when (and (not scratch) (< (length (staged-object-bytes stage)) size))
+        (return-from copy-object-to-staging (values nil 0 :failed :invalid-staging-capacity)))
+      (when (= (staged-object-generation stage) most-positive-fixnum)
+        (return-from copy-object-to-staging (values nil 0 :failed :generation-exhausted)))
       (setf (staged-object-address stage) address (staged-object-kind stage) kind
             (staged-object-size stage) size (staged-object-state stage) :active
             (staged-object-scratch-address stage) scratch
@@ -582,7 +625,7 @@
       (replace (stage-word-storage stage) (words model)
                :start1 (stage-word-offset stage) :end1 (+ (stage-word-offset stage) (/ size 8))
                :start2 cell :end2 (+ cell (/ size 8)))
-      (values stage size))))
+      (values stage size :complete nil))))
 
 (defmethod map-staged-reference-locations ((model bound-word-object-model) stage function)
   (check-stage model stage) (map-strong model (staged-object-kind stage) 0 stage function))

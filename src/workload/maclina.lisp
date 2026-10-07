@@ -585,13 +585,19 @@ host graph."
         (t (error 'workload-capability-error :operation 'quote
                   :reason (list :unsupported-literal value)))))
 
-(defun %rewrite-quoted (form)
-  (if (consp form)
-      (if (and (eq (first form) 'quote) (= (length form) 2)
-               (consp (second form)))
-          (%literal-expression (second form))
-          (loop for item in form collect (%rewrite-quoted item)))
-      form))
+(defun %rewrite-quoted (form &optional environment)
+  ;; Reference representation is model-owned: a native encoding may itself be
+  ;; a CONS. Preserve its exact value as an atomic operand rather than walking
+  ;; its private representation as syntax. Ordinary source lists still walk.
+  (cond ((and environment (%guest-ref-p environment form)) (list 'quote form))
+        ((and (consp form) (eq (first form) 'quote) (= (length form) 2)
+              environment (%guest-ref-p environment (second form))) form)
+        ((consp form)
+         (if (and (eq (first form) 'quote) (= (length form) 2)
+                  (consp (second form)))
+             (%literal-expression (second form))
+             (loop for item in form collect (%rewrite-quoted item environment))))
+        (t form)))
 
 (defun %normalize-proclamation (environment value)
   ;; DECLAIM/PROCLAIM syntax is compiler-owned host syntax.  A quoted guest
@@ -906,7 +912,7 @@ managed CONS graphs by the interpreter boundary."
           (maclina.vm-cross::*vm*
             (workload-provider-vm (workload-root-provider environment))))
       (funcall (clostrum:fdefinition client runtime 'cl:eval)
-               (%rewrite-quoted form)))))
+               (%rewrite-quoted form environment)))))
 
 (defun workload-load (environment pathname)
   "Read PATHNAME once per top-level form and evaluate it without editing the

@@ -216,7 +216,7 @@
 
 (defun %runtime-object-entry-count (trace-capacity conditional-capacity
                                   finalizer-capacity space-count)
-  (+ (* 10 trace-capacity) (* 8 conditional-capacity)
+  (+ (* 7 trace-capacity) (* 8 conditional-capacity)
      (* 5 finalizer-capacity) space-count))
 
 (defun %make-cycle (plan trace-capacity conditional-capacity finalizer-capacity
@@ -225,22 +225,28 @@
   ;; resources.  Displaced headers and capability records are covered by the
   ;; contribution's auxiliary-byte charge and are allocated only here, before
   ;; publication.
-  (let ((object-offset 0))
-    (labels ((objects (count)
+  (let ((object-offset 0) (index-offset (length (%plan-counters plan)))
+        (catalogue (coerce (copy-list (%plan-spaces plan)) 'simple-vector)))
+    (labels ((space-storage ()
+               (multiple-value-bind (storage count)
+                   (%make-runtime-space-storage index-storage index-offset trace-capacity catalogue)
+                 (incf index-offset count)
+                 storage))
+             (objects (count)
                (prog1 (make-array count :displaced-to object-storage
                                   :displaced-index-offset object-offset)
                  (incf object-offset count))))
-      (let* ((trace-source-spaces (objects trace-capacity))
+      (let* ((trace-source-spaces (space-storage))
              (trace-source-addresses (objects trace-capacity))
              (trace-states (objects trace-capacity))
-             (trace-work-spaces (objects trace-capacity))
+             (trace-work-spaces (space-storage))
              (trace-work-addresses (objects trace-capacity))
              (cycle (make-instance
                      'sequential-cycle :plan plan :trace nil
                      :spaces (objects (length (%plan-spaces plan)))
                      :movement-old (objects trace-capacity)
                      :movement-new (objects trace-capacity)
-                     :death-spaces (objects trace-capacity)
+                     :death-spaces (space-storage)
                      :death-starts (objects trace-capacity)
                      :retirement-starts (objects trace-capacity)
                      :conditional-source (objects conditional-capacity)
@@ -266,7 +272,7 @@
                              :states trace-states
                              :work-spaces trace-work-spaces
                              :work-addresses trace-work-addresses))
-        (unless (= object-offset (length object-storage))
+        (unless (and (= object-offset (length object-storage)) (= index-offset (length index-storage)))
           (%runtime-reject :resource-capacity-mismatch))
         ;; Register every persistent construction allocation, not merely its
         ;; estimated byte budget.  EQ dedup covers displaced arrays backed by
@@ -274,10 +280,9 @@
         (dolist (object
                   (list cycle (%cycle-trace cycle)
                         (%cycle-spaces cycle)
-                        trace-source-spaces trace-source-addresses trace-states
-                        trace-work-spaces trace-work-addresses
+                        trace-source-addresses trace-states trace-work-addresses
                         (%cycle-movement-old cycle) (%cycle-movement-new cycle)
-                        (%cycle-death-spaces cycle) (%cycle-death-starts cycle)
+                        (%cycle-death-starts cycle)
                         (%cycle-retirement-starts cycle)
                         (%conditional-source cycle) (%conditional-kind cycle)
                         (%conditional-id cycle) (%conditional-original-key cycle)
@@ -289,8 +294,9 @@
                         (%finalizer-index cycle)))
           (%register-resource-auxiliary
            construction (%plan-object-resource-id plan) object))
-        (%register-resource-auxiliary
-         construction (%plan-index-resource-id plan) (%cycle-counts cycle))
+        (dolist (object (list catalogue trace-source-spaces trace-work-spaces
+                             (%cycle-death-spaces cycle) (%cycle-counts cycle)))
+          (%register-resource-auxiliary construction (%plan-index-resource-id plan) object))
         cycle))))
 
 (defclass sequential-runtime-plan (component)
@@ -417,14 +423,24 @@ to the first space under a full (:ALL) scope."
    :movement-participants movement-participants
    :default-algorithm algorithm :algorithms (list algorithm)))
 
+(defun %runtime-index-entry-count (plan)
+  (multiple-value-bind (bits slots count)
+      (%runtime-space-geometry (length (%plan-spaces plan)) (%plan-trace-capacity plan))
+    (declare (ignore bits slots))
+    (+ (length (%plan-counters plan)) (* 3 count))))
+
+(defun %runtime-index-auxiliary-bytes (plan)
+  ;; Three data owners, one exact catalogue and the counter displaced header.
+  (+ 4096 (* 8 (length (%plan-spaces plan)))))
+
 (defmethod component-resources ((plan sequential-runtime-plan))
   (let* ((objects (%runtime-object-entry-count
                    (%plan-trace-capacity plan)
                    (%plan-conditional-capacity plan)
                    (%plan-finalizer-capacity plan)
                    (length (%plan-spaces plan))))
-         (indices (length (%plan-counters plan)))
-         ;; Capability records, displaced headers and the two callbacks are
+         (indices (%runtime-index-entry-count plan))
+         ;; Capability records and displaced headers are
          ;; ordinary construction allocations, but their bound is charged.
          (auxiliary 16384))
     (list (make-resource-contribution
@@ -440,7 +456,7 @@ to the first space under a full (:ALL) scope."
           (make-resource-contribution
            plan (%plan-index-resource-id plan) :runtime-index-vector
            :minimum-physical-bytes (+ 16 (* 8 indices)) :logical-entry-bound indices
-           :auxiliary-bytes 64 :allocation-context :construction-only
+           :auxiliary-bytes (%runtime-index-auxiliary-bytes plan) :allocation-context :construction-only
            :exhaustion-action :reject-before-publication))))
 
 (defmethod component-dependencies ((plan sequential-runtime-plan))
@@ -471,15 +487,15 @@ to the first space under a full (:ALL) scope."
                             index-entries index-auxiliary)
           (construction-resource context (%plan-index-resource-id plan))
         (unless (and indices-present-p (typep indices 'simple-vector)
-                     (>= index-physical (+ 16 (* 8 (length (%plan-counters plan)))))
-                     (>= index-auxiliary 64)
-                     (>= index-entries (length (%plan-counters plan)))
-                     (>= (length indices) (length (%plan-counters plan))))
+                     (>= index-physical (+ 16 (* 8 (%runtime-index-entry-count plan))))
+                     (>= index-auxiliary (%runtime-index-auxiliary-bytes plan))
+                     (>= index-entries (%runtime-index-entry-count plan))
+                     (>= (length indices) (%runtime-index-entry-count plan)))
           (%runtime-reject :resource-capacity-mismatch))
         ;; The provider can legally return a larger handle.  Use exact displaced
         ;; views so unclaimed storage remains visible in the capacity account.
         (let ((object-view (make-array expected :displaced-to objects))
-              (index-view (make-array (length (%plan-counters plan))
+              (index-view (make-array (%runtime-index-entry-count plan)
                                       :displaced-to indices)))
           (setf (%plan-cycle plan)
                 (%make-cycle plan (%plan-trace-capacity plan)

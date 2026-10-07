@@ -266,7 +266,7 @@ reserved extent."
   ;; authoritative starts and retiring dead representations is now a bounded
   ;; non-failing commit obligation.
   (dotimes (index (%cycle-death-count cycle))
-    (when (eq space (aref (%cycle-death-spaces cycle) index))
+    (when (eq space (%runtime-space-ref (%cycle-death-spaces cycle) index))
       (let ((start (aref (%cycle-death-starts cycle) index)))
         (metadata-reset (%space-object-start-map space)
                         (reference-address (%space-model space) start))

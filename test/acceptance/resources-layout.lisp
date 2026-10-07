@@ -573,6 +573,10 @@
                                    (clamsara::host-model-variant-code-keys bound)
                                    (clamsara::host-model-variant-code-rows bound)))
                      (remember object))
+                   (remember (clamsara::%host-model-base-reference-pool bound))
+                   (remember-vector
+                    (clamsara::host-base-reference-pool-owners
+                     (clamsara::%host-model-base-reference-pool bound)) t)
                    (remember-vector (clamsara::host-model-base-references bound) t)
                    (remember-vector (clamsara::host-model-variants bound) t)
                    (remember-vector (clamsara::host-model-locations bound) t)
@@ -593,7 +597,7 @@
                           (manifest
                             (clamsara::%simulator-resource-manifest resource)))
                      (dolist (object expected)
-                       (check (manifest-has-object-p manifest object)
+                       (check (manifest-has-object-p manifest (clamsara::%construction-storage-owner object))
                               "real host registrar omitted owned object ~S"
                               object))
                      (check (and (typep manifest 'simple-vector)

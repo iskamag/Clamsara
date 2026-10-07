@@ -58,13 +58,103 @@ actual admitted element count; no per-object layout vector is made."
 
 ;;; Bound representation records ---------------------------------------------
 
-(defstruct (host-reference
+(defstruct (host-variant-reference
+            (:conc-name %host-variant-reference-)
             (:constructor %make-host-reference
                 (&key model descriptor address kind (tag 0) (displacement 0))))
   ;; Once returned or stored, these fields are never changed.  A cell's base
   ;; encoding has the same address bits across ordinary address reuse, as a
   ;; native pointer would.  Allocation generation belongs to locations/handles.
   model descriptor address kind tag displacement)
+
+(defstruct (host-base-reference-pool (:constructor %make-host-base-reference-pool)
+                                   (:print-object %print-host-base-reference-pool))
+  (references nil :read-only t) (owners nil :read-only t))
+
+(defstruct (host-base-reference-owner (:constructor %make-host-base-reference-owner)
+                                    (:print-object %print-host-base-reference-owner))
+  (pool nil :read-only t) (model nil :read-only t) (base nil :read-only t)
+  (limit nil :read-only t)
+  (granularity nil :read-only t) (descriptor-offset nil :read-only t)
+  (count nil :read-only t) (index nil :read-only t))
+
+(defun %print-host-base-reference-owner (owner stream)
+  ;; Canonical pairs point back into their pool; expose an opaque header rather
+  ;; than recursively printing the whole cyclic physical inventory.
+  (print-unreadable-object (owner stream :type t :identity t)
+    (format stream "route ~S cells ~S" (host-base-reference-owner-index owner)
+            (host-base-reference-owner-count owner))))
+(defun %print-host-base-reference-pool (pool stream)
+  (print-unreadable-object (pool stream :type t :identity t)
+    (write-string "immutable encodings" stream)))
+
+(defun %host-base-reference-p (value)
+  (and (consp value) (host-base-reference-owner-p (car value))
+       (typep (cdr value) 'fixnum) (<= 0 (cdr value))
+       (< (cdr value) (host-base-reference-owner-count (car value)))))
+
+(deftype host-reference ()
+  '(or host-variant-reference (satisfies %host-base-reference-p)))
+
+(defun host-reference-p (value)
+  (or (host-variant-reference-p value) (%host-base-reference-p value)))
+
+;; Canonical base pairs contain only a frozen owner and an ordinal. These
+;; syntax getters remain O(1), including after source death, movement/reuse,
+;; or parent-layout authority changes. They never consult current metadata.
+(defun host-reference-model (value)
+  (if (%host-base-reference-p value)
+      (host-base-reference-owner-model (car value))
+      (%host-variant-reference-model value)))
+(defun host-reference-descriptor (value)
+  (if (%host-base-reference-p value)
+      (+ (host-base-reference-owner-descriptor-offset (car value)) (cdr value))
+      (%host-variant-reference-descriptor value)))
+(defun host-reference-address (value)
+  (if (%host-base-reference-p value)
+      (+ (host-base-reference-owner-base (car value))
+         (* (host-base-reference-owner-granularity (car value)) (cdr value)))
+      (%host-variant-reference-address value)))
+(defun host-reference-kind (value)
+  (if (%host-base-reference-p value) :base (%host-variant-reference-kind value)))
+(defun host-reference-tag (value)
+  (if (%host-base-reference-p value) 0 (%host-variant-reference-tag value)))
+(defun host-reference-displacement (value)
+  (if (%host-base-reference-p value) 0 (%host-variant-reference-displacement value)))
+
+(defun %host-base-owner-compact-p (owner)
+  "Cold syntax-domain proof; no current parent map or active layout is read."
+  (let ((base (host-base-reference-owner-base owner))
+        (granularity (host-base-reference-owner-granularity owner))
+        (offset (host-base-reference-owner-descriptor-offset owner))
+        (count (host-base-reference-owner-count owner)))
+    (and (typep base 'fixnum) (typep granularity 'fixnum)
+         (typep offset 'fixnum) (typep count 'fixnum)
+         (typep (1- (host-base-reference-owner-limit owner)) 'fixnum)
+         (typep (+ base (* granularity (1- count))) 'fixnum)
+         (typep (+ offset (1- count)) 'fixnum))))
+
+(defun %host-make-base-reference (owner ordinal compact-p)
+  ;; The caller derives COMPACT-P once from this exact immutable owner.
+  (if compact-p (cons owner ordinal)
+      (%make-host-reference
+       :model (host-base-reference-owner-model owner)
+       :descriptor (+ (host-base-reference-owner-descriptor-offset owner) ordinal)
+       :address (+ (host-base-reference-owner-base owner)
+                   (* (host-base-reference-owner-granularity owner) ordinal))
+       :kind :base :tag 0 :displacement 0)))
+
+(defmacro %define-host-variant-writer (name accessor)
+  `(defun (setf ,name) (new-value reference)
+     (unless (host-variant-reference-p reference)
+       (error "Canonical base reference syntax is immutable"))
+     (setf (,accessor reference) new-value)))
+(%define-host-variant-writer host-reference-model %host-variant-reference-model)
+(%define-host-variant-writer host-reference-descriptor %host-variant-reference-descriptor)
+(%define-host-variant-writer host-reference-address %host-variant-reference-address)
+(%define-host-variant-writer host-reference-kind %host-variant-reference-kind)
+(%define-host-variant-writer host-reference-tag %host-variant-reference-tag)
+(%define-host-variant-writer host-reference-displacement %host-variant-reference-displacement)
 
 (defstruct (host-route
             (:constructor %make-host-route
@@ -152,7 +242,7 @@ actual admitted element count; no per-object layout vector is made."
    (metadata-fields :initarg :metadata-fields :initform nil
                     :accessor host-model-metadata-fields)
    (base-references :initarg :base-references :initform nil
-                    :reader host-model-base-references)
+                    :reader %host-model-base-reference-pool)
    (live-count :initform 0 :accessor host-model-live-count)
    ;; Immutable nonbase encodings, provisioned in complete code rows over the
    ;; fixed descriptor domain. COUNT includes reserved, permanently unusable
@@ -178,6 +268,64 @@ actual admitted element count; no per-object layout vector is made."
    (bound-p :initarg :bound-p :initform nil :reader host-model-bound-p)))
 
 (defclass host-bound-object-model (host-object-model) ())
+
+(defun host-model-base-references (model)
+  (let ((pool (%host-model-base-reference-pool model)))
+    (when pool (host-base-reference-pool-references pool))))
+
+(defmethod %construction-storage-owner ((member cons))
+  (if (host-base-reference-owner-p (car member))
+      (let* ((owner (car member)) (pool (host-base-reference-owner-pool owner))
+             (index (host-base-reference-owner-index owner))
+             (descriptor (and (%host-base-reference-p member)
+                              (host-reference-descriptor member))))
+        (unless (and (host-base-reference-pool-p pool)
+                     (typep index 'fixnum) (<= 0 index)
+                     (< index (length (host-base-reference-pool-owners pool)))
+                     (eq owner (aref (host-base-reference-pool-owners pool) index))
+                     descriptor (< descriptor (length (host-base-reference-pool-references pool)))
+                     (eq member (aref (host-base-reference-pool-references pool) descriptor)))
+          (error 'construction-rejected :reason :forged-reference-pool-member))
+        pool)
+      member))
+
+(defmethod %construction-storage-owner ((owner host-base-reference-owner))
+  (let ((pool (host-base-reference-owner-pool owner))
+        (index (host-base-reference-owner-index owner)))
+    (unless (and (host-base-reference-pool-p pool)
+                 (typep index 'fixnum) (<= 0 index)
+                 (< index (length (host-base-reference-pool-owners pool)))
+                 (eq owner (aref (host-base-reference-pool-owners pool) index)))
+      (error 'construction-rejected :reason :forged-reference-pool-owner))
+    pool))
+
+(defmethod %construction-storage-owner ((reference host-variant-reference))
+  ;; Nonfixnum address routes keep their precomputed immutable base records.
+  ;; A standalone variant/fresh logical wrapper remains its own primitive.
+  (let* ((model (%host-variant-reference-model reference))
+         (descriptor (%host-variant-reference-descriptor reference))
+         (pool (and (typep model 'host-object-model)
+                    (%host-model-base-reference-pool model))))
+    (if (and (eq :base (%host-variant-reference-kind reference))
+             pool (typep descriptor 'fixnum) (<= 0 descriptor)
+             (< descriptor (length (host-base-reference-pool-references pool)))
+             (eq reference (aref (host-base-reference-pool-references pool) descriptor)))
+        pool reference)))
+
+#+sbcl
+(defmethod %host-object-storage ((pool host-base-reference-pool))
+  ;; Vector backing/headers are separately explicit primitives. The private
+  ;; immutable fresh members are accounted once under their canonical owner.
+  (let ((bytes (call-next-method)))
+    (loop for owner across (host-base-reference-pool-owners pool) do
+      (unless (eq pool (%construction-storage-owner owner))
+        (error 'construction-rejected :reason :foreign-reference-pool-owner))
+      (incf bytes (sb-ext:primitive-object-size owner)))
+    (loop for member across (host-base-reference-pool-references pool) do
+      (unless (eq pool (%construction-storage-owner member))
+        (error 'construction-rejected :reason :foreign-reference-pool-member))
+      (incf bytes (sb-ext:primitive-object-size member)))
+    bytes))
 
 (defun make-host-object-model
     (&key (capacity 65536) (max-object-bytes 65536)
@@ -611,6 +759,51 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
                  maximize (- (%simulator-layout-range-limit parent)
                              (%simulator-layout-range-base parent))))))
 
+(defun %host-descriptor-scalar-bounds (model kinds ranges)
+  "Cold physical bounds from the frozen catalogue and installed extents."
+  (let* ((bytes (min (host-model-max-object-bytes model)
+                     (loop for range across ranges
+                           maximize (- (%simulator-layout-range-limit range)
+                                       (%simulator-layout-range-base range)))))
+         (alignment 1) (count 0))
+    (loop for kind across kinds do
+      (setf alignment (max alignment
+                           (host-object-kind-description-alignment-rule kind)))
+      (let ((rule (host-object-kind-description-size-rule kind)))
+        (when (host-variable-size-rule-p rule)
+          (setf count
+                (max count (max 0 (floor (- bytes (host-variable-size-rule-header-bytes rule))
+                                         (host-variable-size-rule-element-bytes rule))))))))
+    (values bytes alignment count)))
+
+(defun %host-unsigned-plane-type (maximum)
+  `(unsigned-byte ,(max 1 (integer-length maximum))))
+
+(defun %host-make-unsigned-plane (cells maximum)
+  (make-array cells :element-type (%host-unsigned-plane-type maximum)
+                    :initial-element 0))
+
+(defun %host-unsigned-plane-covers-p (plane maximum)
+  ;; Inspect the actual native element domain without constructing type lists
+  ;; on a runtime checkpoint validation path.
+  (let ((type (array-element-type plane)))
+    (and (typep plane '(simple-array * (*)))
+         (or (and (eq type 'bit) (<= maximum 1))
+             (and (consp type) (eq (first type) 'unsigned-byte)
+                  (consp (rest type)) (null (cddr type))
+                  (typep (second type) 'fixnum)
+                  (>= (second type) (max 1 (integer-length maximum))))))))
+
+(defun %host-descriptor-planes-cover-p (model)
+  (multiple-value-bind (bytes alignment count)
+      (%host-descriptor-scalar-bounds
+       model (host-model-kind-snapshots model) (%host-layout-ranges (host-model-layout model)))
+    (and (%host-unsigned-plane-covers-p (host-model-sizes model) bytes)
+         (%host-unsigned-plane-covers-p (host-model-alignments model) alignment)
+         (%host-unsigned-plane-covers-p (host-model-descriptor-counts model) count)
+         (%host-unsigned-plane-covers-p (host-model-descriptor-kinds model) (host-model-kind-count model))
+         (%host-unsigned-plane-covers-p (host-model-future-stages model) (length (host-model-stages model))))))
+
 (defmethod bind-object-model
     ((model host-object-model) layout object-start-bindings)
   (%host-model model)
@@ -699,17 +892,22 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
       (let* ((snapshot-data (multiple-value-list (%host-snapshot-kind-catalogue model)))
              (kind-snapshots (first snapshot-data))
              (description-snapshots (second snapshot-data))
+             (scalar-bounds (multiple-value-list
+                             (%host-descriptor-scalar-bounds model kind-snapshots parent-ranges)))
              (arena (make-array total-bytes :element-type '(unsigned-byte 8)
                                 :initial-element 0))
              (words (make-array (ceiling total-bytes 8) :initial-element nil))
-             (sizes (make-array total-cells :initial-element 0))
-             (alignments (make-array total-cells :initial-element 0))
-             (descriptor-kinds (make-array total-cells :initial-element nil))
+             (sizes (%host-make-unsigned-plane total-cells (first scalar-bounds)))
+             (alignments (%host-make-unsigned-plane total-cells (second scalar-bounds)))
+             (descriptor-kinds (%host-make-unsigned-plane total-cells (length kind-snapshots)))
              (generations (make-array total-cells :initial-element 0))
-             (counts (make-array total-cells :initial-element 0))
+             (counts (%host-make-unsigned-plane total-cells (third scalar-bounds)))
              (header-bits (make-array total-cells :element-type '(unsigned-byte 8)
                                      :initial-element 0))
              (base-references (make-array total-cells))
+             (base-pool (%make-host-base-reference-pool
+                         :references base-references
+                         :owners (make-array (length parent-ranges))))
              (variants (make-array (host-model-variant-capacity model)))
              (code-capacity (floor (host-model-variant-capacity model) total-cells))
              (hash-size (%host-next-power-of-two (max 4 (* 2 code-capacity))))
@@ -742,7 +940,7 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
                  :sizes sizes :alignments alignments
                  :descriptor-kinds descriptor-kinds
                  :descriptor-generations generations
-                 :descriptor-counts counts :base-references base-references
+                 :descriptor-counts counts :base-references base-pool
                  :header-bits header-bits
                  :metadata-family (host-model-metadata-family model)
                  :metadata-fields (copy-list (host-model-metadata-fields model))
@@ -751,20 +949,9 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
                  :variant-code-rows code-rows
                  :locations locations :handles handles :stages stages
                  :stage-receipts (make-array total-cells :initial-element 0)
-                 :future-stages (make-array total-cells :initial-element nil)
+                 :future-stages (%host-make-unsigned-plane total-cells (length stages))
                  :bound-p t)))
         (replace kinds (host-model-kinds model) :end2 kind-count)
-        (dotimes (index (length variants))
-          ;; Mutated exactly once, before first publication by REBUILD-REFERENCE.
-          (setf (aref variants index)
-                (%make-host-reference :model bound :descriptor -1 :address 0
-                                      :kind :unpublished)))
-        (dotimes (index (length locations))
-          (setf (aref locations index) (%make-host-location :model bound)))
-        (dotimes (index (length handles))
-          (let ((handle (%make-host-handle :model bound :pool-index index
-                                         :free-next (host-model-free-handles bound))))
-            (setf (aref handles index) handle (host-model-free-handles bound) handle)))
         (let ((routes (make-array (length parent-ranges)))
               (descriptor-offset 0) (arena-offset 0))
           (dotimes (index (length parent-ranges))
@@ -786,14 +973,11 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
                           :arena-offset arena-offset
                           :generation (%simulator-layout-range-generation parent))))
                   (setf (aref routes index) route)
-                  (dotimes (cell cell-count)
-                    (let* ((descriptor (+ descriptor-offset cell))
-                           (address (+ base (* cell granularity))))
-                      (setf (aref base-references descriptor)
-                            (%make-host-reference
-                             :model bound :descriptor descriptor
-                             :address address :kind :base
-                             :tag 0 :displacement 0))))
+                  (setf (aref (host-base-reference-pool-owners base-pool) index)
+                        (%make-host-base-reference-owner
+                         :pool base-pool :model bound :base base :limit limit
+                         :granularity granularity :descriptor-offset descriptor-offset
+                         :count cell-count :index index))
                   (incf descriptor-offset cell-count)
                   (incf arena-offset (- limit base))))))
           (setf (host-model-routes bound) routes))
@@ -805,9 +989,64 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
                    :bytes (make-array budget :element-type '(unsigned-byte 8) :initial-element 0)
                    :words (make-array (ceiling budget 8) :initial-element nil)))
             (setf (host-model-free-stages bound) (aref stages index))))
+        ;; Large stage payloads are acquired before millions of small immutable
+        ;; encodings occupy fragmented holes on a nonmoving host. Capacity and
+        ;; byte/word geometry are unchanged; no GC or reclamation is requested.
+        (loop for owner across (host-base-reference-pool-owners base-pool) do
+          (let ((compact-p (%host-base-owner-compact-p owner))
+                (offset (host-base-reference-owner-descriptor-offset owner)))
+            (dotimes (cell (host-base-reference-owner-count owner))
+              (setf (aref base-references (+ offset cell))
+                    (%host-make-base-reference owner cell compact-p)))))
+        (dotimes (index (length variants))
+          ;; Mutated exactly once, before first publication by REBUILD-REFERENCE.
+          (setf (aref variants index)
+                (%make-host-reference :model bound :descriptor -1 :address 0
+                                      :kind :unpublished)))
+        (dotimes (index (length locations))
+          (setf (aref locations index) (%make-host-location :model bound)))
+        (dotimes (index (length handles))
+          (let ((handle (%make-host-handle :model bound :pool-index index
+                                         :free-next (host-model-free-handles bound))))
+            (setf (aref handles index) handle (host-model-free-handles bound) handle)))
         bound))))
 
 ;;; Dense descriptor/address helpers -----------------------------------------
+
+(defun %host-descriptor-kind (model descriptor)
+  (let ((encoded (aref (host-model-descriptor-kinds model) descriptor)))
+    (unless (<= 0 encoded (host-model-kind-count model))
+      (error "Invalid hosted descriptor kind index"))
+    (unless (zerop encoded)
+      (aref (host-model-kind-snapshots model) (1- encoded)))))
+
+(defun (setf %host-descriptor-kind) (kind model descriptor)
+  (when kind
+    (let ((index (host-object-kind-description-index kind)))
+      (unless (and (typep index 'fixnum) (<= 0 index) (< index (host-model-kind-count model))
+                   (eq kind (aref (host-model-kind-snapshots model) index)))
+        (error "Foreign hosted descriptor kind"))))
+  (setf (aref (host-model-descriptor-kinds model) descriptor)
+        (if kind (1+ (host-object-kind-description-index kind)) 0))
+  kind)
+
+(defun %host-future-stage (model descriptor)
+  (let ((encoded (aref (host-model-future-stages model) descriptor)))
+    (unless (<= 0 encoded (length (host-model-stages model)))
+      (error "Invalid hosted future stage index"))
+    (unless (zerop encoded)
+      (aref (host-model-stages model) (1- encoded)))))
+
+(defun (setf %host-future-stage) (stage model descriptor)
+  (when stage
+    (let ((index (host-staged-object-pool-index stage)))
+      (unless (and (eq model (host-staged-object-model stage))
+                   (typep index 'fixnum) (<= 0 index) (< index (length (host-model-stages model)))
+                   (eq stage (aref (host-model-stages model) index)))
+        (error "Foreign hosted future stage"))))
+  (setf (aref (host-model-future-stages model) descriptor)
+        (if stage (1+ (host-staged-object-pool-index stage)) 0))
+  stage)
 
 (defun %host-refresh-route (route)
   (let ((parent (host-route-parent route)))
@@ -926,7 +1165,7 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
         (count (ceiling size (host-route-granularity route))))
     (and first (<= size (- (host-route-limit route) address))
          (loop for index from first below (+ first count) always
-           (eq owner (aref (host-model-future-stages model) index))))))
+           (eq owner (%host-future-stage model index))))))
 
 (defun simulator-reference-address (reference)
   "Pure hosted reference decoder used by the installed address-space route."
@@ -1107,7 +1346,7 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
       (error "Reference rebuild destination is not a canonical base encoding"))
     (multiple-value-bind (kind tag displacement)
         (%host-decode-reference-descriptor descriptor)
-      (let* ((stage (aref (host-model-future-stages model) descriptor-index))
+      (let* ((stage (%host-future-stage model descriptor-index))
              (size (if stage
                        (if (eql (host-staged-object-future-address stage)
                                 (host-reference-address new-start))
@@ -1154,8 +1393,7 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
 
 (defmethod object-kind ((model host-object-model) start)
   (%host-kind-allocation-token
-   model (aref (host-model-descriptor-kinds model)
-               (%host-normalized-descriptor-index model start))))
+   model (%host-descriptor-kind model (%host-normalized-descriptor-index model start))))
 
 (defmethod object-kind-descriptor ((model host-object-model) kind)
   (%host-kind-allocation-token model (%host-kind-description! model kind)))
@@ -1325,7 +1563,7 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
   (setf (aref (host-model-stage-receipts model) index) 0
         (aref (host-model-header-bits model) index) 0
         (aref (host-model-alignments model) index) alignment
-        (aref (host-model-descriptor-kinds model) index) kind
+        (%host-descriptor-kind model index) kind
         (aref (host-model-descriptor-counts model) index) count
         (aref (host-model-descriptor-generations model) index) generation
         ;; Representation existence last; Clamsara publishes the start map.
@@ -1352,10 +1590,9 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
            (destination-size
              (aref (host-model-sizes model) destination-descriptor))
            (source-kind
-             (aref (host-model-descriptor-kinds model) source-descriptor))
+             (%host-descriptor-kind model source-descriptor))
            (destination-kind
-             (aref (host-model-descriptor-kinds model)
-                   destination-descriptor)))
+             (%host-descriptor-kind model destination-descriptor)))
       (unless (and (= source-size destination-size)
                    (eq source-kind destination-kind))
         (error "Copy source and destination representations disagree"))
@@ -1543,7 +1780,7 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
                (%traversal-visitor-p function))
     (error "Not a protected ordinary ephemeron half or callable callback"))
   (let* ((descriptor (host-reference-location-descriptor location))
-         (kind (aref (host-model-descriptor-kinds model) descriptor))
+         (kind (%host-descriptor-kind model descriptor))
          (ordinal (host-reference-location-conditional-ordinal location))
          (weak-count (length (host-object-kind-description-weak-descriptions kind)))
          (pairs (host-object-kind-description-ephemeron-descriptions kind))
@@ -1572,8 +1809,7 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
 (defun %host-conditional-kind (model source)
   (if (typep source 'host-staged-object)
       (host-staged-object-kind (%host-validate-active-stage model source))
-      (aref (host-model-descriptor-kinds model)
-            (%host-normalized-descriptor-index model source))))
+      (%host-descriptor-kind model (%host-normalized-descriptor-index model source))))
 
 (defun %host-conditional-count (kind)
   (+ (length (host-object-kind-description-weak-descriptions kind))
@@ -1594,7 +1830,7 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
                    (progn
                      (unless (= descriptor (%host-normalized-descriptor-index model source))
                        (error "Substituted conditional source"))
-                     (aref (host-model-descriptor-kinds model) descriptor))))
+                     (%host-descriptor-kind model descriptor))))
          (ordinal (host-reference-location-conditional-ordinal location))
          (count (%host-conditional-count kind)))
     (unless (and (member (host-reference-location-strength location)
@@ -1665,7 +1901,7 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
               do (return (values (host-slot-description-offset slot) t))))))
 
 (defun %host-indexed-element-offset (model descriptor identity)
-  (let* ((kind (aref (host-model-descriptor-kinds model) descriptor))
+  (let* ((kind (%host-descriptor-kind model descriptor))
          (layout (host-object-kind-description-strong-layout kind)))
     (when (and (typep layout 'host-indexed-layout)
                (integerp identity))
@@ -1695,7 +1931,7 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
   (%host-bound-model model)
   (unless (%traversal-visitor-p function) (error "Reference mapper is not callable"))
   (let* ((descriptor (%host-normalized-descriptor-index model start))
-         (kind (aref (host-model-descriptor-kinds model) descriptor))
+         (kind (%host-descriptor-kind model descriptor))
          (layout (host-object-kind-description-strong-layout kind)))
     ;; The strong scanner runs once per live object per cycle; borrow and
     ;; release each location inline so no per-slot closure is allocated.  The
@@ -1729,7 +1965,7 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
   (%host-bound-model model)
   (unless (%traversal-visitor-p function) (error "Weak mapper is not callable"))
   (let* ((descriptor (%host-normalized-descriptor-index model start))
-         (kind (aref (host-model-descriptor-kinds model) descriptor)))
+         (kind (%host-descriptor-kind model descriptor)))
     (loop for description across
           (host-object-kind-description-weak-descriptions kind)
           for ordinal from 0
@@ -1755,7 +1991,7 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
   (%host-bound-model model)
   (unless (%traversal-visitor-p function) (error "Ephemeron mapper is not callable"))
   (let* ((descriptor (%host-normalized-descriptor-index model start))
-         (kind (aref (host-model-descriptor-kinds model) descriptor))
+         (kind (%host-descriptor-kind model descriptor))
          (generation
            (aref (host-model-descriptor-generations model) descriptor)))
     (loop for description across
@@ -1806,7 +2042,7 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
     (unless valid-p
       (return-from %call-with-simulator-reference-location
         (values nil :stale :invalid-object)))
-    (let* ((kind (aref (host-model-descriptor-kinds model) descriptor))
+    (let* ((kind (%host-descriptor-kind model descriptor))
            (offset
              (and (eq strength :strong)
                   (or (%host-indexed-element-offset model descriptor identity)
@@ -1822,7 +2058,7 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
            :present nil)))))
 
 (defun %host-numeric-element-offset (model descriptor index)
-  (let* ((kind (aref (host-model-descriptor-kinds model) descriptor))
+  (let* ((kind (%host-descriptor-kind model descriptor))
          (rule (host-object-kind-description-size-rule kind)))
     (when (and (typep rule 'host-variable-size-rule)
                (eq (host-variable-size-rule-element-kind rule) :numeric)
@@ -2040,8 +2276,8 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
       (setf (host-staged-object-generation stage) (1+ (host-staged-object-generation stage))
             (host-staged-object-source stage) start (host-staged-object-destination stage) address
             (host-staged-object-size stage) size (host-staged-object-alignment stage) alignment
-            (host-staged-object-kind stage) (aref (host-model-descriptor-kinds model) descriptor)
-            (host-staged-object-descriptor stage) (aref (host-model-descriptor-kinds model) descriptor)
+            (host-staged-object-kind stage) (%host-descriptor-kind model descriptor)
+            (host-staged-object-descriptor stage) (%host-descriptor-kind model descriptor)
             (host-staged-object-descriptor-index stage) descriptor
             (host-staged-object-descriptor-generation stage) (aref (host-model-descriptor-generations model) descriptor)
             (host-staged-object-scratch-address stage) scratch (host-staged-object-state stage) :active
@@ -2093,7 +2329,7 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
       ;; Every check precedes the first temporary ownership write. Old descriptor
       ;; generations, starts and payload remain exactly as they were.
       (loop for cell from index below (+ index (ceiling size (host-route-granularity route)))
-            do (setf (aref (host-model-future-stages model) cell) stage))
+            do (setf (%host-future-stage model cell) stage))
       (setf (host-staged-object-future-address stage) address
             (host-staged-object-future-generation stage) (1+ generation))
       (values (%host-base-reference-by-index model index) :complete nil))))
@@ -2233,7 +2469,7 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
                        (%host-future-span-p model route reserved (host-staged-object-size stage) stage)
                        (< (host-model-live-count model) (host-model-capacity model))))
                 (and (= (aref (host-model-sizes model) descriptor) (host-staged-object-size stage))
-                     (eq (aref (host-model-descriptor-kinds model) descriptor) (host-staged-object-kind stage))
+                     (eq (%host-descriptor-kind model descriptor) (host-staged-object-kind stage))
                      (%host-future-span-p model (%host-route-at-address model (%host-descriptor-start model descriptor))
                                           (%host-descriptor-start model descriptor) (host-staged-object-size stage) nil)))
       (error "Staged install representation mismatch"))
@@ -2325,8 +2561,8 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
                  (if (host-staged-object-future-address staged-object)
                      (and (= (host-staged-object-future-address staged-object)
                              (%host-descriptor-start model future-descriptor))
-                          (eq staged-object (aref (host-model-future-stages model) future-descriptor)))
-                     (eq kind (aref (host-model-descriptor-kinds model) future-descriptor))))
+                          (eq staged-object (%host-future-stage model future-descriptor)))
+                     (eq kind (%host-descriptor-kind model future-descriptor))))
       (return-from make-staged-reference-location-handle
         (values nil :failed :invalid-location)))
     (let ((handle (%host-allocate-handle model)))
@@ -2367,7 +2603,7 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
       (unless (and route (%host-future-span-p model route address (host-staged-object-size stage) stage))
         (return-from release-staged-object (values nil :failed :reservation-lost)))
       (let ((first (%host-descriptor-index-at-start route address)))
-        (fill (host-model-future-stages model) nil :start first
+        (fill (host-model-future-stages model) 0 :start first
               :end (+ first (ceiling (host-staged-object-size stage) (host-route-granularity route)))))))
   (if (host-staged-object-scratch-address stage)
       (%release-staging-interval model (host-staged-object-scratch-address stage)
@@ -2421,7 +2657,7 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
     (setf (aref (host-model-sizes model) descriptor) 0
           (aref (host-model-header-bits model) descriptor) 0
           (aref (host-model-alignments model) descriptor) 0
-          (aref (host-model-descriptor-kinds model) descriptor) nil
+          (%host-descriptor-kind model descriptor) nil
           (aref (host-model-descriptor-counts model) descriptor) 0)
     (decf (host-model-live-count model))
     (values)))
@@ -2510,7 +2746,10 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
     (register (host-model-future-stages model))
     (register (host-model-descriptor-counts model))
     (register (host-model-header-bits model))
-    (register-vector (host-model-base-references model) t)
+    (let ((pool (%host-model-base-reference-pool model)))
+      (register pool)
+      (register (host-base-reference-pool-references pool))
+      (register (host-base-reference-pool-owners pool)))
     (register-vector (host-model-variants model) t)
     (register (host-model-variant-code-keys model))
     (register (host-model-variant-code-rows model))

@@ -243,7 +243,7 @@ The reference stop is not an owner-local publisher/reader handshake."
 (defmethod %finish-plan-reclamation :before ((plan claimore-reference-plan) cycle)
   (let ((space (%mgc-space (%mgc-query plan))))
     (dotimes (i (%cycle-death-count cycle))
-      (when (eq space (aref (%cycle-death-spaces cycle) i))
+      (when (eq space (%runtime-space-ref (%cycle-death-spaces cycle) i))
         (%cycle-counter-incf cycle :reclaimed
           (%align-up (object-size (%space-model space) (aref (%cycle-death-starts cycle) i))
                      (%space-packing-quantum space)))))) (values))

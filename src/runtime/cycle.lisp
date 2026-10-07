@@ -49,7 +49,7 @@ Unknown callback exits remain nonlocal exits, not refusal receipts."))
 (defun %begin-reclamation-batch (cycle)
   (fill (%cycle-movement-old cycle) nil :end (%cycle-movement-count cycle))
   (fill (%cycle-movement-new cycle) nil :end (%cycle-movement-count cycle))
-  (fill (%cycle-death-spaces cycle) nil :end (%cycle-death-count cycle))
+  (%runtime-space-clear (%cycle-death-spaces cycle) (%cycle-death-count cycle))
   (fill (%cycle-death-starts cycle) nil :end (%cycle-death-count cycle))
   (fill (%cycle-retirement-starts cycle) nil :end (%cycle-retirement-count cycle))
   (setf (%cycle-movement-count cycle) 0 (%cycle-death-count cycle) 0

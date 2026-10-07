@@ -295,7 +295,7 @@ no line layout or additional matrix is imposed on the common metadata class."
   ;; Deaths are frozen in the closed commit. Sizes remain available before the
   ;; primary clears authoritative starts/retires the actual representations.
   (dotimes (i (%cycle-death-count cycle))
-    (when (eq space (aref (%cycle-death-spaces cycle) i))
+    (when (eq space (%runtime-space-ref (%cycle-death-spaces cycle) i))
       (loop for owner across (%nursery-metadata-owners space) do
         (retire-nursery-object owner cycle (aref (%cycle-death-starts cycle) i))))) (values))
 

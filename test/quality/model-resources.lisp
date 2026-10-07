@@ -1235,7 +1235,7 @@
            (check (typep reference 'clamsara::host-reference)
                   "managed guest object fell back to host payload: ~S" reference)
            (multiple-value-bind (owner present-p)
-               (gethash reference owners-before)
+               (gethash (clamsara::%construction-storage-owner reference) owners-before)
              (check (and present-p owner)
                     "guest base encoding was not fixed/charged before allocation")))
          (check-fixed-plane-snapshot model planes-before)

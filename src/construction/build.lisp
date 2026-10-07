@@ -362,9 +362,11 @@ space/model-consuming group before any component initialization occurs."
   (let ((storage-seen (make-hash-table :test #'eq))
         (*construction-auxiliary-owner-seen* (make-hash-table :test #'eq)))
     (labels ((register (object)
-               (when (and object (not (gethash object storage-seen)))
-                 (setf (gethash object storage-seen) t)
-                 (%register-configuration-auxiliary construction object)))
+               (when object
+                 (let ((owner (%construction-storage-owner object)))
+                   (unless (gethash owner storage-seen)
+                     (setf (gethash owner storage-seen) t)
+                     (%register-configuration-auxiliary construction owner)))))
              (map-owner (owner path)
                (handler-case
                    (%map-construction-auxiliary-once owner #'register)

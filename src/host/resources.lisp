@@ -22,7 +22,8 @@
   clients construction identity handle physical-padding auxiliary-reserve
   manifest manifest-seen (closed-p nil) (released-p nil))
 
-(defun %host-object-storage (object)
+(defgeneric %host-object-storage (object))
+(defmethod %host-object-storage ((object t))
   ;; Construction-only explicit primitive ownership, not arbitrary graph walk.
   #+sbcl
   (cond
@@ -88,17 +89,18 @@
               capability))))
 
 (defun %register-resource-auxiliary (construction identity object)
-  (let* ((state (gethash identity (%context-resources construction)))
+  (let* ((owner (%construction-storage-owner object))
+         (state (gethash identity (%context-resources construction)))
          (resource (and state (%resource-state-release-capability state))))
     (unless (and (eq :building (%context-state construction))
                  (%simulator-resource-p resource)
                  (not (%simulator-resource-closed-p resource))
                  (not (%simulator-resource-released-p resource)))
       (error 'construction-rejected :reason :auxiliary-registration-closed))
-    (unless (or (eq object (%simulator-resource-handle resource))
-                (gethash object (%simulator-resource-manifest-seen resource)))
-      (setf (gethash object (%simulator-resource-manifest-seen resource)) t)
-      (push object (%simulator-resource-manifest resource)))
+    (unless (or (eq owner (%simulator-resource-handle resource))
+                (gethash owner (%simulator-resource-manifest-seen resource)))
+      (setf (gethash owner (%simulator-resource-manifest-seen resource)) t)
+      (push owner (%simulator-resource-manifest resource)))
     object))
 
 (defun %close-resource-manifests (construction)
@@ -115,10 +117,11 @@
                                  (%simulator-resource-auxiliary-reserve resource)
                                  resource))
              (when object
+               (let ((object (%construction-storage-owner object)))
                (multiple-value-bind (owner present-p) (gethash object owners)
                  (when (and present-p (not (eql identity owner)))
                    (error 'construction-rejected :reason :duplicate-resource-storage))
-                 (setf (gethash object owners) identity)))))))
+                 (setf (gethash object owners) identity))))))))
      (%context-resources construction))
     (maphash
      (lambda (identity state)

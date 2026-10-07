@@ -102,7 +102,7 @@
          (index (%trace-direct-index context space address)))
     (when (and index
                (%trace-cell-state context index)
-               (eq space (aref (%trace-source-spaces context) index))
+               (eq space (%runtime-space-ref (%trace-source-spaces context) index))
                (eql address (aref (%trace-source-addresses context) index))
                (not (eq :abandoned (%trace-cell-state context index))))
       index)))
@@ -136,7 +136,7 @@
       (return-from trace-claim-object (values :failed nil nil)))
     (let ((state (%trace-cell-state context direct-index)))
       (when state
-        (unless (and (eq space (aref (%trace-source-spaces context) direct-index))
+        (unless (and (eq space (%runtime-space-ref (%trace-source-spaces context) direct-index))
                      (eql address
                           (aref (%trace-source-addresses context) direct-index)))
           (trace-fail context :fatal-invariant)
@@ -153,7 +153,7 @@
       (when (>= (%trace-reserved-count context) (%trace-capacity context))
         (trace-fail context :capacity-exhausted)
         (return-from trace-claim-object (values :failed nil nil)))
-      (setf (aref (%trace-source-spaces context) direct-index) space
+      (setf (%runtime-space-ref (%trace-source-spaces context) direct-index) space
             (aref (%trace-source-addresses context) direct-index) address
             (%trace-cell-state context direct-index) :claimed)
       (incf (%trace-reserved-count context))
@@ -181,7 +181,7 @@
       (when (>= work-index (%trace-capacity context))
         (trace-fail context :capacity-exhausted)
         (return-from trace-commit-object :failed))
-      (setf (aref (%trace-work-spaces context) work-index) work-space
+      (setf (%runtime-space-ref (%trace-work-spaces context) work-index) work-space
             (aref (%trace-work-addresses context) work-index)
             (%trace-source-address context work-start)
             (%trace-cell-state context claim-index) :committed)
@@ -207,9 +207,9 @@
     ((< (%trace-take-index context) (%trace-committed-count context))
      (let ((index (%trace-take-index context)))
        (setf (%trace-active-index context) index)
-       (values (aref (%trace-work-spaces context) index)
+       (values (%runtime-space-ref (%trace-work-spaces context) index)
                (%trace-work-start context
-                                  (aref (%trace-work-spaces context) index)
+                                  (%runtime-space-ref (%trace-work-spaces context) index)
                                   (aref (%trace-work-addresses context) index))
                :work)))
     ((< (%trace-committed-count context) (%trace-reserved-count context))
@@ -220,7 +220,7 @@
   (declare (ignore worker))
   (let ((index (%trace-active-index context)))
     (unless (and index
-                 (eq space (aref (%trace-work-spaces context) index))
+                 (eq space (%runtime-space-ref (%trace-work-spaces context) index))
                  (eql (%trace-source-address context start)
                       (aref (%trace-work-addresses context) index)))
       (trace-fail context :fatal-invariant)
@@ -247,9 +247,9 @@
 (defmethod map-trace-discoveries ((context sequential-trace-context) function)
   (dotimes (index (%trace-committed-count context))
     (visit-discovered-object function
-             (aref (%trace-work-spaces context) index)
+             (%runtime-space-ref (%trace-work-spaces context) index)
              (%trace-work-start context
-                                (aref (%trace-work-spaces context) index)
+                                (%runtime-space-ref (%trace-work-spaces context) index)
                                 (aref (%trace-work-addresses context) index))))
   (values))
 
@@ -347,7 +347,7 @@
   (let ((index (%cycle-death-count cycle)))
     (when (>= index (length (%cycle-death-starts cycle)))
       (return-from %record-cycle-death nil))
-    (setf (aref (%cycle-death-spaces cycle) index) space
+    (setf (%runtime-space-ref (%cycle-death-spaces cycle) index) space
           (aref (%cycle-death-starts cycle) index) start)
     (incf (%cycle-death-count cycle))
     (%cycle-counter-incf cycle :objects-dead)
@@ -361,6 +361,6 @@
 
 (defmethod map-cycle-deaths ((cycle sequential-cycle) function)
   (dotimes (index (%cycle-death-count cycle))
-    (visit-cycle-death function (aref (%cycle-death-spaces cycle) index)
+    (visit-cycle-death function (%runtime-space-ref (%cycle-death-spaces cycle) index)
              (aref (%cycle-death-starts cycle) index)))
   (values))

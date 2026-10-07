@@ -80,7 +80,7 @@
   :depends-on (:clamsara/host-base)
   :serial t
   :components ((:module "src/runtime" :serial t
-                :components ((:file "protocol") (:file "records") (:file "checkpoint-primitives") (:file "barrier") (:file "finalizers") (:file "trace") (:file "participants") (:file "spaces") (:file "nogc") (:file "immix") (:file "cycle") (:file "allocation")
+                :components ((:file "protocol") (:file "space-storage") (:file "records") (:file "checkpoint-primitives") (:file "barrier") (:file "finalizers") (:file "trace") (:file "participants") (:file "spaces") (:file "nogc") (:file "immix") (:file "cycle") (:file "allocation")
                              (:file "checkpoint-state") (:file "checkpoint")))))
 
 (asdf:defsystem :clamsara/construction/test
@@ -90,7 +90,7 @@
   :perform (asdf:test-op (operation component)
              (declare (ignore operation))
              (uiop:run-program
-              (list "sbcl" "--noinform" "--script"
+              (list "sbcl" "--noinform" "--no-sysinit" "--no-userinit" "--script"
                     (namestring (asdf:system-relative-pathname
                                  component "test/construction/contract.lisp")))
               :output *standard-output* :error-output *error-output*)))
@@ -389,6 +389,7 @@
   :description "Current rewrite contracts; not full benchmark/target acceptance."
   :depends-on (:clamsara)
   :in-order-to ((asdf:test-op (asdf:test-op :clamsara/protocol/test)
+                             (asdf:test-op :clamsara/host/default-storage/test)
                              (asdf:test-op :clamsara/claimore/peel/test)
                              (asdf:test-op :clamsara/claimore/relations/test)
                              (asdf:test-op :clamsara/claimore/incoming/test)
@@ -831,6 +832,13 @@
   :perform (asdf:test-op (operation component)
              (declare (ignore operation component))
              (uiop:symbol-call :clamsara.structure.test :run-structure-tests)))
+
+(asdf:defsystem :clamsara/host/default-storage/test
+  :depends-on (:clamsara/quality/support)
+  :components ((:file "test/host/default-storage"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (uiop:symbol-call :clamsara.host.default-storage.test :run-default-storage-tests)))
 
 (asdf:defsystem :clamsara/quality/model-resources/test
   :version "0.1.0"

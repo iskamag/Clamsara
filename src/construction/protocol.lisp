@@ -6,6 +6,13 @@
 
 (in-package #:clamsara)
 
+(defgeneric %construction-storage-owner (object)
+  (:documentation "Cold canonical ownership unit for an explicitly inventoried object.
+Primitive storage owns itself. A private immutable pool may own canonical
+members after proving their actual identity; foreign/forged members reject.
+This does not discover reachable objects or grant ownership of arbitrary aliases."))
+(defmethod %construction-storage-owner ((object t)) object)
+
 ;;; Rejections keep stable machine-readable reasons and the declaration paths
 ;;; that led to them.  The original condition is retained where one exists.
 (define-condition construction-rejected (error)

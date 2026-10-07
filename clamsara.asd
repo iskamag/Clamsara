@@ -390,6 +390,7 @@
   :depends-on (:clamsara)
   :in-order-to ((asdf:test-op (asdf:test-op :clamsara/protocol/test)
                              (asdf:test-op :clamsara/host/default-storage/test)
+                             (asdf:test-op :clamsara/host/runtime-planes/test)
                              (asdf:test-op :clamsara/claimore/peel/test)
                              (asdf:test-op :clamsara/claimore/relations/test)
                              (asdf:test-op :clamsara/claimore/incoming/test)
@@ -839,6 +840,13 @@
   :perform (asdf:test-op (operation component)
              (declare (ignore operation component))
              (uiop:symbol-call :clamsara.host.default-storage.test :run-default-storage-tests)))
+
+(asdf:defsystem :clamsara/host/runtime-planes/test
+  :depends-on (:clamsara/quality/support)
+  :components ((:file "test/host/runtime-planes"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (uiop:symbol-call :clamsara.host.runtime-planes.test :run-runtime-plane-tests)))
 
 (asdf:defsystem :clamsara/quality/model-resources/test
   :version "0.1.0"

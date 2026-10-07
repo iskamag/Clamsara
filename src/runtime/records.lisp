@@ -219,6 +219,36 @@
   (+ (* 7 trace-capacity) (* 8 conditional-capacity)
      (* 5 finalizer-capacity) space-count))
 
+(defun %runtime-object-resource-entry-count (plan index &optional maximum)
+  (if (< index 7) (%plan-trace-capacity plan)
+      (let ((conditional (%plan-conditional-capacity plan))
+            (finalizers (%plan-finalizer-capacity plan))
+            (spaces (length (%plan-spaces plan))))
+        ;; Carried-state callers supply actual handle length. Prove products
+        ;; fit that FIXNUM budget before computing any suffix count.
+        (when (or (null maximum)
+                  (and (typep maximum 'fixnum) (<= 0 maximum)
+                       (typep conditional 'fixnum) (<= 0 conditional)
+                       (typep finalizers 'fixnum) (<= 0 finalizers)
+                       (<= spaces maximum)
+                       (<= conditional (floor (- maximum spaces) 8))
+                       (<= finalizers (floor (- maximum spaces (* 8 conditional)) 5))))
+          (+ (* 8 conditional) (* 5 finalizers) spaces)))))
+
+(defun %runtime-object-resource-auxiliary (index)
+  (if (< index 7) 256 16384))
+
+(defun %plan-object-resource-id (plan)
+  ;; Fixed suffix also owns cycle/result headers, preserving their inventory ID.
+  (aref (%plan-object-resource-ids plan) 7))
+
+(defun %runtime-object-resource-ids-valid-p (plan)
+  (let ((ids (%plan-object-resource-ids plan)))
+    (and (typep ids 'simple-vector) (= 8 (length ids))
+         (loop for i below 8 always
+           (and (aref ids i)
+                (loop for j below i never (eql (aref ids i) (aref ids j))))))))
+
 (defun %make-cycle (plan trace-capacity conditional-capacity finalizer-capacity
                     object-storage index-storage construction)
   ;; OBJECT-STORAGE and INDEX-STORAGE are the exact acquired construction
@@ -226,29 +256,30 @@
   ;; contribution's auxiliary-byte charge and are allocated only here, before
   ;; publication.
   (let ((object-offset 0) (index-offset (length (%plan-counters plan)))
-        (catalogue (coerce (copy-list (%plan-spaces plan)) 'simple-vector)))
+        (catalogue (coerce (copy-list (%plan-spaces plan)) 'simple-vector))
+        (suffix (aref object-storage 7)))
     (labels ((space-storage ()
                (multiple-value-bind (storage count)
                    (%make-runtime-space-storage index-storage index-offset trace-capacity catalogue)
                  (incf index-offset count)
                  storage))
              (objects (count)
-               (prog1 (make-array count :displaced-to object-storage
+               (prog1 (make-array count :displaced-to suffix
                                   :displaced-index-offset object-offset)
                  (incf object-offset count))))
       (let* ((trace-source-spaces (space-storage))
-             (trace-source-addresses (objects trace-capacity))
-             (trace-states (objects trace-capacity))
+             (trace-source-addresses (aref object-storage 0))
+             (trace-states (aref object-storage 1))
              (trace-work-spaces (space-storage))
-             (trace-work-addresses (objects trace-capacity))
+             (trace-work-addresses (aref object-storage 2))
              (cycle (make-instance
                      'sequential-cycle :plan plan :trace nil
                      :spaces (objects (length (%plan-spaces plan)))
-                     :movement-old (objects trace-capacity)
-                     :movement-new (objects trace-capacity)
+                     :movement-old (aref object-storage 3)
+                     :movement-new (aref object-storage 4)
                      :death-spaces (space-storage)
-                     :death-starts (objects trace-capacity)
-                     :retirement-starts (objects trace-capacity)
+                     :death-starts (aref object-storage 5)
+                     :retirement-starts (aref object-storage 6)
                      :conditional-source (objects conditional-capacity)
                      :conditional-kind (objects conditional-capacity)
                      :conditional-id (objects conditional-capacity)
@@ -272,7 +303,7 @@
                              :states trace-states
                              :work-spaces trace-work-spaces
                              :work-addresses trace-work-addresses))
-        (unless (and (= object-offset (length object-storage)) (= index-offset (length index-storage)))
+        (unless (and (= object-offset (length suffix)) (= index-offset (length index-storage)))
           (%runtime-reject :resource-capacity-mismatch))
         ;; Register every persistent construction allocation, not merely its
         ;; estimated byte budget.  EQ dedup covers displaced arrays backed by
@@ -280,10 +311,6 @@
         (dolist (object
                   (list cycle (%cycle-trace cycle)
                         (%cycle-spaces cycle)
-                        trace-source-addresses trace-states trace-work-addresses
-                        (%cycle-movement-old cycle) (%cycle-movement-new cycle)
-                        (%cycle-death-starts cycle)
-                        (%cycle-retirement-starts cycle)
                         (%conditional-source cycle) (%conditional-kind cycle)
                         (%conditional-id cycle) (%conditional-original-key cycle)
                         (%conditional-original-value cycle)
@@ -342,8 +369,11 @@
    (causes :initarg :causes :reader %plan-causes)
    (reasons :initarg :reasons :reader %plan-reasons)
    (counters :initarg :counters :reader %plan-counters)
-   (object-resource-id :initform (gensym "RUNTIME-OBJECTS-")
-                       :reader %plan-object-resource-id)
+   (object-resource-id :initform (map 'simple-vector (lambda (name) (gensym name))
+                                     '("TRACE-SOURCES-" "TRACE-STATES-" "TRACE-WORK-"
+                                       "MOVEMENT-OLD-" "MOVEMENT-NEW-" "DEATH-STARTS-"
+                                       "RETIREMENT-STARTS-" "RUNTIME-SUFFIX-"))
+                       :reader %plan-object-resource-ids)
    (index-resource-id :initform (gensym "RUNTIME-INDICES-")
                       :reader %plan-index-resource-id)))
 
@@ -360,6 +390,7 @@
   (%map-construction-cons-storage (%plan-causes plan) function)
   (%map-construction-cons-storage (%plan-reasons plan) function)
   (%map-construction-cons-storage (%plan-counters plan) function)
+  (funcall function (%plan-object-resource-ids plan))
   (values))
 
 (defun %checked-plan-allocation-routes (plan)
@@ -434,30 +465,31 @@ to the first space under a full (:ALL) scope."
   (+ 4096 (* 8 (length (%plan-spaces plan)))))
 
 (defmethod component-resources ((plan sequential-runtime-plan))
-  (let* ((objects (%runtime-object-entry-count
-                   (%plan-trace-capacity plan)
-                   (%plan-conditional-capacity plan)
-                   (%plan-finalizer-capacity plan)
-                   (length (%plan-spaces plan))))
-         (indices (%runtime-index-entry-count plan))
-         ;; Capability records and displaced headers are
-         ;; ordinary construction allocations, but their bound is charged.
-         (auxiliary 16384))
-    (list (make-resource-contribution
-           plan :configuration-auxiliary :runtime-object-vector
-           :minimum-physical-bytes 16 :logical-entry-bound 0
-           :auxiliary-bytes 65536 :allocation-context :construction-only
-           :exhaustion-action :reject-before-publication)
-          (make-resource-contribution
-           plan (%plan-object-resource-id plan) :runtime-object-vector
-           :minimum-physical-bytes (+ 16 (* 8 objects)) :logical-entry-bound objects
-           :auxiliary-bytes auxiliary :allocation-context :construction-only
-           :exhaustion-action :reject-before-publication)
-          (make-resource-contribution
-           plan (%plan-index-resource-id plan) :runtime-index-vector
-           :minimum-physical-bytes (+ 16 (* 8 indices)) :logical-entry-bound indices
-           :auxiliary-bytes (%runtime-index-auxiliary-bytes plan) :allocation-context :construction-only
-           :exhaustion-action :reject-before-publication))))
+  (unless (%runtime-object-resource-ids-valid-p plan)
+    (%runtime-reject :resource-capacity-mismatch))
+  (append
+   (list (make-resource-contribution
+          plan :configuration-auxiliary :runtime-object-vector
+          :minimum-physical-bytes 16 :logical-entry-bound 0
+          :auxiliary-bytes 65536 :allocation-context :construction-only
+          :exhaustion-action :reject-before-publication))
+   ;; Each complete physical plane is independently acquired. No combined
+   ;; contiguous backing, sparse capacity or runtime allocation is required.
+   (loop for identity across (%plan-object-resource-ids plan) for index from 0
+         for count = (%runtime-object-resource-entry-count plan index) collect
+           (make-resource-contribution
+            plan identity :runtime-object-vector
+            :minimum-physical-bytes (+ 16 (* 8 count)) :logical-entry-bound count
+            :auxiliary-bytes (%runtime-object-resource-auxiliary index)
+            :allocation-context :construction-only
+            :exhaustion-action :reject-before-publication))
+   (let ((indices (%runtime-index-entry-count plan)))
+     (list (make-resource-contribution
+            plan (%plan-index-resource-id plan) :runtime-index-vector
+            :minimum-physical-bytes (+ 16 (* 8 indices)) :logical-entry-bound indices
+            :auxiliary-bytes (%runtime-index-auxiliary-bytes plan)
+            :allocation-context :construction-only
+            :exhaustion-action :reject-before-publication)))))
 
 (defmethod component-dependencies ((plan sequential-runtime-plan))
   (append (copy-list (%plan-spaces plan))
@@ -468,57 +500,54 @@ to the first space under a full (:ALL) scope."
     ((plan sequential-runtime-plan))
   (declare (ignore plan)) t)
 
+(defun %runtime-object-resource-views (plan context)
+  (unless (%runtime-object-resource-ids-valid-p plan)
+    (%runtime-reject :resource-capacity-mismatch))
+  (let ((views (make-array 8)))
+    (loop for identity across (%plan-object-resource-ids plan) for index from 0
+          for expected = (%runtime-object-resource-entry-count plan index) do
+      (multiple-value-bind (objects present-p physical entries auxiliary)
+          (construction-resource context identity)
+        (unless (and present-p (typep objects 'simple-vector)
+                     (>= physical (+ 16 (* 8 expected)))
+                     (>= auxiliary (%runtime-object-resource-auxiliary index))
+                     (>= entries expected) (>= (length objects) expected)
+                     (loop for previous below index never
+                       (eq objects (array-displacement (aref views previous)))))
+          (%runtime-reject :resource-capacity-mismatch))
+        ;; The exact prefix view preserves a legal overprovisioned handle.
+        (setf (aref views index) (make-array expected :displaced-to objects))
+        (%register-resource-auxiliary context identity (aref views index))))
+    views))
+
 (defmethod initialize-component ((plan sequential-runtime-plan) context)
   (when (%plan-admission-closed-p plan)
     (%runtime-reject :collection-busy))
-  (multiple-value-bind (objects present-p physical entries auxiliary)
-      (construction-resource context (%plan-object-resource-id plan))
-    (let ((expected (%runtime-object-entry-count
-                     (%plan-trace-capacity plan)
-                     (%plan-conditional-capacity plan)
-                     (%plan-finalizer-capacity plan)
-                     (length (%plan-spaces plan)))))
-      (unless (and present-p (typep objects 'simple-vector)
-                   (>= physical (+ 16 (* 8 expected)))
-                   (>= auxiliary 16384)
-                   (>= entries expected) (>= (length objects) expected))
+  (let ((object-views (%runtime-object-resource-views plan context)))
+    (multiple-value-bind (indices present-p physical entries auxiliary)
+        (construction-resource context (%plan-index-resource-id plan))
+      (unless (and present-p (typep indices 'simple-vector)
+                   (>= physical (+ 16 (* 8 (%runtime-index-entry-count plan))))
+                   (>= auxiliary (%runtime-index-auxiliary-bytes plan))
+                   (>= entries (%runtime-index-entry-count plan))
+                   (>= (length indices) (%runtime-index-entry-count plan))
+                   (loop for view across object-views never (eq indices (array-displacement view))))
         (%runtime-reject :resource-capacity-mismatch))
-      (multiple-value-bind (indices indices-present-p index-physical
-                            index-entries index-auxiliary)
-          (construction-resource context (%plan-index-resource-id plan))
-        (unless (and indices-present-p (typep indices 'simple-vector)
-                     (>= index-physical (+ 16 (* 8 (%runtime-index-entry-count plan))))
-                     (>= index-auxiliary (%runtime-index-auxiliary-bytes plan))
-                     (>= index-entries (%runtime-index-entry-count plan))
-                     (>= (length indices) (%runtime-index-entry-count plan)))
-          (%runtime-reject :resource-capacity-mismatch))
-        ;; The provider can legally return a larger handle.  Use exact displaced
-        ;; views so unclaimed storage remains visible in the capacity account.
-        (let ((object-view (make-array expected :displaced-to objects))
-              (index-view (make-array (%runtime-index-entry-count plan)
-                                      :displaced-to indices)))
-          (setf (%plan-cycle plan)
-                (%make-cycle plan (%plan-trace-capacity plan)
-                             (%plan-conditional-capacity plan)
-                             (%plan-finalizer-capacity plan)
-                             object-view index-view context)
-                (%plan-automatic-result plan) (make-cycle-result-record plan))
-          (%register-resource-auxiliary
-           context (%plan-object-resource-id plan) object-view)
-          (%register-resource-auxiliary
-           context (%plan-index-resource-id plan) index-view)
-          (%register-resource-auxiliary
-           context (%plan-object-resource-id plan) (%plan-automatic-result plan))
-          (%map-construction-auxiliary-once
-           (%result-refusals (%plan-automatic-result plan))
-           (lambda (storage)
-             (%register-resource-auxiliary context (%plan-object-resource-id plan) storage)))
-          (%register-resource-auxiliary
-           context (%plan-index-resource-id plan)
-           (%result-counts (%plan-automatic-result plan)))
-          (%register-resource-auxiliary
-           context (%plan-index-resource-id plan)
-           (%result-known (%plan-automatic-result plan)))))))
+      (let ((index-view (make-array (%runtime-index-entry-count plan) :displaced-to indices)))
+        (setf (%plan-cycle plan)
+              (%make-cycle plan (%plan-trace-capacity plan)
+                           (%plan-conditional-capacity plan)
+                           (%plan-finalizer-capacity plan)
+                           object-views index-view context)
+              (%plan-automatic-result plan) (make-cycle-result-record plan))
+        (%register-resource-auxiliary context (%plan-index-resource-id plan) index-view)
+        (%register-resource-auxiliary context (%plan-object-resource-id plan) (%plan-automatic-result plan))
+        (%map-construction-auxiliary-once
+         (%result-refusals (%plan-automatic-result plan))
+         (lambda (storage)
+           (%register-resource-auxiliary context (%plan-object-resource-id plan) storage)))
+        (%register-resource-auxiliary context (%plan-index-resource-id plan) (%result-counts (%plan-automatic-result plan)))
+        (%register-resource-auxiliary context (%plan-index-resource-id plan) (%result-known (%plan-automatic-result plan))))))
   (setf (%plan-configuration plan) (construction-configuration context)
         (%plan-state plan) :initialized)
   (values))

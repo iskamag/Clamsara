@@ -76,10 +76,75 @@
                   (<= 1 (floor encoded 4) (%trace-generation trace))
                   (not (zerop (mod encoded 4))))))))
 
-(defun %checkpoint-plan-index-handle (plan)
+(defun %checkpoint-plan-resource-handle (plan identity)
   (loop for entry across (%configuration-capacity-account (%plan-configuration plan))
-        when (eq (%plan-index-resource-id plan) (%capacity-account-entry-identity entry))
+        when (eql identity (%capacity-account-entry-identity entry))
           return (%capacity-account-entry-handle entry)))
+
+(defun %checkpoint-plan-index-handle (plan)
+  (%checkpoint-plan-resource-handle plan (%plan-index-resource-id plan)))
+
+(defun %runtime-object-plane (cycle index)
+  ;; Fixed storage roles, not a callable/dispatch bank.
+  (case index
+    (0 (%trace-source-addresses (%cycle-trace cycle)))
+    (1 (%trace-states (%cycle-trace cycle)))
+    (2 (%trace-work-addresses (%cycle-trace cycle)))
+    (3 (%cycle-movement-old cycle)) (4 (%cycle-movement-new cycle))
+    (5 (%cycle-death-starts cycle)) (6 (%cycle-retirement-starts cycle))))
+
+(defun %runtime-object-suffix-plane (cycle index)
+  (case index
+    (0 (%cycle-spaces cycle))
+    (1 (%conditional-source cycle)) (2 (%conditional-kind cycle))
+    (3 (%conditional-id cycle)) (4 (%conditional-original-key cycle))
+    (5 (%conditional-original-value cycle)) (6 (%conditional-new-key cycle))
+    (7 (%conditional-new-value cycle)) (8 (%conditional-clear-key-p cycle))
+    (9 (%finalizer-token cycle)) (10 (%finalizer-original cycle))
+    (11 (%finalizer-corrected cycle)) (12 (%finalizer-candidate-p cycle))
+    (13 (%finalizer-index cycle))))
+
+(defun %runtime-object-view-bound-p (view backing offset capacity)
+  (and (vectorp view) (eq (array-element-type view) t)
+       (eql capacity (length view))
+       (multiple-value-bind (actual displacement) (array-displacement view)
+         (and (eq actual backing) (eql displacement offset)))))
+
+(defun %checkpoint-runtime-object-family-p (plan)
+  (and (%runtime-object-resource-ids-valid-p plan)
+       (%checkpoint-natural-p (%plan-trace-capacity plan))
+       (%checkpoint-natural-p (%plan-conditional-capacity plan))
+       (%checkpoint-natural-p (%plan-finalizer-capacity plan))
+       (let ((cycle (%plan-cycle plan)) (ids (%plan-object-resource-ids plan)))
+         (and
+          (loop for i below 7 always
+            (let ((handle (%checkpoint-plan-resource-handle plan (aref ids i))))
+              (and (typep handle 'simple-vector)
+                   (>= (length handle) (%plan-trace-capacity plan))
+                   (not (eq handle (%checkpoint-plan-index-handle plan)))
+                   ;; Distinct independent physical owners cannot alias.
+                   (loop for j below i never
+                     (eq handle (%checkpoint-plan-resource-handle plan (aref ids j))))
+                   (%runtime-object-view-bound-p (%runtime-object-plane cycle i)
+                                                 handle 0 (%plan-trace-capacity plan)))))
+          (let* ((handle (%checkpoint-plan-resource-handle plan (aref ids 7)))
+                 (spaces (%cycle-spaces cycle))
+                 (suffix (and (vectorp spaces) (array-displacement spaces)))
+                 (expected (and (typep handle 'simple-vector)
+                                (%runtime-object-resource-entry-count plan 7 (length handle))))
+                 (offset 0))
+            (and expected
+                 (not (eq handle (%checkpoint-plan-index-handle plan)))
+                 (loop for i below 7 never
+                   (eq handle (%checkpoint-plan-resource-handle plan (aref ids i))))
+                 (%runtime-object-view-bound-p suffix handle 0 expected)
+                 (loop for i below 14
+                       for count = (cond ((zerop i) (length (%plan-spaces plan)))
+                                         ((<= i 8) (%plan-conditional-capacity plan))
+                                         (t (%plan-finalizer-capacity plan))) always
+                   (prog1 (%runtime-object-view-bound-p (%runtime-object-suffix-plane cycle i)
+                                                        suffix offset count)
+                     (incf offset count)))))))))
 
 (defun %checkpoint-cycle-idle-p (plan)
   (let* ((cycle (%plan-cycle plan)) (trace (%cycle-trace cycle)))
@@ -93,6 +158,7 @@
                   (zerop (%trace-generation trace))))
          (eq (trace-context-cycle trace) cycle)
          (= (%trace-capacity trace) (%plan-trace-capacity plan))
+         (%checkpoint-runtime-object-family-p plan)
          (%checkpoint-vector-p (%cycle-counts cycle) (length (%plan-counters plan)))
          (%runtime-space-family-valid-p
           (%trace-source-spaces trace) (%trace-work-spaces trace) (%cycle-death-spaces cycle)

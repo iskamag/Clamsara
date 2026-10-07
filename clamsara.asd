@@ -366,6 +366,7 @@
                              (asdf:test-op :clamsara/claimore/rebuild/test)
                              (asdf:test-op :clamsara/claimore/mgc/test)
                              (asdf:test-op :clamsara/claimore/ovc/test)
+                             (asdf:test-op :clamsara/claimore/publication/test)
                              (asdf:test-op :clamsara/construction/test)
                              (asdf:test-op :clamsara/host/test)
                              (asdf:test-op :clamsara/host/atomics/test)
@@ -531,6 +532,26 @@
              (unless (uiop:symbol-call :clamsara.host.atomics.test
                                       :run-v14-atomics-host-contracts)
                (error "Atomic-place contracts failed"))))
+
+(asdf:defsystem :clamsara/host/concurrent-atomics
+  :version "0.1.0"
+  :depends-on (:clamsara/protocol)
+  :components ((:file "src/host/concurrent-atomics")))
+
+(asdf:defsystem :clamsara/claimore/publication
+  :version "0.1.0"
+  :depends-on (:clamsara/runtime)
+  :components ((:file "src/claimore/publication")))
+
+(asdf:defsystem :clamsara/claimore/publication/test
+  :version "0.1.0"
+  :depends-on (:clamsara/claimore/publication :clamsara/host/concurrent-atomics
+               :clamsara/claimore/incoming/test)
+  :components ((:file "test/claimore/publication"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (unless (uiop:symbol-call :clamsara.claimore.publication.test :run-publication-tests)
+               (error "Claimore owner publication failed"))))
 
 (asdf:defsystem :clamsara/runtime/participants/test
   :version "0.1.0"

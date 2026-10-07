@@ -6,6 +6,14 @@
    #:visit-metadata-entry #:visit-reference-location #:visit-borrowed-reference-location
    #:visit-weak-descriptor #:visit-ephemeron-descriptor #:visit-discovered-object
    #:visit-cycle-movement #:visit-cycle-death
+   #:atomic-word-limit #:make-atomic-word #:atomic-execution-identity
+   #:make-sbcl-concurrent-atomics
+   #:publication-owner #:publication-permit #:publication-publisher-permit #:publication-reader-permit
+   #:make-publication-owner #:publication-owner-permit #:publication-interpretation-valid-p
+   #:publication-permit-receipt
+   #:enter-publication #:leave-publication #:seal-publication-owner #:publication-owner-ready-p
+   #:advance-publication-owner #:close-publication-owner #:call-with-publication-permit
+   #:visit-publication-interpretation #:visit-publication-retirement
    #:visit-nursery-incoming-location #:visit-indexed-nursery-incoming-location
    #:visit-finalizer-registration
    ;; Optional workload APIs share this package, including on reload.

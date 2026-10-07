@@ -108,43 +108,21 @@ an address interval. Other mappings need their own concrete storage methods."
 (defclass ordinal-side-marks (mark-map ordinal-bit-storage) ())
 (defclass scalar-side-marks (mark-map scalar-bit-storage) ())
 
-;;; Epoch-backed marks: an ordinal integer plane whose value is the epoch that
-;;; marked the cell, zero when never marked.  Retirement is a bounded counter
-;;; advance rather than a whole-range clear, so stale bit values remain
-;;; physically present and inactive.
+;;; Epoch-backed marks retain physical stamps, while the MARK-MAP surface
+;;; always observes bits. Retirement advances the interpretation without
+;;; rewriting the backing; no consumer sees an epoch as a logical mark value.
 (defclass epoch-marks (mark-map scalar-bit-storage)
   ((epoch :initform 1 :accessor %marks-epoch)))
-
-(defmethod metadata-default-value ((marks epoch-marks) key)
-  (declare (ignore marks key)) 0)
-(defmethod metadata-value-valid-p ((marks epoch-marks) key value)
-  (declare (ignore marks key))
-  (and (integerp value) (<= 0 value)))
-(defmethod metadata-value-equal-p ((marks epoch-marks) key left right)
-  (declare (ignore marks key))
-  (eql left right))
-(defmethod metadata-reset ((marks epoch-marks) key)
-  (metadata-set marks key 0))
-(defmethod metadata-set-bit ((marks epoch-marks) key)
-  ;; Mark for the current epoch, not the scalar 1.
-  (let ((old (metadata-ref marks key)))
-    (metadata-set marks key (%marks-epoch marks))
-    old))
 
 (defmethod marks-retire ((marks epoch-marks))
   (%ensure-initialized marks)
   (%ensure-writable marks)
   (%check-mutation-capacity marks)
-  (when (>= (%marks-epoch marks) most-positive-fixnum)
+  (when (>= (%checked-mark-epoch marks) most-positive-fixnum)
     (error 'metadata-capacity-error :metadata marks :fact :epoch-exhausted))
   (incf (%marks-epoch marks))
   (%bump-generation marks)
   marks)
-
-(defmethod marks-active-p ((marks epoch-marks) key)
-  (let ((stored (metadata-ref marks key)))
-    (and (integerp stored) (plusp stored)
-         (= stored (%marks-epoch marks)))))
 
 (defun make-epoch-marks (&rest initargs)
   (apply #'make-instance 'epoch-marks initargs))
@@ -395,26 +373,50 @@ runs BODY zero times."
 
 ;;; Scalar (one array element per cell) storages.  SCALAR-BIT-STORAGE,
 ;;; SIDE-FORWARDING and the other forwarding storages share this element-wise
-;;; implementation; only the logical role methods differ.
+;;; implementation. A physical encoding cannot change the logical role's
+;;; values, equality, CAS result, traversal or transfer semantics.
+(defgeneric %encode-scalar-value (storage value))
+(defgeneric %decode-scalar-value (storage value))
+(defmethod %encode-scalar-value ((storage side-metadata-storage) value)
+  (declare (ignore storage)) value)
+(defmethod %decode-scalar-value ((storage side-metadata-storage) value)
+  (declare (ignore storage)) value)
+
+(defun %checked-mark-epoch (marks)
+  (let ((epoch (%marks-epoch marks)))
+    (unless (typep epoch '(integer 1 #.most-positive-fixnum))
+      (error 'metadata-operation-error :metadata marks :fact :invalid-mark-epoch))
+    epoch))
+(defmethod %encode-scalar-value ((marks epoch-marks) value)
+  (let ((epoch (%checked-mark-epoch marks)))
+    (if (eql value 1) epoch 0)))
+(defmethod %decode-scalar-value ((marks epoch-marks) value)
+  (let ((epoch (%checked-mark-epoch marks)))
+    ;; A future/invalid stamp is corrupt carried state, not a dead mark.
+    (unless (and (typep value '(integer 0 #.most-positive-fixnum)) (<= value epoch))
+      (error 'metadata-operation-error :metadata marks :fact :invalid-epoch-stamp))
+    (if (= value epoch) 1 0)))
+
 (defun %scalar-ref (storage key)
   (%ensure-initialized storage)
-  (aref (storage-vector storage) (%storage-cell-index storage key)))
+  (%decode-scalar-value storage
+    (aref (storage-vector storage) (%storage-cell-index storage key))))
 (defun %scalar-set (storage key value)
   (%ensure-initialized storage) (%ensure-writable storage)
   (%ensure-logical-value storage key value)
   (let ((index (%storage-cell-index storage key)))
     (%check-mutation-capacity storage)
-    (setf (aref (storage-vector storage) index) value)
+    (setf (aref (storage-vector storage) index) (%encode-scalar-value storage value))
     (%bump-generation storage))
   value)
 (defun %scalar-cas (storage key old new)
   (%ensure-initialized storage) (%ensure-writable storage)
   (%ensure-logical-value storage key new)
   (let* ((i (%storage-cell-index storage key))
-         (observed (aref (storage-vector storage) i)))
+         (observed (%decode-scalar-value storage (aref (storage-vector storage) i))))
     (%check-mutation-capacity storage)
     (if (metadata-value-equal-p storage key observed old)
-        (progn (setf (aref (storage-vector storage) i) new)
+        (progn (setf (aref (storage-vector storage) i) (%encode-scalar-value storage new))
                (%bump-generation storage)
                (values observed t))
         (values observed nil))))
@@ -788,6 +790,10 @@ runs BODY zero times."
 (defgeneric %validate-storage-representation (storage))
 (defmethod %validate-storage-representation ((storage metadata-storage))
   storage)
+(defmethod %validate-storage-representation ((marks epoch-marks))
+  ;; The counter belongs to the owner even when its key domain is empty.
+  (%checked-mark-epoch marks)
+  (call-next-method))
 (defmethod %validate-storage-representation ((storage offered-bit-storage))
   (unless (and (storage-model storage) (storage-field storage))
     (error 'metadata-invalid :metadata storage

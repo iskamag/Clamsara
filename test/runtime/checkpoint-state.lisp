@@ -160,7 +160,13 @@
                            (clamsara::%space-base space) plan))
            (when (eq algorithm :immix)
              (let ((marks (clamsara::%space-marks space)))
-               (corrupt-reject ((clamsara::%marks-epoch marks) 0 plan)))
+               (corrupt-reject ((clamsara::%marks-epoch marks) 0 plan))
+               ;; Logical reads may hide valid stale stamps, but a corrupt
+               ;; future/negative/noninteger stamp must still reject restore.
+               (dolist (stamp (list (1+ (clamsara::%marks-epoch marks)) -1 :invalid))
+                 (corrupt-reject ((aref (clamsara::storage-vector marks) 0) stamp plan)
+                   (check (eql stamp (aref (clamsara::storage-vector marks) 0))
+                          "Checkpoint validation repaired carried corruption"))))
              ;; A future free line containing a live start is unavailable.
              (corrupt-reject ((clamsara::%immix-cursor-line (clamsara::%space-allocator space)) 1 plan)))
            (check (object-model-checkpoint-root-valid-p model a) "Live root rejected")

@@ -140,8 +140,7 @@
 (defmethod object-model-checkpoint-valid-p ((model host-object-model) configuration mode)
   (handler-case
       (let* ((cells (length (host-model-sizes model))) (live 0)
-             (stage-byte-budget (if (host-model-external-staging-only-p model) 0
-                                    (host-model-max-object-bytes model)))
+             (stage-byte-budget (%host-stage-byte-budget model))
              (valid
                (and (object-model-checkpoint-supported-p model mode)
                     (member (host-model-external-staging-only-p model) '(nil t))

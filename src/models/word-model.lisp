@@ -155,10 +155,17 @@ Maximum object-size admission remains MAX-OBJECT-BYTES in either profile."
              :weak (map 'simple-vector #'copy-weak-description (kind-description-weak kind))
              :ephemerons (map 'simple-vector #'copy-ephemeron-description
                               (kind-description-ephemerons kind))))
+(defun stage-byte-budget (model)
+  ;; These read-only routes capture the installed physical range, independently
+  ;; of the mutable allocation/start claims and of the actual stage arrays.
+  (if (external-staging-only-p model) 0
+      (min (maximum model)
+           (loop for route across (routes model)
+                 maximize (- (route-limit route) (route-base route))))))
+
 (defmethod bind-object-model ((offer word-object-model) layout bindings)
   (when (typep offer 'bound-word-object-model) (reject :already-bound))
-  (let ((found nil) (seen (make-hash-table :test #'eq)) (base nil) (limit 0)
-        (largest-source-extent 0))
+  (let ((found nil) (seen (make-hash-table :test #'eq)) (base nil) (limit 0))
     (map-managed-layout-ranges
      layout
      (lambda (space map low high)
@@ -176,14 +183,9 @@ Maximum object-size admission remains MAX-OBJECT-BYTES in either profile."
                         (<= high (ash most-positive-fixnum -4)))
              (reject :unrepresentable-layout)))
          (push (make-route space map low high) found)
-         (setf largest-source-extent (max largest-source-extent (- high low)))
          (setf base (if base (min base low) low) limit (max limit high)))))
     (unless (and base (= (hash-table-count seen) (length bindings))) (reject :binding-coverage))
     (let* ((extent (- limit base)) (cells (/ extent 8))
-           ;; An initialized source cannot cross an installed route. Neither
-           ;; the offered ceiling nor a dense arena spanning several routes
-           ;; requires larger private payload backing than the largest route.
-           (stage-byte-capacity (min (maximum offer) largest-source-extent))
            (original (coerce (reverse (kinds offer)) 'simple-vector))
            (snapshots (map 'simple-vector #'snapshot-kind original))
            (aliases (make-array (* 2 (length original))))
@@ -213,14 +215,13 @@ Maximum object-size admission remains MAX-OBJECT-BYTES in either profile."
       (dotimes (i (length (handles model)))
         (let ((handle (make-handle :owner model :pool-index i :free-next (free-handles model))))
           (setf (aref (handles model) i) handle (free-handles model) handle)))
-      (dotimes (i (length (stages model)))
-        (setf (aref (stages model) i)
-              (make-stage :owner model :index i :free-next (free-stages model)
-                          :bytes (make-array (if (external-staging-only-p model) 0 stage-byte-capacity)
-                                            :element-type '(unsigned-byte 8) :initial-element 0)
-                          :words (make-array (if (external-staging-only-p model) 0 (/ stage-byte-capacity 8))
-                                            :initial-element nil)))
-        (setf (free-stages model) (aref (stages model) i)))
+      (let ((budget (stage-byte-budget model)))
+        (dotimes (i (length (stages model)))
+          (setf (aref (stages model) i)
+                (make-stage :owner model :index i :free-next (free-stages model)
+                            :bytes (make-array budget :element-type '(unsigned-byte 8) :initial-element 0)
+                            :words (make-array (/ budget 8) :initial-element nil)))
+          (setf (free-stages model) (aref (stages model) i))))
       model)))
 (defmethod bound-object-model-layout ((model bound-word-object-model)) (model-layout model))
 (defmethod valid-reference-p ((model word-object-model) value)

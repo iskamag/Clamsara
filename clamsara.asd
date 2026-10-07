@@ -277,7 +277,8 @@
 
 (asdf:defsystem :clamsara/runtime/staging-geometry/test
   :version "0.1.0"
-  :depends-on (:clamsara/runtime/staging-admission/test :clamsara/runtime/staged-borrow/test :clamsara/staged-read)
+  :depends-on (:clamsara/runtime/staging-admission/test :clamsara/runtime/staged-borrow/test
+               :clamsara/runtime/staging-checkpoint/test :clamsara/staged-read)
   :components ((:file "test/runtime/staging-geometry"))
   :perform (asdf:test-op (operation component)
              (declare (ignore operation component))

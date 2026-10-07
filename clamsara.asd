@@ -55,7 +55,8 @@
 (asdf:defsystem :clamsara/metadata
   :version "0.1.0"
   :depends-on (:clamsara/metadata/protocol)
-  :components ((:file "src/metadata/metadata")))
+  :serial t
+  :components ((:file "src/metadata/metadata") (:file "src/metadata/checkpoint")))
 
 (asdf:defsystem :clamsara/host-base
   :version "0.1.0"
@@ -64,7 +65,8 @@
   :serial t
   :components ((:module "src/host" :serial t
                 :components ((:file "roots") (:file "coordinator")
-                             (:file "resources") (:file "address-space")))))
+                             (:file "resources") (:file "address-space")
+                             (:file "coordinator-checkpoint")))))
 
 (asdf:defsystem :clamsara/runtime
   :version "0.1.0"
@@ -72,7 +74,7 @@
   :depends-on (:clamsara/host-base)
   :serial t
   :components ((:module "src/runtime" :serial t
-                :components ((:file "protocol") (:file "records") (:file "barrier") (:file "finalizers") (:file "trace") (:file "participants") (:file "spaces") (:file "nogc") (:file "immix") (:file "cycle") (:file "allocation")
+                :components ((:file "protocol") (:file "records") (:file "checkpoint-primitives") (:file "barrier") (:file "finalizers") (:file "trace") (:file "participants") (:file "spaces") (:file "nogc") (:file "immix") (:file "cycle") (:file "allocation")
                              (:file "checkpoint-state") (:file "checkpoint")))))
 
 (asdf:defsystem :clamsara/construction/test
@@ -340,13 +342,16 @@
   :depends-on (:clamsara/quality/generational/test :clamsara/word-model)
   :serial t
   :components ((:file "test/runtime/checkpoint-state")
+               (:file "test/runtime/checkpoint-owner")
                (:file "test/runtime/checkpoint"))
   :perform (asdf:test-op (operation component)
              (declare (ignore operation component))
              (unless (and (uiop:symbol-call :clamsara.runtime.checkpoint-state.test
                                            :run-checkpoint-state-tests)
                           (uiop:symbol-call :clamsara.runtime.checkpoint.test
-                                           :run-checkpoint-tests))
+                                           :run-checkpoint-tests)
+                          (uiop:symbol-call :clamsara.runtime.checkpoint-owner.test
+                                           :run-checkpoint-owner-tests))
                (error "Collector checkpoint protocol failed"))))
 
 (asdf:defsystem :clamsara/quality/barrier-final/test

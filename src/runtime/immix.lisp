@@ -358,3 +358,29 @@ reserved extent."
    :trace-capacity trace-capacity :conditional-capacity conditional-capacity
    :finalizer-capacity finalizer-capacity :packing-quantum packing-quantum
    :allocation-routes allocation-routes :movement-participants movement-participants))
+
+;;; Owner-local carried checkpoint state.
+(defun %checkpoint-immix-valid-p (space allocator)
+  (let* ((free (%immix-free-lines space)) (lines (%immix-line-count space))
+         (line (%immix-line-size space)) (base (%space-base space))
+         (cursor (%allocator-cursor allocator)) (limit (%allocator-limit allocator))
+         (next (%immix-cursor-line allocator)))
+    (and (typep free 'bit-vector) (= (length free) lines)
+         (eq (%immix-allocator-free allocator) free)
+         (eq (%allocator-space allocator) space) (not (%allocator-last-valid-p allocator))
+         (%checkpoint-natural-p next lines) (not (%immix-candidate-ready-p space))
+         (or (and (zerop cursor) (zerop limit) (zerop next))
+             (and (<= base cursor limit (%space-limit space))
+                  (= limit (+ base (* next line)))
+                  (zerop (mod (- cursor base) (%space-packing-quantum space)))
+                  (%checkpoint-no-object-overlap-p space cursor limit)))
+         ;; Free lines before NEXT may contain the consumed prefix of the run.
+         ;; Only the current tail and future runs are allocator-available.
+         (loop for i from next below lines always
+           (or (zerop (bit free i))
+               (%checkpoint-no-object-overlap-p space (+ base (* i line)) (+ base (* (1+ i) line))))))))
+
+(%define-settled-checkpoint-owner immix-plan)
+(%define-settled-checkpoint-owner immix-space)
+(defmethod checkpoint-owner-valid-p ((space immix-space) configuration mode)
+  (%checkpoint-with-valid-base (%checkpoint-immix-valid-p space (%space-allocator space))))

@@ -16,6 +16,24 @@
 (defmethod close-collector-admission ((plan t) reason)
   (declare (ignore plan reason)) (values nil :unsupported-profile))
 
+;;; Every distinct owner in the frozen component graph validates its own
+;;; carried state. Support is explicit: an unadmitted subclass must not inherit
+;;; a parent's approval for additional state. Validators are read-only, bounded
+;;; and return exactly T/NIL, with NIL reason only on success.
+(defgeneric checkpoint-owner-supported-p (owner configuration mode))
+(defgeneric checkpoint-owner-valid-p (owner configuration mode))
+(defmethod checkpoint-owner-supported-p ((owner t) configuration mode)
+  (declare (ignore owner configuration mode)) nil)
+(defmethod checkpoint-owner-valid-p ((owner t) configuration mode)
+  (declare (ignore owner configuration mode)) (values nil :restore-failed))
+
+;;; Owner-local opt-in, not a central list or registry. Extensions supply their
+;;; own public methods and may combine inherited invariant validators.
+(defmacro %define-settled-checkpoint-owner (class)
+  `(defmethod checkpoint-owner-supported-p ((owner ,class) configuration mode)
+     (declare (ignore configuration))
+     (and (eq mode :settled) (eq (class-of owner) (find-class ',class)))))
+
 ;;; The host freezes complete membership before Begin. Admission checks that
 ;;; same vector; it must not construct a second actor set from a later snapshot.
 (defgeneric checkpoint-actors-admitted-p (coordinator plan actors))

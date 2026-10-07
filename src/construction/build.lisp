@@ -408,6 +408,8 @@ backing it.  Component/client/host objects are registered by their owners."
                      (%configuration
                       (walk (%configuration-graph object))
                       (walk (%configuration-component-order object))
+                      (walk (%configuration-owner-order object))
+                      (walk (%configuration-barrier-owner-indices object))
                       (walk (%configuration-construction object))
                       (walk (%configuration-barrier object))
                       (walk (%configuration-capacity-account object))
@@ -506,6 +508,26 @@ backing it.  Component/client/host objects are registered by their owners."
                        collect (%barrier-description-path description))))
       (%register-configuration-auxiliary construction barrier)
       barrier)))
+
+(defun %freeze-configuration-owners (configuration barriers)
+  ;; Cold EQ indexing derives one bounded traversal from the already frozen
+  ;; graph. No hot hash table or per-checkpoint deduplication is retained.
+  (let* ((components (%configuration-component-order configuration))
+         (seen (make-hash-table :test #'eq))
+         (owners nil) (count 0)
+         (indices (make-array (1+ (length barriers)) :initial-element 0)))
+    (labels ((include-owner (owner)
+               (multiple-value-bind (index present) (gethash owner seen)
+                 (if present index
+                     (progn (setf (gethash owner seen) count)
+                            (push owner owners) (prog1 count (incf count)))))))
+      (map nil #'include-owner components)
+      (setf (aref indices 0) (include-owner (%configuration-barrier configuration)))
+      (loop for description across barriers for i from 1 do
+        (setf (aref indices i) (include-owner (%barrier-description-actual description)))))
+    (setf (%configuration-owner-order configuration) (coerce (nreverse owners) 'simple-vector)
+          (%configuration-barrier-owner-indices configuration) indices))
+  (values))
 
 (defun %register-installed-layout-storage (construction configuration)
   (let ((register
@@ -704,6 +726,7 @@ backing it.  Component/client/host objects are registered by their owners."
                                        (%configuration-object-model configuration)
                                        construction)
                                       (%configuration-barrier-bound-p configuration) t)
+                                (%freeze-configuration-owners configuration ordered-barriers)
                                 (dolist (group post-binding)
                                   (%initialize-group group configuration construction))
                                 ;; Owners enumerate preexisting retained headers/backing

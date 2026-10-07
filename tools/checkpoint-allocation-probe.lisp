@@ -13,6 +13,7 @@
 ;; A native supervisor must prebind closed entries, not establish runtime CLOS.
 (clamsara.runtime.checkpoint-state.test:run-checkpoint-state-tests)
 (clamsara.runtime.checkpoint.test:run-checkpoint-tests)
+(clamsara.runtime.checkpoint-owner.test:run-checkpoint-owner-tests)
 (defvar *checkpoint-positive-control* nil)
 (defun checkpoint-positive-control ()
   (setf *checkpoint-positive-control* (make-array 4 :initial-element nil)))
@@ -21,3 +22,4 @@
   (format t "~&CHECKPOINT-ALLOCATION positive-control=~D bytes~%" bytes))
 (clamsara.runtime.checkpoint.test:run-checkpoint-allocation-rounds)
 (clamsara.runtime.checkpoint-state.test:run-checkpoint-state-allocation-rounds)
+(clamsara.runtime.checkpoint-owner.test:run-checkpoint-owner-allocation-rounds)

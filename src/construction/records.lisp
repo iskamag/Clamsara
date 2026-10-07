@@ -223,6 +223,11 @@
    (graph :initarg :graph :accessor %configuration-graph)
    (component-order :initarg :component-order
                     :accessor %configuration-component-order)
+   ;; Unique cold-derived owner order: component prefix, then barrier actuals.
+   ;; Indices name the barrier and each of its actual contributions in order.
+   ;; Both are fixed graph data, not a second registration/lifecycle protocol.
+   (owner-order :initform nil :accessor %configuration-owner-order)
+   (barrier-owner-indices :initform nil :accessor %configuration-barrier-owner-indices)
    (construction :accessor %configuration-construction)
    (layout :initform nil :accessor %configuration-layout)
    (object-model :initform nil :accessor %configuration-object-model)

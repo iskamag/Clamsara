@@ -164,6 +164,8 @@
    #:activate-collector-checkpoint
    #:checkpoint-actor-gated-p
    #:checkpoint-actors-admitted-p
+   #:checkpoint-owner-supported-p
+   #:checkpoint-owner-valid-p
    #:collector-execution-admitted-p
    #:retain-checkpoint-actor-coverage
    #:release-checkpoint-actor-coverage

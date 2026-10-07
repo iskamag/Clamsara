@@ -86,3 +86,8 @@ finalizer closure from inventing reclamation."
    :trace-capacity trace-capacity :conditional-capacity conditional-capacity
    :finalizer-capacity finalizer-capacity :packing-quantum packing-quantum
    :allocation-routes allocation-routes :movement-participants nil))
+
+(%define-settled-checkpoint-owner nogc-plan)
+(%define-settled-checkpoint-owner nogc-space)
+(defmethod checkpoint-owner-valid-p ((space nogc-space) configuration mode)
+  (%checkpoint-with-valid-base (%checkpoint-bump-valid-p space (%space-allocator space))))

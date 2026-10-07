@@ -200,3 +200,24 @@ indexing bound rather than inherit a worst-case claim from GETHASH."
              (aref (%participant-values participant) index)
              (aref (%participant-dead-p participant) index)))
   (values))
+
+;;; Owner-local carried checkpoint state.
+(defun %checkpoint-directory-valid-p (participant configuration)
+  (let ((count (%participant-count participant)) (capacity (%participant-capacity participant))
+        (model (configuration-object-model configuration)))
+    (and (not (%participant-prepared-p participant)) (%checkpoint-natural-p count capacity)
+         (%checkpoint-vector-p (%participant-keys participant) capacity)
+         (%checkpoint-vector-p (%participant-values participant) capacity)
+         (%checkpoint-vector-p (%participant-dead-p participant) capacity)
+         (= count (hash-table-count (%participant-index participant)))
+         (loop for i below count for source = (aref (%participant-keys participant) i)
+               for dead = (aref (%participant-dead-p participant) i) always
+           (and (valid-reference-p model source) (member dead '(0 1) :test #'eql)
+                (eql i (gethash (reference-address model source) (%participant-index participant)))
+                (if (= dead 1) (null (aref (%participant-values participant) i))
+                    (%checkpoint-local-reference-p configuration (aref (%participant-values participant) i))))))))
+
+(%define-settled-checkpoint-owner source-directory-participant)
+(defmethod checkpoint-owner-valid-p ((owner source-directory-participant) configuration mode)
+  (%checkpoint-valid-result
+   (and (eq mode :settled) (%checkpoint-directory-valid-p owner configuration))))

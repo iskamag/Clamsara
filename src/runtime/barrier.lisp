@@ -11,6 +11,26 @@
    (busy-p :initform nil :accessor %barrier-busy-p)
    (failed-p :initform nil :accessor %barrier-failed-p)))
 
+(%define-settled-checkpoint-owner composed-barrier)
+(defmethod checkpoint-owner-valid-p ((barrier composed-barrier) configuration mode)
+  (%checkpoint-valid-result
+   (and (eq mode :settled)
+        (eq (%barrier-model barrier) (configuration-object-model configuration))
+        (typep (%barrier-contributions barrier) 'vector)
+        (typep (%barrier-facts barrier) 'vector)
+        (= (length (%barrier-contributions barrier)) (length (%barrier-facts barrier)))
+        ;; This driver owns its actual contribution sequence. The generic
+        ;; graph walker only interprets the construction-owned edge indices.
+        (let ((owners (%configuration-owner-order configuration))
+              (indices (%configuration-barrier-owner-indices configuration)))
+          (and (typep owners 'simple-vector) (typep indices 'simple-vector)
+               (= (length indices) (1+ (length (%barrier-contributions barrier))))
+               (loop for actual across (%barrier-contributions barrier) for i from 1
+                     for index = (aref indices i) always
+                 (and (%checkpoint-natural-p index) (< index (length owners))
+                      (eq actual (aref owners index))))))
+        (not (%barrier-busy-p barrier)) (not (%barrier-failed-p barrier)))))
+
 (defun %barrier-primary-candidate-p (generic actual event-position event)
   #-sbcl (declare (ignore generic actual event-position event))
   ;; Ordinary construction only. There is no portable wildcard-valued CLOS

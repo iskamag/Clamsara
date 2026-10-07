@@ -57,8 +57,32 @@
     (:fatal-invariant . "A closed runtime invariant was violated")
     (:coverage-failed . "The coordinator could not establish declared coverage")))
 
+(defclass sequential-collection-refusals ()
+  ;; Each condition has a permanent reason. A saved earlier rejection is never
+  ;; rewritten by a later collection. Records own these data, not shared code.
+  ((allocation-busy :initform (make-condition 'runtime-rejection :reason :allocation-busy)
+                    :reader %refusal-allocation-busy)
+   (collection-busy :initform (make-condition 'runtime-rejection :reason :collection-busy)
+                    :reader %refusal-collection-busy)
+   (preflight-failed :initform (make-condition 'runtime-rejection :reason :preflight-failed)
+                     :reader %refusal-preflight-failed)))
+(defmethod collection-refusal-condition ((owner sequential-collection-refusals) reason)
+  (case reason
+    (:allocation-busy (%refusal-allocation-busy owner))
+    (:collection-busy (%refusal-collection-busy owner))
+    (:preflight-failed (%refusal-preflight-failed owner))))
+(defmethod collection-refusal-condition ((owner t) reason)
+  (declare (ignore owner reason)) nil)
+(defmethod map-construction-auxiliary-storage ((owner sequential-collection-refusals) function)
+  (call-next-method)
+  (funcall function (%refusal-allocation-busy owner))
+  (funcall function (%refusal-collection-busy owner))
+  (funcall function (%refusal-preflight-failed owner))
+  (values))
+
 (defclass sequential-cycle-result ()
   ((owner :initarg :owner :reader cycle-result-owner)
+   (refusals :initform (make-instance 'sequential-collection-refusals) :reader %result-refusals)
    (status :initform :uninitialized :accessor %result-status)
    (phase :initform nil :accessor %result-phase)
    (scope :initform nil :accessor %result-scope)
@@ -67,6 +91,17 @@
    (reason :initform nil :accessor %result-reason)
    (counts :initarg :counts :reader %result-counts)
    (known :initarg :known :reader %result-known)))
+
+(defmethod reject-collection ((record sequential-cycle-result) reason)
+  (let ((condition (collection-refusal-condition (%result-refusals record) reason)))
+    (if (and (typep condition 'runtime-rejection)
+             (eq reason (runtime-rejection-reason condition)))
+        (error condition)
+        ;; Custom/undeclared or malformed owner reasons remain the old API,
+        ;; expressly outside the bounded preallocated-condition profile.
+        (%runtime-reject reason))))
+(defmethod reject-collection ((record t) reason)
+  (%runtime-reject reason))
 
 (defmethod cycle-result-status ((record sequential-cycle-result))
   (%result-status record))
@@ -458,6 +493,10 @@ to the first space under a full (:ALL) scope."
            context (%plan-index-resource-id plan) index-view)
           (%register-resource-auxiliary
            context (%plan-object-resource-id plan) (%plan-automatic-result plan))
+          (%map-construction-auxiliary-once
+           (%result-refusals (%plan-automatic-result plan))
+           (lambda (storage)
+             (%register-resource-auxiliary context (%plan-object-resource-id plan) storage)))
           (%register-resource-auxiliary
            context (%plan-index-resource-id plan)
            (%result-counts (%plan-automatic-result plan)))

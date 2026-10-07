@@ -399,6 +399,7 @@
                              (asdf:test-op :clamsara/claimore/publication-cycle/test)
                              (asdf:test-op :clamsara/claimore/retained-view/test)
                              (asdf:test-op :clamsara/claimore/publication-views/test)
+                             (asdf:test-op :clamsara/runtime/collection-refusals/test)
                              (asdf:test-op :clamsara/construction/test)
                              (asdf:test-op :clamsara/host/test)
                              (asdf:test-op :clamsara/host/atomics/test)
@@ -617,6 +618,16 @@
              (unless (uiop:symbol-call :clamsara.claimore.publication-views.test
                                       :run-publication-view-tests)
                (error "Claimore publication and retained view composition failed"))))
+
+(asdf:defsystem :clamsara/runtime/collection-refusals/test
+  :version "0.1.0"
+  :depends-on (:clamsara/claimore/publication-cycle/test)
+  :components ((:file "test/runtime/collection-refusals"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (unless (uiop:symbol-call :clamsara.runtime.collection-refusals.test
+                                      :run-collection-refusal-tests)
+               (error "Owned public collection refusals failed"))))
 
 (asdf:defsystem :clamsara/runtime/participants/test
   :version "0.1.0"

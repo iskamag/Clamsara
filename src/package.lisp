@@ -6,6 +6,7 @@
    #:visit-metadata-entry #:visit-reference-location #:visit-borrowed-reference-location
    #:visit-weak-descriptor #:visit-ephemeron-descriptor #:visit-discovered-object
    #:visit-cycle-movement #:visit-cycle-death
+   #:collection-refusal-condition #:reject-collection
    #:atomic-word-limit #:make-atomic-word #:atomic-execution-identity
    #:make-sbcl-concurrent-atomics
    #:publication-owner #:publication-permit #:publication-publisher-permit #:publication-reader-permit

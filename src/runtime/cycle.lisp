@@ -824,7 +824,7 @@ updates the caller's result record once."))
       (if (eq status :rejected)
           ;; Owner-qualified known no-effect receipts settle all around owners
           ;; before preserving the public rejection and untouched result.
-          (%runtime-reject reason)
+          (reject-collection record reason)
           (%fill-result record (%plan-cycle plan) status reason)))))
 
 (defmethod %collect-plan ((plan sequential-runtime-plan) configuration scope cause

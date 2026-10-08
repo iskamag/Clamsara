@@ -21,3 +21,11 @@
 (defmethod make-atomic-word ((atomics t) initial-value)
   (declare (ignore initial-value)) (values nil :unsupported))
 (defmethod atomic-execution-identity ((atomics t)) nil)
+
+;;; One actual typed word, without a separately allocated place per element.
+;;; Exact full-call receipt: observed UB32 value, :COMPLETE, NIL. Sequential
+;;; ordering includes both the vector operation and publication-control words.
+(defgeneric atomic-u32-vector-supported-p (atomics))
+(defmethod atomic-u32-vector-supported-p ((atomics t)) nil)
+(defgeneric atomic-u32-load (atomics vector index))
+(defgeneric atomic-u32-cas (atomics vector index old new))

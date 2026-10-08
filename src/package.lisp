@@ -2,6 +2,12 @@
 (defpackage #:clamsara
   (:use #:cl)
   (:export
+   #:atomic-u32-vector-supported-p #:atomic-u32-load #:atomic-u32-cas
+   #:packed-mature-state #:packed-mature-starts #:packed-mature-marks
+   #:make-packed-mature-state #:mature-state-permit
+   #:enter-mature-permit #:leave-mature-permit #:shade-mature-object
+   #:claim-mature-grey #:read-mature-color #:seal-mature-state #:retire-mature-colors
+
    #:traversal-visitor #:visit-root-snapshot #:visit-root-location
    #:visit-metadata-entry #:visit-reference-location #:visit-borrowed-reference-location
    #:visit-weak-descriptor #:visit-ephemeron-descriptor #:visit-discovered-object

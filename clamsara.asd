@@ -448,6 +448,7 @@
                              (asdf:test-op :clamsara/host/test)
                              (asdf:test-op :clamsara/host/coordinator-retirement/test)
                              (asdf:test-op :clamsara/host/atomics/test)
+                             (asdf:test-op :clamsara/metadata/mature-state/test)
                              (asdf:test-op :clamsara/host/fields/test)
                              (asdf:test-op :clamsara/runtime/test)
                              (asdf:test-op :clamsara/runtime/lifecycle/test)
@@ -1174,3 +1175,17 @@
              (uiop:symbol-call :clamsara.construction.model-binding-tuples.test :run-model-binding-tuple-tests)
              (uiop:symbol-call :clamsara.construction.model-binding-cap-expiry.test :run-model-binding-cap-expiry-tests)
              (uiop:symbol-call :clamsara.construction.model-binding-cap-fence.test :run-model-binding-cap-fence-tests)))
+
+(asdf:defsystem :clamsara/metadata/mature-state
+  :version "0.1.0"
+  :description "Packed mature start/color and bounded grey owner; no collector binding"
+  :depends-on (:clamsara/metadata :clamsara/claimore/publication)
+  :components ((:file "src/metadata/mature-state")))
+
+(asdf:defsystem :clamsara/metadata/mature-state/test
+  :depends-on (:clamsara/metadata/mature-state :clamsara/host/concurrent-atomics :clamsara/runtime :clamsara/host)
+  :components ((:file "test/metadata/mature-state"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (unless (uiop:symbol-call :clamsara.metadata.mature.test :run-mature-state-tests)
+               (error "Packed mature owner histories failed"))))

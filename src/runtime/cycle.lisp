@@ -1,6 +1,66 @@
 ;;;; Full stopped sequential collection lifecycle, including conditionals.
 (in-package #:clamsara)
 
+;; A publication obligation is cold owner data, not a second collector or a
+;; callback bank. Only the driver commits it after the full qualified hook.
+(defclass cycle-publication-candidate ()
+  ((generation :initform 0)
+   (state :initform :empty)))
+(defclass cycle-publication (component)
+  ((cycle :initform nil)
+   (candidate :initform nil)
+   (ticket :initform nil)
+   (phase :initform :idle)
+   (reason :initform nil)))
+(defgeneric %plan-publication-obligation (plan cycle))
+(defmethod %plan-publication-obligation ((plan sequential-runtime-plan) cycle)
+  (declare (ignore plan cycle)) nil)
+(defgeneric %acknowledge-plan-publication (plan cycle)
+  (:documentation "Return candidate, ticket, status, reason for this cycle.
+The complete qualified call is the boundary. Neither a primary return nor an
+already sealed predecessor acknowledges the current obligation."))
+(defmethod %acknowledge-plan-publication ((plan sequential-runtime-plan) cycle)
+  (declare (ignore plan cycle)) (values nil nil :complete nil))
+(defgeneric %plan-preserve-cycle-error-p (plan))
+(defmethod %plan-preserve-cycle-error-p ((plan sequential-runtime-plan))
+  (declare (ignore plan)) nil)
+
+(defun %publication-receipt-values
+    (&optional view ticket status (reason nil reason-p) (extra nil extra-p) &rest ignored)
+  ;; Named receiver has no captured environment. Missing/excess values never
+  ;; acknowledge publication; the ignored tail need not become a result list.
+  (declare (ignore extra ignored))
+  (values view ticket status reason (and reason-p (not extra-p))))
+
+(defun %invoke-plan-publication (plan cycle)
+  (let* ((owner (%plan-publication-obligation plan cycle))
+         (candidate (and owner (slot-value owner 'candidate)))
+         (ticket (and owner (slot-value owner 'ticket))))
+    (multiple-value-bind (view generation status reason exact-p)
+        (multiple-value-call #'%publication-receipt-values
+          (%acknowledge-plan-publication plan cycle))
+      (unless (and exact-p (eq status :complete) (null reason)
+                   (eq view candidate) (eql generation ticket)
+                   (or (null owner)
+                       (and (eq (slot-value owner 'cycle) cycle)
+                            (eq (slot-value owner 'phase) :captured)
+                            (eq (slot-value owner 'candidate) candidate)
+                            (eql (slot-value owner 'ticket) ticket)
+                            (typep candidate 'cycle-publication-candidate)
+                            (eq (slot-value candidate 'state) :captured)
+                            (eql (slot-value candidate 'generation) ticket))))
+        (when owner
+          (setf (slot-value owner 'reason) (or reason :publication-not-acknowledged)
+                (slot-value owner 'phase) :retained))
+        (return-from %invoke-plan-publication
+          (values :failed :post-publication-failure)))
+      ;; All qualified calls and receipt checks are finished. These stores
+      ;; publish only this exact captured candidate; no callback intervenes.
+      (when owner
+        (setf (slot-value owner 'phase) :acknowledged
+              (slot-value candidate 'state) :sealed))
+      (values :complete nil))))
+
 (defmethod %plan-collection-space-p ((plan sequential-runtime-plan) scope space)
   (declare (ignore plan scope space)) t)
 
@@ -769,6 +829,9 @@ Unknown callback exits remain nonlocal exits, not refusal receipts."))
           (multiple-value-bind (status reason) (%commit-cycle cycle)
             (unless (eq status :complete)
               (return-from %execute-cycle (%cycle-failure cycle reason))))
+          (multiple-value-bind (status reason) (%invoke-plan-publication plan cycle)
+            (unless (eq status :complete)
+              (return-from %execute-cycle (%cycle-failure cycle reason))))
           (setf (%cycle-phase cycle) :release)
           (unless (%release-cycle-stop cycle :released)
             (setf (%plan-state plan) :retained
@@ -776,7 +839,10 @@ Unknown callback exits remain nonlocal exits, not refusal receipts."))
             (return-from %execute-cycle (values :retained :fatal-invariant)))
           (setf (%plan-state plan) :open)
           (values :complete :complete))
-        (error () (%retain-unknown-cycle cycle)))
+        (error (condition)
+          (%retain-unknown-cycle cycle)
+          (when (%plan-preserve-cycle-error-p plan) (error condition))
+          (values :retained (%cycle-retained-reason cycle))))
       ;; ERROR is only one possible nonlocal exit. THROW and outer returns
       ;; must retain the same ownership while preserving their original exit.
       ;; Known failure and success paths already settle the plan state.

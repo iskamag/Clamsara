@@ -256,6 +256,13 @@
    #:retained-view-reference-plan
    #:retained-view-sliding-plan
    #:make-retained-nursery-capture
+   #:required-nursery-publication
+   #:required-retained-nursery-capture
+   #:required-retained-view-plan-mixin
+   #:required-retained-view-reference-plan
+   #:required-retained-view-sliding-plan
+   #:make-required-retained-nursery-capture
+   #:capture-required-retained-nursery-view
    #:bind-retained-nursery-capture
    #:retained-nursery-capture-view
    #:select-retained-nursery-capture

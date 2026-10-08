@@ -215,6 +215,20 @@
              (unless (uiop:symbol-call :clamsara.claimore.retained-view.test :run-retained-view-tests)
                (error "Retained nursery view histories failed"))))
 
+(asdf:defsystem :clamsara/claimore/required-publication
+  :description "Required exact-view publication before local MGC stop release"
+  :depends-on (:clamsara/claimore/retained-view)
+  :components ((:file "src/claimore/required-publication")))
+
+(asdf:defsystem :clamsara/claimore/required-publication/test
+  :depends-on (:clamsara/claimore/required-publication :clamsara/claimore/retained-view/test)
+  :components ((:file "test/claimore/required-publication"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (unless (uiop:symbol-call :clamsara.claimore.required-publication.test
+                                     :run-required-publication-tests)
+               (error "Required MGC publication histories failed"))))
+
 (asdf:defsystem :clamsara
   :version "0.1.0"
   :description "Clamsara: sequential hosted v16 collector framework."
@@ -406,6 +420,7 @@
                              (asdf:test-op :clamsara/claimore/publication/test)
                              (asdf:test-op :clamsara/claimore/publication-cycle/test)
                              (asdf:test-op :clamsara/claimore/retained-view/test)
+                             (asdf:test-op :clamsara/claimore/required-publication/test)
                              (asdf:test-op :clamsara/claimore/publication-views/test)
                              (asdf:test-op :clamsara/runtime/collection-refusals/test)
                              (asdf:test-op :clamsara/construction/test)

@@ -5,6 +5,7 @@
   (:export #:run-retained-view-tests #:run-retained-view-allocation))
 (in-package #:clamsara.claimore.retained-view.test)
 (defvar *capture* nil)
+(defvar *capture-factory* #'make-retained-nursery-capture)
 (defvar *deny-live* nil)
 (defvar *finished-rigs* nil)
 (defvar *retained-rigs* nil)
@@ -41,7 +42,7 @@
                 :diagnostics (make-simulator-diagnostics) :trace-capacity 16 :conditional-capacity 32
                 :finalizer-capacity 8 :packing-quantum q
                 :allocation-routes (list (list :nursery nursery :all) (list :outside (second spaces) :all)))))
-    (setf *capture* (make-retained-nursery-capture nursery :view-capacity 2 :root-capacity *root-capacity* :consumer-capacity 2))
+    (setf *capture* (funcall *capture-factory* nursery :view-capacity 2 :root-capacity *root-capacity* :consumer-capacity 2))
     (bind-retained-nursery-capture plan *capture*)))
 (defun fixture (abi starts)
   (r::fixture abi starts 256 16

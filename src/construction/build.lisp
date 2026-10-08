@@ -701,24 +701,29 @@ backing it.  Component/client/host objects are registered by their owners."
     (%register-builder-tree construction (%transaction-entry-payload entry)))
   (values))
 
-(defun %register-bound-model-storage (construction bound-model)
+(defun %register-bound-owner-storage (construction owner)
   (handler-case
-      (progn
       (map-construction-auxiliary-storage
-       bound-model
+       owner
        (lambda (object)
          (%register-configuration-auxiliary construction object)))
-      ;; Opaque capabilities name their own retained storage through the same
-      ;; ownership mapper. The builder never decodes a model receipt.
-      (let* ((entry (find :object-model (%context-transaction-log construction)
-                          :key #'%transaction-entry-kind :test #'eq))
-             (payload (and entry (%transaction-entry-payload entry))))
-        (when payload
-          (map-construction-auxiliary-storage
-           (second payload)
-           (lambda (object) (%register-configuration-auxiliary construction object))))))
     (error (condition)
       (%reject :bound-model-auxiliary-registration-failed nil condition)))
+  (values))
+
+(defun %register-bound-model-storage (construction bound-model)
+  (%register-bound-owner-storage construction bound-model)
+  ;; Opaque capabilities name their own retained storage through the same
+  ;; ownership mapper. The builder never decodes a model receipt.
+  (let* ((entry (find :object-model (%context-transaction-log construction)
+                      :key #'%transaction-entry-kind :test #'eq))
+         (payload (and entry (%transaction-entry-payload entry))))
+    (when payload
+      (%register-bound-owner-storage
+       construction
+       (ecase (%transaction-entry-authority entry)
+         (:abort (%transaction-entry-abort-capability entry))
+         (:final (second payload))))))
   (values))
 
 (defmethod release-object-model-binding :around

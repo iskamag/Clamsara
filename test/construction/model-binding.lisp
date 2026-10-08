@@ -90,7 +90,31 @@
          (setf (history-construction *history*) construction
                (history-configuration *history*) (clamsara::construction-configuration construction)
                (history-receipt *history*) cap
-               (history-entry *history*) (clamsara::%context-current-acquisition construction))))))
+               (history-entry *history*) (clamsara::%context-current-acquisition construction))
+         (when (member (history-mode *history*) '(:inventory-registration :auxiliary-registration))
+           (install-binding-registration-fault cap))))))
+
+(defun install-binding-registration-fault (receipt)
+  (if (eq :inventory-registration (history-mode *history*))
+      (install-method 'clamsara::map-construction-auxiliary-storage '(:around)
+        (list (eql-specializer receipt) (find-class 't))
+        `(defmethod clamsara::map-construction-auxiliary-storage :around
+             ((owner (eql ',receipt)) function)
+           ;; First exact receipt is really registered, then the full mapper
+           ;; exits without acknowledging the complete independent inventory.
+           (call-next-method owner
+             (lambda (object)
+               (funcall function object)
+               (capture-model)
+               (transfer)))))
+      (install-method 'clamsara::%construction-storage-owner '(:after)
+        (list (eql-specializer receipt))
+        `(defmethod clamsara::%construction-storage-owner :after ((owner (eql ',receipt)))
+           (declare (ignore owner))
+           ;; This is the actual auxiliary registrar's owner query, before it
+           ;; can publish this receipt into its resource manifest.
+           (capture-model)
+           (transfer)))))
 
 (defun acquire-real-lease (construction)
   ;; Real representation and authoritative start; no fake stage/handle state.
@@ -297,9 +321,18 @@
                 (clamsara::%binding-whole-returned-p receipt)
                 (eq (history-model history) (clamsara::%binding-model receipt)))
            "No complete exact owner handoff")
-    (loop for pointer across (history-weak history) do
-      (check (member (sb-ext:weak-pointer-value pointer) (clamsara::%binding-inventory receipt) :test #'eq)
-             "Receipt omitted an actual original payload plane"))))
+    (if (clamsara::%transaction-entry-released-p (history-entry history))
+        (check (null (clamsara::%binding-inventory receipt))
+               "Released opaque cap still owns its original bulk inventory")
+        (let* ((construction (history-construction history))
+               (resource (clamsara::%resource-state-release-capability
+                          (gethash :configuration-auxiliary (clamsara::%context-resources construction))))
+               (manifest (clamsara::%simulator-resource-manifest resource)))
+          (check (not (clamsara::%simulator-resource-released-p resource))
+                 "Unacknowledged release lost independent inventory ownership")
+          (loop for pointer across (history-weak history) do
+            (check (find (sb-ext:weak-pointer-value pointer) manifest :test #'eq)
+                   "Independent manifest omitted an actual original payload plane"))))))
 (defun retry-same-history (history)
   (let ((entry (history-entry history)))
     ;; Public construction produced the retained transaction. This is its
@@ -312,8 +345,8 @@
     (check (and (null (payload-bytes (history-model history)))
                 (null (payload-words (history-model history))))
            "Acknowledged binding retained payload")
-    ;; The test's opaque capability alias is caller-owned; drop it after ACK.
-    (setf (history-receipt history) nil)
+    (check (null (clamsara::%binding-inventory (history-receipt history)))
+           "Acknowledged retry left an issued cap owning bulk")
     (sb-ext:gc :full t)
     (check (dead-planes-p history) "Acknowledged retry retains original payload planes")))
 
@@ -328,7 +361,6 @@
       (assert-original-exit history)
       (assert-private-failed history)
       (check (eq wanted actual) "Binding baseline expected ~S, got ~S" wanted actual)
-      (setf (history-receipt history) nil)
       (sb-ext:gc :full t)
       (check (if (eq actual :retired) (dead-planes-p history) (live-planes-p history))
              "Baseline reachability disagrees with the actual payload owner")
@@ -366,7 +398,8 @@
           (retry-same-history history))))
     (dolist (mode '(:legacy-before :legacy-after :legacy-around :nested-legacy
                    :incomplete-pools :incomplete-inventory
-                   :allocator-before-capture :initializer-before-capture))
+                   :allocator-before-capture :initializer-before-capture
+                   :inventory-registration :auxiliary-registration))
       (dolist (exit-mode '(:error :throw))
         (let ((history (produce-history word-p mode exit-mode)))
           (push history *kept*) (assert-original-exit history) (assert-held history)
@@ -379,10 +412,21 @@
             (:incomplete-pools
              (check (eq :initializing (clamsara::%binding-phase (history-receipt history)))
                     "Incomplete record pools were admitted as ready"))
-            (:incomplete-inventory
+            ((:incomplete-inventory :inventory-registration :auxiliary-registration)
              (check (and (eq :inventory (clamsara::%binding-phase (history-receipt history)))
                          (clamsara::%binding-inventory (history-receipt history)))
                     "Partial real inventory was admitted as complete")))
+          (when (member mode '(:inventory-registration :auxiliary-registration))
+            (check (and (arrayp (payload-bytes (history-model history)))
+                        (arrayp (payload-words (history-model history))))
+                   "Unacknowledged independent registration detached payload")
+            (let* ((resource (clamsara::%resource-state-release-capability
+                              (gethash :configuration-auxiliary
+                                       (clamsara::%context-resources (history-construction history)))))
+                   (registered (find (history-receipt history)
+                                     (clamsara::%simulator-resource-manifest resource) :test #'eq)))
+              (check (eq (not (null registered)) (eq mode :inventory-registration))
+                     "Registration failure did not occur at the actual recorded prefix")))
           (when (history-weak history)
             (sb-ext:gc :full t)
             (check (live-planes-p history) "Unknown constructor/bind prefix detached its actual payload")))))
@@ -401,7 +445,6 @@
                   (null (payload-bytes (history-model history)))
                   (null (payload-words (history-model history))))
              "Normal replacement constructor return lost actual owner retirement")
-      (setf (history-receipt history) nil)
       (sb-ext:gc :full t)
       (check (dead-planes-p history) "Normal replacement return retained actual retired payload"))
     (dolist (exit-mode '(:error :throw))
@@ -413,5 +456,5 @@
                "Unknown replacement initializer exit invented constructor acknowledgment")
         (sb-ext:gc :full t)
         (check (live-planes-p history) "Unknown replacement initializer exit lost real retained payload"))))
-  (format t "~&MODEL-BINDING 54 actual Host/Word public construction, lease refusal, whole-GF retry, unknown-prefix/replacement histories PASS~%")
+  (format t "~&MODEL-BINDING 62 actual Host/Word public construction, registration exits, lease refusal, whole-GF retry, unknown-prefix/replacement histories PASS~%")
   t)

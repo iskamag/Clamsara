@@ -208,10 +208,7 @@
               ;; Change only the test owner's refusal; exact cap, receipt and
               ;; transaction identity persist through the real unwind retry.
               (setf (owner-refuse-p owner) nil)
-              (clamsara::%prepublication-unwind (owner-configuration owner) :tuple-retry)))
-           (when (clamsara::%transaction-entry-released-p (owner-entry owner))
-             ;; Drop the test owner's own original receipt alias only after ACK.
-             (setf (owner-original-receipt owner) nil))))
+              (clamsara::%prepublication-unwind (owner-configuration owner) :tuple-retry)))))
         owner)))))
 
 (defun find-reason (condition reason)

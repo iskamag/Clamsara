@@ -25,8 +25,8 @@
    (model :initform nil :accessor %binding-model)
    (phase :initform :pending :accessor %binding-phase)
    (whole-returned-p :initform nil :accessor %binding-whole-returned-p)
-   ;; Actual mapper receipts hold detached originals through the whole release
-   ;; operation, including qualifier exits. Partial inventory never admits clear.
+   ;; Until complete independent manifest registration, this exact inventory
+   ;; retains originals. Partial inventory/registration never admits detach.
    (inventory :initform nil :accessor %binding-inventory)))
 
 (defvar *private-object-model-binding* nil)
@@ -113,6 +113,12 @@
       (setf (%binding-phase receipt) :inventory)
       (map-construction-auxiliary-storage
        model (lambda (object) (push object (%binding-inventory receipt))))
+      ;; The older configuration auxiliary resource must own every original
+      ;; before any later tuple, query, store or release qualifier can exit.
+      ;; Registration is legal only here, while construction is still BUILDING.
+      ;; Its whole mapper/registration return is required before READY; unknown
+      ;; exits leave the actual inventory and model backing intact.
+      (%register-bound-owner-storage (%binding-construction receipt) receipt)
       (setf (%binding-phase receipt) :ready)))
   model)
 
@@ -156,8 +162,10 @@
       (%binding-reject
        (if (and (= 2 (length result)) (eq :retained (first result)) (second result))
            (second result) :invalid-object-model-retirement-result))))
-  ;; The builder drops its receipt only AFTER this entire GF acknowledges.
-  ;; Keeping inventory here protects an :AFTER/:AROUND exit and exact retry.
+  ;; Independent configuration auxiliary ownership now protects all originals
+  ;; through subsequent release qualifiers and exact retry. A released opaque
+  ;; capability grants no backing loan and must not keep that bulk after ACK.
+  (setf (%binding-inventory receipt) nil)
   (values))
 
 (defmethod release-object-model-binding

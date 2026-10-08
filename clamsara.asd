@@ -1094,8 +1094,10 @@
   :depends-on (:clamsara/quality/support :clamsara/word-model)
   :serial t
   :components ((:file "test/construction/model-binding")
-               (:file "test/construction/model-binding-tuples"))
+               (:file "test/construction/model-binding-tuples")
+               (:file "test/construction/model-binding-cap-expiry"))
   :perform (asdf:test-op (operation component)
              (declare (ignore operation component))
              (uiop:symbol-call :clamsara.construction.model-binding.test :run-model-binding-tests)
-             (uiop:symbol-call :clamsara.construction.model-binding-tuples.test :run-model-binding-tuple-tests)))
+             (uiop:symbol-call :clamsara.construction.model-binding-tuples.test :run-model-binding-tuple-tests)
+             (uiop:symbol-call :clamsara.construction.model-binding-cap-expiry.test :run-model-binding-cap-expiry-tests)))

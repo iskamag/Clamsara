@@ -3,25 +3,29 @@
 ;;;; read only immutable source/root data and privately owned staged payload.
 (in-package #:clamsara)
 
-(defclass retained-source-row ()
-  ((start :initform nil :reader %retained-start)
-   (address :initform 0 :reader %retained-address)
-   (size :initform 0 :reader %retained-size)
-   (kind :initform nil :reader %retained-kind)
-   (span :initform 0 :reader %retained-span)))
 (defclass retained-nursery-source (traversal-visitor)
   ((space :initarg :space :reader %retained-space)
    (model :initform nil :reader %retained-model)
-   (base :initform 0 :reader %retained-base)
-   (quantum :initarg :quantum :reader %retained-quantum)
-   (granule :initarg :granule :reader %retained-granule)
-   (rows :initarg :rows :reader %retained-rows)
-   (index :initarg :index :reader %retained-index)
-   (count :initform 0 :accessor %retained-count)))
+   (base :initform 0 :type (integer 0 #.most-positive-fixnum) :reader %retained-base)
+   (quantum :initarg :quantum :type (unsigned-byte 32) :reader %retained-quantum)
+   (granule :initarg :granule :type (unsigned-byte 32) :reader %retained-granule)
+   ;; Dense actual-source prefix; opaque identities are never reconstructed
+   ;; through the successor's headers or replaced by guessed scalar handles.
+   (starts :initarg :starts :type (or null simple-vector) :reader %retained-starts)
+   (kinds :initarg :kinds :type (or null simple-vector) :reader %retained-kinds)
+   (cells :initarg :cells :type (or null (simple-array (unsigned-byte 32) (*))) :reader %retained-cells)
+   (sizes :initarg :sizes :type (or null (simple-array (unsigned-byte 32) (*))) :reader %retained-sizes)
+   (spans :initarg :spans :type (or null (simple-array (unsigned-byte 32) (*))) :reader %retained-spans)
+   ;; Per charged quantum: zero absent, otherwise dense source ordinal + 1.
+   (index :initarg :index :type (or null (simple-array (unsigned-byte 32) (*))) :reader %retained-index)
+   (count :initform 0 :type (unsigned-byte 32) :accessor %retained-count)))
 (defclass retained-nursery-payload ()
   ((model :initform nil :reader %retained-payload-model)
    (buffer :initform nil :reader %retained-buffer)
-   (stages :initarg :stages :reader %retained-stages)))
+   (stages :initarg :stages :type (or null simple-vector) :reader %retained-stages)
+   ;; Entered receipt prefix, including a possibly unknown current copy. This
+   ;; is data inventory, never evidence of copy/release whole-GF acknowledgment.
+   (count :initform 0 :type (unsigned-byte 32) :accessor %retained-payload-count)))
 (defclass retained-nursery-roots (traversal-visitor)
   ((client :initform nil :reader %retained-root-client)
    (ordinals :initarg :ordinals :reader %retained-root-ordinals)
@@ -97,23 +101,28 @@ The source configuration/model stays owned until all its views are released."
                (typep consumer-capacity '(integer 1 #.most-positive-fixnum))
                (< root-capacity array-dimension-limit) (< consumer-capacity array-dimension-limit))
     (%runtime-reject :invalid-retained-view))
-  (let* ((q (%space-packing-quantum space)) (n (/ (%space-extent space) q))
-         (rows (make-array n))
-         (view (make-instance 'retained-nursery-view
+  (let* ((q (%space-packing-quantum space)) (n (/ (%space-extent space) q)))
+    (unless (and (typep q '(unsigned-byte 32)) (typep (%space-extent space) '(unsigned-byte 32))
+                 (typep n '(integer 1 #xffffffff)) (< n array-dimension-limit))
+      (%runtime-reject :invalid-retained-view))
+    (let ((view (make-instance 'retained-nursery-view
                  :source (make-instance 'retained-nursery-source :space space :quantum q
                            :granule (%nr-granule (%nursery-relations space))
-                           :rows rows :index (make-array n :initial-element nil))
+                           :starts (make-array n :initial-element nil) :kinds (make-array n :initial-element nil)
+                           :cells (make-array n :element-type '(unsigned-byte 32) :initial-element 0)
+                           :sizes (make-array n :element-type '(unsigned-byte 32) :initial-element 0)
+                           :spans (make-array n :element-type '(unsigned-byte 32) :initial-element 0)
+                           :index (make-array n :element-type '(unsigned-byte 32) :initial-element 0))
                  :payload (make-instance 'retained-nursery-payload :stages (make-array n :initial-element nil))
                  :roots (make-instance 'retained-nursery-roots
                           :ordinals (make-array root-capacity :initial-element nil)
                           :generations (make-array root-capacity :initial-element nil)
                           :values (make-array root-capacity :initial-element nil)))))
-    (dotimes (i n) (setf (aref rows i) (make-instance 'retained-source-row)))
     (setf (slot-value view 'consumers)
           (map 'simple-vector (lambda (ignored) (declare (ignore ignored))
                                 (make-instance 'retained-nursery-consumer :view view))
                (make-array consumer-capacity)))
-    view))
+    view)))
 
 (defun make-retained-nursery-capture (space &key (view-capacity 2) (root-capacity 16) (consumer-capacity 4))
   (unless (and (typep view-capacity '(integer 2 #.most-positive-fixnum))
@@ -141,7 +150,7 @@ The source configuration/model stays owned until all its views are released."
                  (member (%retained-state next) '(:empty :released :cancelled))
                  (zerop (%retained-active-consumers next))
                  (not (eq next (%retained-capture-current capture)))
-                 (not (find-if #'identity (%retained-stages (%retained-payload next))))
+                 (zerop (%retained-payload-count (%retained-payload next)))
                  (< (%retained-view-generation next) most-positive-fixnum))
       (return-from select-retained-nursery-capture (values nil :failed :view-still-owned)))
     (setf (%retained-state next) :empty (%retained-adopted-p next) nil
@@ -167,25 +176,30 @@ The source configuration/model stays owned until all its views are released."
           (slot-value (%retained-roots view) 'client)
           (%plan-root-client (configuration-plan (construction-configuration construction)))))
   (values))
+(defmethod map-construction-auxiliary-storage ((source retained-nursery-source) function)
+  (call-next-method)
+  (dolist (array (list (%retained-starts source) (%retained-kinds source) (%retained-cells source)
+                       (%retained-sizes source) (%retained-spans source) (%retained-index source)))
+    (funcall function array)) (values))
+(defmethod map-construction-auxiliary-storage ((payload retained-nursery-payload) function)
+  (call-next-method) (funcall function (%retained-stages payload))
+  (when (%retained-buffer payload)
+    (%map-construction-auxiliary-once (%retained-buffer payload) function)) (values))
+(defmethod map-construction-auxiliary-storage ((roots retained-nursery-roots) function)
+  (call-next-method)
+  (funcall function (%retained-root-ordinals roots)) (funcall function (%retained-root-generations roots))
+  (funcall function (%retained-root-values roots)) (values))
 (defmethod map-construction-auxiliary-storage ((view retained-nursery-view) function)
   (call-next-method)
   (dolist (owner (list (%retained-source view) (%retained-payload view) (%retained-roots view)))
-    (funcall function owner))
-  (let ((source (%retained-source view)) (payload (%retained-payload view)) (roots (%retained-roots view)))
-    (funcall function (%retained-rows source)) (map nil function (%retained-rows source))
-    (funcall function (%retained-index source)) (funcall function (%retained-stages payload))
-    (funcall function (%retained-buffer payload))
-    (map-construction-auxiliary-storage (%retained-buffer payload) function)
-    (funcall function (%retained-root-ordinals roots)) (funcall function (%retained-root-generations roots))
-    (funcall function (%retained-root-values roots)))
+    (%map-construction-auxiliary-once owner function))
   (funcall function (%retained-consumers view))
   (loop for consumer across (%retained-consumers view) do
-    (funcall function consumer) (funcall function (%retained-consumer-reader consumer)))
-  (values))
+    (funcall function consumer) (funcall function (%retained-consumer-reader consumer))) (values))
 (defun %retained-view-drained-p (view)
   (and (member (%retained-state view) '(:empty :cancelled :released) :test #'eq)
        (zerop (%retained-active-consumers view))
-       (every #'null (%retained-stages (%retained-payload view)))))
+       (zerop (%retained-payload-count (%retained-payload view)))))
 
 (defmethod drain-component ((view retained-nursery-view) configuration)
   (declare (ignore configuration))
@@ -209,42 +223,61 @@ The source configuration/model stays owned until all its views are released."
     ;; The shared :BEFORE predicate owns view/consumer/stage admission. The
     ;; buffer's physical owner operation rechecks its actual interval plane.
     (%retire-fixed-staging-buffer (%retained-buffer payload))
-    (setf (slot-value source 'rows) nil (slot-value source 'index) nil
+    (setf (slot-value source 'starts) nil (slot-value source 'kinds) nil
+          (slot-value source 'cells) nil (slot-value source 'sizes) nil
+          (slot-value source 'spans) nil (slot-value source 'index) nil
           (slot-value payload 'stages) nil (slot-value payload 'buffer) nil
           (slot-value roots 'ordinals) nil (slot-value roots 'generations) nil
           (slot-value roots 'values) nil))
   (values))
 
+(defun %clear-retained-source (source)
+  ;; Only the previously entered actual sources own index entries. Neither
+  ;; capture nor reuse walks/clears the unused possible-start reserve.
+  (let ((count (%retained-count source)) (q (%retained-quantum source))
+        (starts (%retained-starts source)) (kinds (%retained-kinds source))
+        (cells (%retained-cells source)) (sizes (%retained-sizes source))
+        (spans (%retained-spans source)) (index (%retained-index source)))
+    (unless (<= count (length starts)) (%runtime-reject :invalid-retained-source))
+    (dotimes (row count)
+      (let ((first (aref cells row)) (span (aref spans row)))
+        (unless (and (zerop (mod span q)) (<= first (length index))
+                     (<= (/ span q) (- (length index) first)))
+          (%runtime-reject :invalid-retained-source))
+        (fill index 0 :start first :end (+ first (/ span q))))
+      (setf (aref starts row) nil (aref kinds row) nil (aref cells row) 0
+            (aref sizes row) 0 (aref spans row) 0))
+    (setf (%retained-count source) 0)) (values))
 (defmethod visit-metadata-entry ((source retained-nursery-source) address value)
   (declare (ignore value))
   (let* ((model (%retained-model source)) (space (%retained-space source))
-         (q (%retained-quantum source)) (offset (- address (%retained-base source)))
-         (slot (and (typep offset 'fixnum) (<= 0 offset) (zerop (mod offset q)) (/ offset q)))
-         (start (reference-from-start model space address))
-         (size (object-size model start)) (kind (object-kind model start))
-         (alignment (object-alignment model start)) (span (%align-up size q)))
-    (unless (and slot (< slot (length (%retained-rows source)))
-                 (typep size '(integer 1 #.most-positive-fixnum))
-                 (<= span (- (%space-extent space) offset))
-                 (typep alignment '(integer 1 #.most-positive-fixnum)) (zerop (mod offset alignment)))
+         (q (%retained-quantum source)) (base (%retained-base source)))
+    (unless (and (typep address '(integer 0 #.most-positive-fixnum)) (<= base address)
+                 (< (- address base) (%space-extent space)))
       (%runtime-reject :invalid-retained-source))
-    (let ((row (aref (%retained-rows source) slot)))
-      (setf (slot-value row 'start) start (slot-value row 'address) address (slot-value row 'size) size
-            (slot-value row 'kind) kind (slot-value row 'span) span)
-      (loop for i from slot below (+ slot (/ span q)) do
-        (when (aref (%retained-index source) i) (%runtime-reject :overlapping-retained-source))
-        (setf (aref (%retained-index source) i) row)))
-    (incf (%retained-count source)))
-  (values))
+    (let* ((offset (- address base)) (cell (/ offset q)) (row (%retained-count source))
+           (start (reference-from-start model space address))
+           (size (object-size model start)) (kind (object-kind model start))
+           (alignment (object-alignment model start)))
+      ;; Validate bounded inputs before rounded arithmetic or typed stores.
+      (unless (and (typep cell 'fixnum) (< cell (length (%retained-index source)))
+                   (< row (length (%retained-starts source)))
+                   (typep size '(integer 1 #xffffffff)) (<= size (- (%space-extent space) offset))
+                   (typep alignment '(integer 1 #.most-positive-fixnum)) (zerop (mod offset alignment)))
+        (%runtime-reject :invalid-retained-source))
+      (let ((span (%align-up size q)))
+        (unless (<= span (- (%space-extent space) offset)) (%runtime-reject :invalid-retained-source))
+        (setf (aref (%retained-starts source) row) start (aref (%retained-kinds source) row) kind
+              (aref (%retained-cells source) row) cell (aref (%retained-sizes source) row) size
+              (aref (%retained-spans source) row) span)
+        (loop for i from cell below (+ cell (/ span q)) do
+          (unless (zerop (aref (%retained-index source) i)) (%runtime-reject :overlapping-retained-source))
+          (setf (aref (%retained-index source) i) (1+ row)))
+        (incf (%retained-count source))))) (values))
 (defun %capture-source-interpretation (source)
-  (setf (%retained-count source) 0)
-  (fill (%retained-index source) nil)
-  (loop for row across (%retained-rows source) do
-    (setf (slot-value row 'start) nil (slot-value row 'address) 0 (slot-value row 'size) 0
-          (slot-value row 'kind) nil (slot-value row 'span) 0))
+  (%clear-retained-source source)
   (metadata-map-present (%space-object-start-map (%retained-space source))
-                        (%space-range (%retained-space source)) source)
-  (values))
+                        (%space-range (%retained-space source)) source) (values))
 (defmethod visit-root-snapshot ((roots retained-nursery-roots) snapshot)
   (map-root-locations snapshot roots))
 (defmethod visit-root-location ((roots retained-nursery-roots) client location)
@@ -266,38 +299,59 @@ The source configuration/model stays owned until all its views are released."
     (incf (%retained-root-count roots)))
   (values))
 (defun %capture-root-values (roots coverage)
+  ;; A reusable private candidate has no readers. Clear only its previous
+  ;; returned prefix before replacing it, including roots omitted by this cut.
+  (let ((count (%retained-root-count roots)))
+    (fill (%retained-root-values roots) nil :end count)
+    (fill (%retained-root-ordinals roots) nil :end count)
+    (fill (%retained-root-generations roots) nil :end count))
   (setf (%retained-root-count roots) 0 (%retained-root-overflow-p roots) nil)
   (with-root-snapshot (%retained-root-client roots) coverage roots)
   (not (%retained-root-overflow-p roots)))
+
+(defun %retained-stage-release-receipt (&optional (receipt nil receipt-p) (status nil status-p)
+                                                (reason nil reason-p) &rest excess)
+  (declare (dynamic-extent excess))
+  (unless (and receipt-p status-p reason-p (null excess))
+    (%runtime-reject :retained-release-failed))
+  (values receipt status reason))
 
 (defun %cancel-private-view-receipts (view)
   ;; Only private, explicitly returned copy owners are ours to cancel. A failed
   ;; or nonlocal release remains unknown; never guess that it released scratch.
   (let ((payload (%retained-payload view)))
-    (dotimes (i (length (%retained-stages payload)))
+    (dotimes (i (%retained-payload-count payload))
       (let ((stage (aref (%retained-stages payload) i)))
         (when stage
           (multiple-value-bind (receipt status reason)
-              (release-staged-object (%retained-payload-model payload) stage)
+              (multiple-value-call #'%retained-stage-release-receipt
+                (release-staged-object (%retained-payload-model payload) stage))
             (unless (and (eq receipt :released) (eq status :complete) (null reason))
               (%runtime-reject :retained-cancel-failed))
             (setf (aref (%retained-stages payload) i) nil))))))
-  (setf (%retained-state view) :cancelled)
+  (setf (%retained-payload-count (%retained-payload view)) 0
+        (%retained-state view) :cancelled)
   (values))
 
 (defun %clear-retired-view-data (view)
-  ;; Storage reachability of retired encodings is no longer an owner root.
-  ;; Do this only after every actual stage has returned its release receipt.
-  (let ((source (%retained-source view)) (roots (%retained-roots view)))
-    (fill (%retained-index source) nil)
-    (setf (%retained-count source) 0 (%retained-root-count roots) 0)
-    (loop for row across (%retained-rows source) do
-      (setf (slot-value row 'start) nil (slot-value row 'address) 0
-            (slot-value row 'size) 0 (slot-value row 'kind) nil (slot-value row 'span) 0))
-    (fill (%retained-root-values roots) nil)
-    (fill (%retained-root-ordinals roots) nil)
-    (fill (%retained-root-generations roots) nil))
-  (values))
+  ;; Only after every actual stage has acknowledged release. All source/root
+  ;; originals remain held through any earlier unknown exit.
+  (%clear-retained-source (%retained-source view))
+  (let* ((roots (%retained-roots view)) (count (%retained-root-count roots)))
+    (fill (%retained-root-values roots) nil :end count)
+    (fill (%retained-root-ordinals roots) nil :end count)
+    (fill (%retained-root-generations roots) nil :end count)
+    (setf (%retained-root-count roots) 0)) (values))
+(defun %retained-copy-receipt (payload &optional (stage nil stage-p) (used nil used-p)
+                                       (status nil status-p) (reason nil reason-p) &rest excess)
+  (declare (dynamic-extent excess))
+  ;; One owner argument plus four optional result arguments stays within the
+  ;; native five-register receiver profile, including malformed short tuples.
+  (let ((row (1- (%retained-payload-count payload))))
+    (when stage (setf (aref (%retained-stages payload) row) stage))
+    (unless (and stage-p used-p status-p reason-p (null excess))
+      (%runtime-reject :retained-copy-failed)))
+  (values stage used status reason))
 
 (defun capture-retained-nursery-view (view coverage)
   "Capture under the caller's matching source/root protection. Never resumes it.
@@ -325,22 +379,21 @@ The covering-stop binding below executes only after committed space reclamation.
                (%cancel-private-view-receipts view)
                (setf completed t)
                (return-from capture (values nil nil :failed :retained-stage-capacity))))
-           (loop for row across (%retained-rows source) for index from 0
-             when (%retained-start row) do
-               (let ((offset (- (%retained-address row) (%retained-base source))))
-                 (multiple-value-bind (stage used status reason)
-                     (copy-object-to-staging (%retained-model source) (%retained-start row)
+           (dotimes (row (%retained-count source))
+             (let ((offset (* (%retained-quantum source) (aref (%retained-cells source) row))))
+               ;; Publish the entered receipt bound before the full copy GF.
+               ;; A missing return is not absence; failed view/model remain held.
+               (setf (%retained-payload-count payload) (1+ row))
+               (multiple-value-bind (stage used status reason)
+                   (multiple-value-call #'%retained-copy-receipt (values payload)
+                     (copy-object-to-staging (%retained-model source) (aref (%retained-starts source) row)
                        (object-staging-address (%retained-model source) (%retained-buffer payload) offset)
-                       (%retained-span row))
-                   ;; Retain every returned owner before interpreting its receipt.
-                   (when stage (setf (aref (%retained-stages payload) index) stage))
-                   (unless (and stage (eq status :complete) (null reason) (= used (%retained-size row)))
-                     (if (and (null stage) (eql used 0) (eq status :failed) reason)
-                         (progn
-                           (%cancel-private-view-receipts view)
-                           (setf completed t)
-                           (return-from capture (values nil nil :failed reason)))
-                         (%runtime-reject :retained-copy-failed))))))
+                       (aref (%retained-spans source) row)))
+                 (unless (and stage (eq status :complete) (null reason) (= used (aref (%retained-sizes source) row)))
+                   (if (and (null stage) (eql used 0) (eq status :failed) reason)
+                       (progn (%cancel-private-view-receipts view) (setf completed t)
+                              (return-from capture (values nil nil :failed reason)))
+                       (%runtime-reject :retained-copy-failed))))))
            (setf (%retained-state view) (%retained-capture-completion-state (%retained-cohort view))
                  completed t)
            (values view (%retained-view-generation view) :complete nil))
@@ -407,14 +460,16 @@ The covering-stop binding below executes only after committed space reclamation.
   (let ((completed nil) (payload (%retained-payload view)))
     (unwind-protect
          (progn
-           (dotimes (i (length (%retained-stages payload)))
+           (dotimes (i (%retained-payload-count payload))
              (let ((stage (aref (%retained-stages payload) i)))
                (when stage
                  (multiple-value-bind (receipt status reason)
-                     (release-staged-object (%retained-payload-model payload) stage)
+                     (multiple-value-call #'%retained-stage-release-receipt
+                       (release-staged-object (%retained-payload-model payload) stage))
                    (unless (and (eq receipt :released) (eq status :complete) (null reason))
                      (%runtime-reject :retained-release-failed))
                    (setf (aref (%retained-stages payload) i) nil)))))
+           (setf (%retained-payload-count payload) 0)
            (%clear-retired-view-data view)
            (setf (%retained-state view) :released completed t)
            (values :released :complete nil))
@@ -433,13 +488,15 @@ The covering-stop binding below executes only after committed space reclamation.
                          (floor offset (%retained-quantum source)))))
         (unless (and index (< index (length (%retained-index source))))
           (return-from %retained-reference-row (values nil nil :outside)))
-        (let ((row (aref (%retained-index source) index)))
-          (unless row (return-from %retained-reference-row (values nil nil :absent)))
-          (multiple-value-bind (base descriptor accepted)
-              (normalize-reference-at-start (%retained-model source) reference
-                (%retained-start row) (%retained-size row))
-            (if accepted (values row descriptor :retained base)
-                (values nil nil :invalid))))))))
+        (let ((code (aref (%retained-index source) index)))
+          (when (zerop code) (return-from %retained-reference-row (values nil nil :absent)))
+          (unless (<= code (%retained-count source)) (%runtime-reject :invalid-retained-source))
+          (let ((row (1- code)))
+            (multiple-value-bind (base descriptor accepted)
+                (normalize-reference-at-start (%retained-model source) reference
+                  (aref (%retained-starts source) row) (aref (%retained-sizes source) row))
+              (if accepted (values row descriptor :retained base)
+                  (values nil nil :invalid)))))))))
 (defmacro %with-retained-read ((consumer ticket) &body body)
   `(progn
      (%require-retained-consumer ,consumer ,ticket)
@@ -458,10 +515,10 @@ The covering-stop binding below executes only after committed space reclamation.
       (declare (ignore descriptor))
       (if row
           (let* ((source (%retained-source view))
-                 (offset (- (%retained-address row) (%retained-base source)))
+                 (offset (* (%retained-quantum source) (aref (%retained-cells source) row)))
                  (g (%retained-granule source)))
-            (values (%retained-size row) (%retained-kind row) (floor offset g)
-                    (ceiling (+ offset (%retained-span row)) g) status))
+            (values (aref (%retained-sizes source) row) (aref (%retained-kinds source) row) (floor offset g)
+                    (ceiling (+ offset (aref (%retained-spans source) row)) g) status))
           (values nil nil nil nil status))))))
 (defmethod retained-view-map-roots ((consumer retained-nursery-consumer) ticket visitor)
   (%with-retained-read (consumer ticket)
@@ -484,9 +541,9 @@ The covering-stop binding below executes only after committed space reclamation.
   (multiple-value-bind (row descriptor status) (%retained-reference-row view reference)
     (declare (ignore descriptor))
     (unless row (%runtime-reject status))
-    (let* ((source (%retained-source view))
-           (index (/ (- (%retained-address row) (%retained-base source)) (%retained-quantum source))))
-      (values row (aref (%retained-stages (%retained-payload view)) index)))))
+    (unless (< row (%retained-payload-count (%retained-payload view)))
+      (%runtime-reject :invalid-retained-source))
+    (values row (aref (%retained-stages (%retained-payload view)) row))))
 (defmethod retained-view-map-fields ((consumer retained-nursery-consumer) ticket reference visitor)
   (%with-retained-read (consumer ticket)
     (let* ((view (%retained-consumer-view consumer)) (reader (%retained-consumer-reader consumer))
@@ -577,7 +634,7 @@ Keep each method's exact static-class opt-in separate from this authority test."
                (multiple-value-bind (bound free maximum) (object-staging-capacity (%retained-model source))
                  (unless (and (typep bound 'fixnum) (typep free 'fixnum) (typep maximum 'fixnum)
                               (<= (%retained-count source) free)
-                              (loop for row across (%retained-rows source) always (<= (%retained-size row) maximum)))
+                              (loop for row below (%retained-count source) always (<= (aref (%retained-sizes source) row) maximum)))
                    (setf (%retained-state view) :empty completed t)
                    (return-from %prepare-plan-reclamation (values :failed :capacity-exhausted))))
                (multiple-value-bind (status reason) (call-next-method)

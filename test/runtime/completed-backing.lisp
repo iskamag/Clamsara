@@ -411,7 +411,11 @@
       (multiple-value-bind (consumer ticket) (acquire-retained-nursery-consumer view cut)
         (let ((receipts
                 (map 'vector #'sb-ext:make-weak-pointer
-                     (list (clamsara::%retained-rows (clamsara::%retained-source view))
+                     (list (clamsara::%retained-starts (clamsara::%retained-source view))
+                           (clamsara::%retained-kinds (clamsara::%retained-source view))
+                           (clamsara::%retained-cells (clamsara::%retained-source view))
+                           (clamsara::%retained-sizes (clamsara::%retained-source view))
+                           (clamsara::%retained-spans (clamsara::%retained-source view))
                            (clamsara::%retained-index (clamsara::%retained-source view))
                            (clamsara::%retained-root-values (clamsara::%retained-roots view))
                            (clamsara::fixed-staging-buffer-bytes

@@ -49,10 +49,44 @@
                               (logior roots (targets matrix live representatives unknown))
                               representatives))))))
 
+(defun bitvector-query (matrix roots representatives unknown active next passes n)
+  ;; Test construction mirrors the ownership boundary, not the algorithm.
+  ;; Production owns and reuses these headers and planes across all queries.
+  (let ((rows (make-array n)) (views (make-array 4)))
+    (dotimes (row n)
+      (setf (aref rows row) (make-array n :element-type 'bit :displaced-to matrix
+                                        :displaced-index-offset (* row n))))
+    (loop for handle in (list roots unknown active next) for i from 0 do
+      (setf (aref views i) (if (= (length handle) n) handle
+                              (make-array n :element-type 'bit :displaced-to handle))))
+    (clamsara::%peel-bitvector-granules matrix roots representatives unknown active next
+      rows views (bits n 0) (bits n 0) (bits n 0) passes n)))
+
+(defstruct comparison-workspace matrix roots unknown active next rows views group-mask row-work changed)
+(defvar *comparison-workspaces* (make-hash-table))
+(defun comparison-workspace (n)
+  ;; Exhaustive queries reuse a real cold binding. Creating displaced headers
+  ;; and scratch for every graph is not the production ownership protocol.
+  (or (gethash n *comparison-workspaces*)
+      (let* ((matrix (bits (* n n) 0)) (roots (bits n 0)) (unknown (bits n 0))
+             (active (bits n 0)) (next (bits n 0)) (rows (make-array n)))
+        (dotimes (row n)
+          (setf (aref rows row) (make-array n :element-type 'bit :displaced-to matrix
+                                            :displaced-index-offset (* row n))))
+        (setf (gethash n *comparison-workspaces*)
+              (make-comparison-workspace :matrix matrix :roots roots :unknown unknown
+                :active active :next next :rows rows :views (vector roots unknown active next)
+                :group-mask (bits n 0) :row-work (bits n 0) :changed (bits n 0))))))
+(defun install-test-bits (destination value)
+  (dotimes (i (length destination))
+    (setf (sbit destination i) (if (logbitp i value) 1 0))) destination)
+
 (defun compare-query (matrix roots representatives unknown passes)
-  (let* ((n (length representatives)) (input (bits (* n n) matrix))
-         (root-bits (bits n roots)) (unknown-bits (bits n unknown))
-         (active (bits n 0)) (next (bits n 0))
+  (let* ((n (length representatives)) (workspace (comparison-workspace n))
+         (input (install-test-bits (comparison-workspace-matrix workspace) matrix))
+         (root-bits (install-test-bits (comparison-workspace-roots workspace) roots))
+         (unknown-bits (install-test-bits (comparison-workspace-unknown workspace) unknown))
+         (active (comparison-workspace-active workspace)) (next (comparison-workspace-next workspace))
          (expected (peeling-oracle matrix roots representatives unknown passes)))
     (multiple-value-bind (actual performed converged visited reason)
         (clamsara::%peel-retained-granules input root-bits representatives unknown-bits active next passes)
@@ -67,6 +101,17 @@
         (check (= reachable (logand reachable expected)) "Peeling dropped a rooted component"))
       (check (and (= matrix (mask input)) (= roots (mask root-bits))
                   (= unknown (mask unknown-bits))) "Input mutation")
+      (multiple-value-bind (fast fast-performed fast-converged fast-visited fast-reason)
+          (clamsara::%peel-bitvector-granules input root-bits representatives unknown-bits active next
+            (comparison-workspace-rows workspace) (comparison-workspace-views workspace)
+            (comparison-workspace-group-mask workspace) (comparison-workspace-row-work workspace)
+            (comparison-workspace-changed workspace) passes n)
+        (check (and (eq fast active) (eql fast-reason reason) (= (mask active) expected)
+                    (= fast-performed performed) (eql fast-converged converged)
+                    (= fast-visited visited))
+               "Bitvector query differs from independent oracle/reference n=~D passes=~D" n passes)
+        (check (and (= matrix (mask input)) (= roots (mask root-bits))
+                    (= unknown (mask unknown-bits))) "Bitvector input mutation"))
       expected)))
 
 (defun directed-histories ()
@@ -107,7 +152,14 @@
                        (clamsara::%peel-retained-granules m r p u a b passes))
                  (check (and (null result) (zerop performed) (null converged) (zerop visited)
                              (eq actual reason) (equalp a a-before) (equalp b b-before))
-                        "Refusal changed scratch or reason: ~S/~S" reason actual)))))
+                        "Refusal changed scratch or reason: ~S/~S" reason actual))
+               (multiple-value-bind (result performed converged visited actual)
+                   (if nodes-p
+                       (clamsara::%peel-bitvector-granules m r p u a b nil nil nil nil nil passes nodes)
+                       (clamsara::%peel-bitvector-granules m r p u a b nil nil nil nil nil passes))
+                 (check (and (null result) (zerop performed) (null converged) (zerop visited)
+                             (eq actual reason) (equalp a a-before) (equalp b b-before))
+                        "Bitvector refusal changed scratch or reason: ~S/~S" reason actual)))))
       (refused :invalid-representation :m #())
       (refused :invalid-domain :r #*)
       (refused :capacity-mismatch :m #*)
@@ -151,7 +203,7 @@
               (u-before (copy-seq unknown)) (p-before (copy-seq reps))
               (a-before (copy-seq active)) (b-before (copy-seq next)))
           (multiple-value-bind (result performed converged visited reason)
-              (clamsara::%peel-retained-granules matrix roots reps unknown active next 5 n)
+              (bitvector-query matrix roots reps unknown active next 5 n)
             (check (and (eq result active) (null reason) (= performed 2) converged
                         (= visited (* n n)) (zerop (logand (mask active) (1- (ash 1 n)))))
                    "Oversized resource prefix changed the query"))
@@ -165,7 +217,7 @@
         (setf (sbit roots 0) 1)
         (loop for i below (1- n) do (setf (sbit matrix (+ (* i n) (1+ i))) 1))
         (multiple-value-bind (result performed converged visited reason)
-            (clamsara::%peel-retained-granules matrix roots reps unknown active next 5 n)
+            (bitvector-query matrix roots reps unknown active next 5 n)
           (declare (ignore performed visited))
           (check (and (eq result active) (null reason) converged
                       (= (1- (ash 1 n)) (logand (mask active) (1- (ash 1 n)))))
@@ -204,10 +256,11 @@
       (compare-query matrix 0 reps 0 (1+ n)))))
 
 (defun run-peel-tests ()
+  (let ((*comparison-workspaces* (make-hash-table)))
   (directed-histories) (refusal-histories) (prefix-storage-histories) (scaling-histories)
   (format t "~&CLAIMORE-PEEL ~D exhaustive queries plus directed/refusal/scaling histories passed~%"
           (exhaustive-histories))
-  t)
+  t))
 
 (defun run-c-reference-fixture (path)
   "Replay (N PASS ROOTMASK OUTPUTMASK ROWS) tuples emitted by exact C code.

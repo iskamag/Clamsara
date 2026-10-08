@@ -27,11 +27,68 @@ authorize reopening allocation. A space invocation visits its fixed owner set.")
   (when (> extent +claimore-maximum-nursery-bytes+)
     (%runtime-reject :nursery-extent-too-large)))
 
+(defclass nursery-bitvector-query (component)
+  ((nodes :initarg :nodes :type (unsigned-byte 32) :reader %nbq-nodes)
+   (ids :initform (vector (gensym "PEEL-MASK-") (gensym "PEEL-ROW-")
+                         (gensym "PEEL-CHANGE-")) :reader %nbq-ids)
+   (buffers :initform (make-array 3 :initial-element nil) :reader %nbq-buffers)
+   (rows :initarg :rows :reader %nbq-rows)
+   (views :initform (make-array 4 :initial-element nil) :reader %nbq-views)))
+
+(defmethod component-resources ((query nursery-bitvector-query))
+  (loop for id across (%nbq-ids query) collect
+    (make-resource-contribution query id :packed-bit-vector
+      :minimum-physical-bytes (+ 16 (ceiling (%nbq-nodes query) 8))
+      :logical-entry-bound (%nbq-nodes query) :auxiliary-bytes 0
+      :allocation-context :construction-only :exhaustion-action :reject-before-publication)))
+(defmethod initialize-component ((query nursery-bitvector-query) construction)
+  (dotimes (i 3)
+    (multiple-value-bind (handle present bytes entries auxiliary)
+        (construction-resource construction (aref (%nbq-ids query) i))
+      (declare (ignore auxiliary))
+      (unless (and present (typep handle 'simple-bit-vector)
+                   (>= entries (%nbq-nodes query)) (>= (length handle) (%nbq-nodes query))
+                   (>= bytes (+ 16 (ceiling (%nbq-nodes query) 8))))
+        (%runtime-reject :resource-capacity-mismatch))
+      (setf (aref (%nbq-buffers query) i)
+            (if (= (length handle) (%nbq-nodes query)) handle
+                (make-array (%nbq-nodes query) :element-type 'bit :displaced-to handle)))))
+  (values))
+(defmethod map-construction-auxiliary-storage ((query nursery-bitvector-query) function)
+  (call-next-method)
+  (funcall function (%nbq-ids query)) (funcall function (%nbq-buffers query))
+  (funcall function (%nbq-rows query)) (funcall function (%nbq-views query))
+  ;; Resource backings already have owners. Charge every displaced header,
+  ;; including provider-prefix scratch views, without charging their data twice.
+  (dolist (vector (list (%nbq-buffers query) (%nbq-rows query) (%nbq-views query)))
+    (loop for view across vector when (and view (array-displacement view))
+          do (funcall function view)))
+  (values))
+(defmethod deactivate-component ((query nursery-bitvector-query) construction)
+  (declare (ignore construction))
+  (fill (%nbq-buffers query) nil) (fill (%nbq-rows query) nil) (fill (%nbq-views query) nil)
+  (values))
+
+(defun %bind-nursery-bitvector-query (query planes)
+  ;; Construction only. Native BIT operations see N-bit rows, even when a
+  ;; provider has supplied larger handles. There is no second relation matrix.
+  (let ((n (%nbq-nodes query)))
+    (dotimes (row n)
+      (setf (aref (%nbq-rows query) row)
+            (make-array n :element-type 'bit :displaced-to (aref planes 0)
+                          :displaced-index-offset (* row n))))
+    (loop for plane in '(3 2 5 6) for i from 0 for handle = (aref planes plane) do
+      (setf (aref (%nbq-views query) i)
+            (if (= (length handle) n) handle
+                (make-array n :element-type 'bit :displaced-to handle)))))
+  (values))
+
 (defclass nursery-relations (nursery-metadata-owner traversal-visitor)
   ((extent :initarg :extent :type (unsigned-byte 32) :reader %nr-extent)
    (granule :initarg :granule :type fixnum :reader %nr-granule)
    (nodes :initarg :nodes :type (unsigned-byte 32) :reader %nr-nodes)
    (quantum :initarg :quantum :type (unsigned-byte 32) :reader %nr-quantum)
+   (query :initarg :query :reader %nr-query)
    ;; Seven separately acquired simple bit planes: relation, dirty, unknown,
    ;; root scratch, conservative external-strong pins, active and next scratch.
    (ids :initform (map 'vector (lambda (i) (declare (ignore i)) (gensym "NURSERY-"))
@@ -90,7 +147,9 @@ authorize reopening allocation. A space invocation visits its fixed owner set.")
                  (<= n (floor (- most-positive-fixnum 16) 32)))
       (%runtime-reject :arithmetic-overflow))
     (let ((facts (make-instance 'nursery-relations :extent extent :nodes n :granule granule-size
-                                :quantum packing-quantum)))
+                                :quantum packing-quantum
+                                :query (make-instance 'nursery-bitvector-query :nodes n
+                                         :rows (make-array n :initial-element nil)))))
       (setf (%nr-rule facts) (make-instance 'nursery-relation-rule :facts facts)
             (%nr-rules facts) (list (%nr-rule facts))) facts)))
 
@@ -126,6 +185,8 @@ no line layout or additional matrix is imposed on the common metadata class."
 
 (defmethod component-dependencies ((space claimore-nursery-space))
   (append (call-next-method) (coerce (%nursery-metadata-owners space) 'list)))
+(defmethod component-dependencies ((facts nursery-relations))
+  (cons (%nr-query facts) (call-next-method)))
 (defmethod map-construction-auxiliary-storage ((space claimore-nursery-space) function)
   (call-next-method) (funcall function (%nursery-metadata-owners space)) (values))
 (defmethod component-barrier-contributions ((facts nursery-relations)) (%nr-rules facts))
@@ -194,7 +255,8 @@ no line layout or additional matrix is imposed on the common metadata class."
           (cond ((< i 7) (setf (aref (%nr-planes facts) i) handle))
                 ((= i 7) (setf (%nr-indices facts) handle))
                 (t (setf (%nr-representatives facts) handle))))))
-    (dotimes (i n) (setf (aref (%nr-indices facts) i) i (aref (%nr-representatives facts) i) i)))
+    (dotimes (i n) (setf (aref (%nr-indices facts) i) i (aref (%nr-representatives facts) i) i))
+    (%bind-nursery-bitvector-query (%nr-query facts) (%nr-planes facts)))
   (values))
 (defmethod validate-component ((facts nursery-relations) configuration)
   (unless (and (%nr-space facts) (eq configuration (%space-configuration (%nr-space facts)))
@@ -412,5 +474,8 @@ Result scratch cannot survive another query or facts mutation."
       (setf (sbit (aref planes 3) row)
             (logior (sbit root-pins row) (if observed-external-p (sbit (aref planes 4) row) 0))
             (aref (%nr-representatives facts) row) (%nr-find indices row)))
-    (%peel-retained-granules (aref planes 0) (aref planes 3) (%nr-representatives facts)
-                           (aref planes 2) (aref planes 5) (aref planes 6) pass-limit n)))
+    (let* ((query (%nr-query facts)) (buffers (%nbq-buffers query)))
+      (%peel-bitvector-granules (aref planes 0) (aref planes 3) (%nr-representatives facts)
+                               (aref planes 2) (aref planes 5) (aref planes 6)
+                               (%nbq-rows query) (%nbq-views query)
+                               (aref buffers 0) (aref buffers 1) (aref buffers 2) pass-limit n))))

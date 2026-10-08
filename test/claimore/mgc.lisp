@@ -36,7 +36,7 @@
                      (clamsara.word-model::address-cell model address)) *initial-value*)))) reference))
 (defmethod call-with-reference-location :around ((model t) handle function)
   (if *stale-reads* :stale (call-next-method)))
-(defmethod with-root-snapshot :around ((roots t) coverage function)
+(defmethod with-root-snapshot :around ((roots t) coverage (function clamsara::nursery-mgc-query))
   (multiple-value-prog1 (call-next-method)
     (when *root-exit* (throw 'mgc-root-exit :original-root-exit))))
 (defvar *size-fault-space* nil)

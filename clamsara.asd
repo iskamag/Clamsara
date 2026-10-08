@@ -489,6 +489,7 @@
                              (asdf:test-op :clamsara/claimore/incoming-indexed/test)
                              (asdf:test-op :clamsara/claimore/rebuild/test)
                              (asdf:test-op :clamsara/claimore/mgc/test)
+                             (asdf:test-op :clamsara/claimore/conditionals/test)
                              (asdf:test-op :clamsara/claimore/ovc/test)
                              (asdf:test-op :clamsara/claimore/typed-ovc/test)
                              (asdf:test-op :clamsara/claimore/publication/test)

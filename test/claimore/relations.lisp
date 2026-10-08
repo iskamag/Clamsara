@@ -7,6 +7,10 @@
 (defstruct rig configuration plan space outside facts model ca cb roots provider token incoming)
 (defvar *observer* nil)
 (defvar *retained-rigs* nil)
+(defgeneric test-finalizer-registry (incoming roots))
+(defmethod test-finalizer-registry ((incoming t) roots)
+  (declare (ignore incoming))
+  (make-sequential-finalizer-registry :capacity 8 :root-client roots))
 (defmethod clamsara::%prepare-allocation-metadata :after
     ((space clamsara::claimore-nursery-space) context address charged)
   (when *observer* (funcall *observer* :prepare space context address charged)))
@@ -51,12 +55,12 @@
                          (t (make-marksweep-space :name :outside :object-start-map map
                            :marks (make-epoch-marks :domain domain) :extent extent
                            :packing-quantum q :descriptor-capacity 32))))))
-         (registry (make-sequential-finalizer-registry :capacity 8 :root-client roots))
          (incoming (progn
                      (when copying-outside-p
                        (clamsara::%set-copying-pair (second spaces) (third spaces))
                        (clamsara::%set-copying-pair (third spaces) (second spaces)))
                      (when incoming-factory (funcall incoming-factory (first spaces)))))
+         (registry (test-finalizer-registry incoming roots))
          (plan (if plan-factory
                    (funcall plan-factory (first spaces) incoming spaces roots coordinator registry q)
                    (clamsara::%make-space-plan 'clamsara::sequential-runtime-plan :marksweep

@@ -103,16 +103,21 @@ Optional OVC and explicit checkpoint requests retain their precise protocols."
       ;; Reset selected granules only, including when a Q-aligned empty cell
       ;; crosses into an adjacent retained granule. Complete allocation-span
       ;; unions ensure no live allocation is disconnected by this reset.
-      (dotimes (row n)
-        (when (zerop (sbit mask row))
+      (loop for row = (position 0 mask :end n)
+            then (position 0 mask :start (1+ row) :end n)
+            while row do
           (unless (zerop (aref indices (+ (* 3 n) row))) (%runtime-reject :fatal-invariant))
           (fill (aref (%nr-planes facts) 0) 0 :start (* row n) :end (* (1+ row) n))
           (loop for plane from 1 to 4 do (setf (sbit (aref (%nr-planes facts) plane) row) 0))
           (setf (aref indices row) row (aref indices (+ n row)) 0
-                (aref indices (+ (* 2 n) row)) 0 (aref indices (+ (* 3 n) row)) 0)))))
+                (aref indices (+ (* 2 n) row)) 0 (aref indices (+ (* 3 n) row)) 0))))
   (values))
 
 (defmethod %prepare-cycle-spaces ((plan claimore-no-scan-plan) cycle)
+  ;; Precise OVC also writes maintained roots. An unresolved producer must
+  ;; refuse before marks, installs or root correction can begin.
+  (unless (eq (slot-value (%plan-nursery-root-input plan) 'phase) :idle)
+    (return-from %prepare-cycle-spaces (values :failed :nursery-root-input-busy)))
   (unless (eq (%cycle-algorithm cycle) :mgc) (return-from %prepare-cycle-spaces (call-next-method)))
   ;; No mark-map retirement or object walk is needed for descending MGC.
   (values :complete nil))

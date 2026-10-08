@@ -45,9 +45,22 @@
   owner identity generation provider (active-p nil) (position 0)
   (entry-head -1) (entry-count 0) (borrowers 0 :type fixnum))
 (defstruct (simulator-root-entry (:constructor %make-root-entry))
-  token location (next -1) (seen 0) (active-p nil)
+  token location (next -1) (seen 0 :type fixnum) (active-p nil)
   (nursery-target-code 0 :type (unsigned-byte 32))
   (ordinal -1 :type fixnum :read-only t))
+
+(defmacro %with-root-entry-producer-ack ((entry) &body body)
+  (let ((owner (gensym "ENTRY")))
+    `(let ((,owner ,entry))
+       ;; Outside a snapshot SEEN owns this full hook invocation: -1 entered,
+       ;; -2 authored primary completed. Neither marker is a full-GF ACK.
+       (setf (simulator-root-entry-seen ,owner) -1)
+       (unwind-protect
+            (progn
+              (multiple-value-call #'%root-entry-producer-ack (progn ,@body))
+              (unless (eql -2 (simulator-root-entry-seen ,owner))
+                (host-reject :root-service-invariant)))
+         (setf (simulator-root-entry-seen ,owner) 0)))))
 (defstruct (simulator-coverage (:constructor %make-simulator-coverage))
   coordinator token roots (root-generation 0) (protected-p nil)
   (correction-failed-p nil) (borrowers 0) terminal-result)
@@ -78,6 +91,13 @@
    (admission-closed-p :initform nil :accessor simulator-root-admission-closed-p)
    (snapshot :initform (%make-root-snapshot) :reader simulator-client-snapshot)
    (pass :initform 0 :accessor simulator-root-pass)))
+
+(defmethod %root-entry-initializing ((client simulator-root-client) entry provider location)
+  (declare (ignore client provider location))
+  (setf (simulator-root-entry-seen entry) -2) (values))
+(defmethod %root-entry-retiring ((client simulator-root-client) entry)
+  (declare (ignore client))
+  (setf (simulator-root-entry-seen entry) -2) (values))
 
 (defun make-simulator-root-client
     (&key (provider-capacity 64)
@@ -174,7 +194,9 @@
         ;; observer exit. Unpublished registration rollback has no nursery
         ;; removal hook; its failed input retains conservative private facts.
         (when token
-          (multiple-value-call #'%root-entry-producer-ack (%root-entry-retiring client entry)))
+          ;; Snapshot exclusion makes the existing SEEN scratch available for
+          ;; this invocation. A zero tuple cannot certify a skipped primary.
+          (%with-root-entry-producer-ack (entry) (%root-entry-retiring client entry)))
         (when (and remove-directory-p location) (remhash location directory))
         (setf (simulator-root-entry-token entry) nil
               (simulator-root-entry-location entry) nil
@@ -214,7 +236,7 @@
                     (entry (aref entries entry-index))
                     (next-free (simulator-root-entry-next entry))
                     (location (aref scratch index)))
-               (multiple-value-call #'%root-entry-producer-ack
+               (%with-root-entry-producer-ack (entry)
                  (%root-entry-initializing client entry provider location))
                (setf (simulator-root-free-entry-head client) next-free)
                (decf (simulator-root-free-entry-count client))
@@ -328,6 +350,13 @@
     (host-reject :root-registration-busy))
   (when (= most-positive-fixnum (simulator-root-generation client))
     (host-reject :root-generation-exhausted))
+  ;; A recursive whole unregister qualifier may retire first, but entry-hook
+  ;; reentry cannot consume a chain its outer physical owner still traverses.
+  (when (and (plusp (simulator-provider-token-entry-count token))
+             (minusp (simulator-root-entry-seen
+                      (aref (simulator-root-entry-reserve client)
+                            (simulator-provider-token-entry-head token)))))
+    (host-reject :root-generation-protected))
   (%release-root-entry-chain
    client (simulator-provider-token-entry-head token)
    (simulator-provider-token-entry-count token) t token)

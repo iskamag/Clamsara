@@ -21,6 +21,10 @@
   (declare (ignore space source))
   (when (eq kind :strong) (clamsara::%mgc-pin query (load-reference (clamsara::%mgc-model query) location))))
 (defclass conditional-owner (nursery-conditional-directory) ())
+(defmethod r::test-finalizer-registry ((incoming conditional-owner) roots)
+  (change-class (make-nursery-finalizer-registry :owner incoming :capacity 8
+                  :registration-capacity *finalizer-registration-capacity* :root-client roots)
+                'conditional-registry))
 (defclass nonclearing-host (clamsara::host-object-model) ())
 (defclass nonclearing-word (clamsara.word-model:word-object-model) ())
 (defmethod make-ephemeron-description :around ((model nonclearing-host) id cp ck cv)
@@ -68,9 +72,8 @@
           (return-from clamsara::%establish-plan-liveness (values :failed failure)))))
     (values :complete nil)))
 (defvar *active-rig* nil)
-(defun factory (nursery incoming spaces roots coordinator old-registry q)
-  (declare (ignore old-registry))
-  (setf *registry* (change-class (make-nursery-finalizer-registry :owner incoming :capacity 8 :registration-capacity *finalizer-registration-capacity* :root-client roots) 'conditional-registry))
+(defun factory (nursery incoming spaces roots coordinator registry q)
+  (setf *registry* registry)
   (let ((plan (change-class (make-claimore-comparison-plan :nursery nursery :incoming incoming
                 :spaces spaces :ovc-root-capacity (when *ovc-fixture* 1024) :root-client roots :coordinator coordinator :registry *registry*
                 :diagnostics (make-simulator-diagnostics) :trace-capacity 64 :conditional-capacity 64

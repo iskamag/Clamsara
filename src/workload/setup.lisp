@@ -53,6 +53,8 @@ and the host model's opaque variable-size generic, single-float and integer
 array kinds, plus scan-zero bignums with immediate sign/limb words. Variable
 sizes use opaque rules and indexed layouts, never a slot vector proportional to
 element count. STACK-SIZE is the explicit cold Maclina VM stack capacity.
+Staged consumers supply their own construction-owned fixed scratch; the model
+retains eight stage descriptors without reserving private payload copies.
 
 Supply a fresh MAKE-WORKLOAD-RUNTIME-RECEIVER to retain ownership across unknown
 Maclina installation exits. Before setup executes, that exact record holds the
@@ -126,6 +128,7 @@ does not promise recovery of an earlier unknown construction/registration exit."
                  :variant-capacity 0
                  :max-object-bytes max-object-bytes
                  :location-capacity 32 :handle-capacity 2048
+                 :external-staging-only-p t
                  :stage-capacity 8 :kind-capacity 16 :slot-capacity 8))
          (cons-kind
            (make-object-kind-description

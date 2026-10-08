@@ -214,10 +214,9 @@
            (assert (every #'eq services (provider-objects provider)))
            (close-workload-runtime other))))
       (assert (equal (owner-roles owner) (live-roles owner))))
-    (if (member kind '(:unregister :installation))
-        ;; The existing public unregister operation rejects an inactive token.
-        ;; Its primary effect followed by outer unknown exit has no full ACK.
-        ;; Preserve that token/backing; do not manufacture retry admission.
+    (if (eq kind :installation)
+        ;; REMOVE-METHOD's unknown full invocation remains unresolved here.
+        ;; No inactive method is used to manufacture an installation ACK.
         (progn
           (assert (clamsara::workload-runtime-root-token (owner-runtime owner)))
           (assert (handler-case (progn (close-workload-runtime (owner-runtime owner)) nil)
@@ -229,7 +228,7 @@
           (assert (null (live-roles owner)))
           (assert (null (workload-runtime-configuration (owner-runtime owner))))))
     (format t "~&PROVIDER-RETIREMENT ~S/~S/~S/~S original ownership retained; ~A~%"
-            kind qualifier mode result-count (if (member kind '(:unregister :installation)) :unresolved :retry-ack))
+            kind qualifier mode result-count (if (eq kind :installation) :unresolved :retry-ack))
     t))
 
 (defun reentry-history (kind)
@@ -314,8 +313,12 @@
   (dolist (count '(0 1 3)) (qualified-history :provider :around :error count))
   (dolist (mode '(:error :throw))
     (qualified-history :installation :after mode)
-    (qualified-history :unregister :after mode))
+    (dolist (qualifier '(:before :after :around))
+      (qualified-history :unregister qualifier mode)))
+  ;; The primary may already be retired; extra normal return values still
+  ;; retain the exact token/backing until a later whole zero-value ACK.
+  (dolist (count '(1 3)) (qualified-history :unregister :around :error count))
   (dolist (kind '(:provider :installation :unregister)) (reentry-history kind))
   (rebind-history)
-  (format t "~&PROVIDER-RETIREMENT 20 actual retained-identity/alias/qualifier/reentry histories PASS~%")
+  (format t "~&PROVIDER-RETIREMENT 26 actual retained-identity/alias/qualifier/reentry histories PASS~%")
   t)

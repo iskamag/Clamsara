@@ -351,13 +351,16 @@
   :version "0.1.0"
   :depends-on (:clamsara/host-base)
   :serial t
-  :components ((:file "test/host/roots") (:file "test/host/coordination"))
+  :components ((:file "test/host/roots") (:file "test/host/coordination")
+               (:file "test/host/root-unregister"))
   :perform (asdf:test-op (operation component)
              (declare (ignore operation component))
              (unless (and (uiop:symbol-call :clamsara.host.test
                                            :run-v14-root-host-contracts)
                           (uiop:symbol-call :clamsara.host.coordination.test
-                                           :run-v14-coordination-host-contracts))
+                                           :run-v14-coordination-host-contracts)
+                          (uiop:symbol-call :clamsara.host.unregister.test
+                                           :run-root-unregister-tests))
                (error "Host contracts failed"))))
 
 (asdf:defsystem :clamsara/acceptance/test
@@ -1060,13 +1063,16 @@
   :depends-on (:clamsara/quality/support)
   :serial t
   :components ((:file "test/quality/finalizers")
-               (:file "test/quality/finalizer-index"))
+               (:file "test/quality/finalizer-index")
+               (:file "test/quality/root-unregister"))
   :perform (asdf:test-op (operation component)
              (declare (ignore operation component))
              (unless (and (uiop:symbol-call :clamsara.quality.finalizers
                                            :run-finalizer-registration-tests)
                           (uiop:symbol-call :clamsara.quality.finalizer-index
-                                           :run-finalizer-index-tests))
+                                           :run-finalizer-index-tests)
+                          (uiop:symbol-call :clamsara.quality.root-unregister.test
+                                           :run-finalizer-unregister-tests))
                (error "Finalizer registration tests failed"))))
 
 (asdf:defsystem :clamsara/quality/finalizer-drain/test

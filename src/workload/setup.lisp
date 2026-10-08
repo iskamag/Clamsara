@@ -506,7 +506,7 @@ and retry. The discharge collection may move live objects on rejection."
       (when (and vm (boundp 'maclina.vm-cross::*vm*) (eq vm maclina.vm-cross::*vm*))
         (makunbound 'maclina.vm-cross::*vm*))
       (when (workload-runtime-root-token runtime)
-        (unregister-root-provider
+        (%unregister-root-provider-with-ack
          (workload-runtime-roots runtime)
          (workload-runtime-root-token runtime))
         ;; The complete unregister invocation acknowledged. A later provider

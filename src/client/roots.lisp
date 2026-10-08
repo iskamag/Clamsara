@@ -11,6 +11,16 @@
 (defgeneric provider-root-load (location))
 (defgeneric provider-root-store (location reference))
 (defgeneric unregister-root-provider (root-client provider-token))
+;;; Consumers retire their custody only after the entire generic invocation
+;;; returns its exact zero-value acknowledgement, including every qualifier.
+(defun %unregister-root-provider-with-ack (root-client provider-token)
+  (multiple-value-call
+      (lambda (&optional (unexpected nil supplied-p) &rest extra)
+        (declare (ignore unexpected extra))
+        (when supplied-p
+          (error "UNREGISTER-ROOT-PROVIDER must return no values"))
+        (values))
+    (unregister-root-provider root-client provider-token)))
 (defgeneric with-root-snapshot (root-client coverage function))
 (defgeneric map-root-locations (snapshot function))
 (defgeneric load-root (root-client location))

@@ -195,8 +195,8 @@ by registration. Exhaustion rejects before publishing a record."
   (declare (ignore context))
   (unless (%finalizer-registry-drained-p registry) (%runtime-reject :finalizers-still-pending))
   (when (%registry-provider-token registry)
-    (unregister-root-provider (%registry-root-client registry)
-                              (%registry-provider-token registry))
+    (%unregister-root-provider-with-ack (%registry-root-client registry)
+                                       (%registry-provider-token registry))
     (setf (%registry-provider-token registry) nil))
   (setf (%registry-registrations registry) nil (%registry-referents registry) nil
         (%registry-supports registry) nil (%registry-callbacks registry) nil

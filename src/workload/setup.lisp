@@ -334,6 +334,81 @@ Raw aliases are neither cleared nor guessed released."))
           (slot-value provider 'native-cells) nil)
     (values :complete nil)))
 
+(defun %workload-runtime-services-retired-p (runtime)
+  (not (or (workload-runtime-roots runtime)
+           (workload-runtime-clients runtime)
+           (workload-runtime-plan runtime)
+           (workload-runtime-coordinator runtime)
+           (workload-runtime-address-space runtime)
+           (workload-runtime-from-space runtime)
+           (workload-runtime-to-space runtime))))
+
+(defgeneric retire-workload-runtime-services (runtime configuration)
+  (:documentation "Cold detachment of this completed runtime's service links.
+CONFIGURATION remains exact original custody until the whole invocation returns
+:COMPLETE NIL. Raw service aliases, independently held configurations and the
+original unbound object-model offer are unaffected."))
+
+(defun %workload-runtime-service-custody-p
+    (runtime clients plan roots coordinator address-space spaces)
+  (let ((from (workload-runtime-from-space runtime))
+        (to (workload-runtime-to-space runtime)))
+    ;; NIL is a possible partial-detach result, never an acknowledgement.
+    ;; Every still-present authored link must have this actual CFG as custody.
+    (and (or (null (workload-runtime-clients runtime))
+             (eq clients (workload-runtime-clients runtime)))
+         (or (null (workload-runtime-plan runtime))
+             (eq plan (workload-runtime-plan runtime)))
+         (or (null (workload-runtime-roots runtime))
+             (eq roots (workload-runtime-roots runtime)))
+         (or (null (workload-runtime-coordinator runtime))
+             (eq coordinator (workload-runtime-coordinator runtime)))
+         (or (null (workload-runtime-address-space runtime))
+             (eq address-space (workload-runtime-address-space runtime)))
+         (or (null from) (member from spaces :test #'eq))
+         (or (null to) (member to spaces :test #'eq)))))
+
+(defmethod retire-workload-runtime-services ((runtime workload-runtime) configuration)
+  (let* ((provider (workload-runtime-root-provider runtime))
+         (receipt (workload-provider-retirement provider))
+         (clients (%configuration-clients configuration))
+         (plan (%configuration-plan configuration))
+         (roots (construction-root-client clients))
+         (coordinator (construction-stop-coordinator clients))
+         (address-space (construction-address-space-client clients))
+         (spaces (when (or (workload-runtime-from-space runtime)
+                           (workload-runtime-to-space runtime))
+                   (%plan-spaces plan)))
+         (state (%configuration-state configuration))
+         (owner-runtime (provider-retirement-runtime receipt))
+         (active-p (provider-retirement-active-p receipt))
+         (provider-retired-p (%workload-provider-retired-p provider))
+         (custody-empty-p (not (some #'identity (provider-retirement-backing receipt)))))
+    ;; Finish every MOP owner/provider projection before the final current
+    ;; primitive-field comparison. A query qualifier can reenter and replace
+    ;; a public runtime service link; no later query may hide that replacement.
+    (unless (and (eq configuration (workload-runtime-configuration runtime))
+                 (eq provider (workload-runtime-root-provider runtime))
+                 (eq :complete state)
+                 (eq runtime owner-runtime) active-p
+                 (null (workload-runtime-root-token runtime))
+                 provider-retired-p custody-empty-p
+                 (%workload-runtime-service-custody-p
+                  runtime clients plan roots coordinator address-space spaces))
+      (error 'workload-error :operation 'retire-workload-runtime-services
+             :reason :workload-runtime-still-owned))
+    ;; The exact retained CFG already owns its plan/client service graph.
+    ;; Detach authored runtime links only: never clear another owner's fields,
+    ;; reservations, registrations, historical coverage or backing.
+    (setf (workload-runtime-roots runtime) nil
+          (workload-runtime-clients runtime) nil
+          (workload-runtime-plan runtime) nil
+          (workload-runtime-coordinator runtime) nil
+          (workload-runtime-address-space runtime) nil
+          (workload-runtime-from-space runtime) nil
+          (workload-runtime-to-space runtime) nil)
+    (values :complete nil)))
+
 (defun close-workload-runtime (runtime)
   "Collect discharged payload and retire this exact runtime's owned services.
 Unknown exits preserve the owner; qualified provider retirement is retryable.
@@ -450,6 +525,16 @@ and retry. The discharge collection may move live objects on rejection."
       ;; numeric capacity diagnostics remain inspectable.
       (loop for cell on (provider-retirement-backing (workload-provider-retirement provider))
             do (setf (car cell) nil))
+      (multiple-value-call
+          (lambda (&optional (status nil status-p) (reason nil reason-p) &rest extra)
+            (unless (and status-p reason-p (null extra)
+                         (eq status :complete) (null reason)
+                         (%workload-runtime-services-retired-p runtime))
+              (error 'workload-error :operation 'close-workload-runtime
+                     :reason (list :runtime-service-retirement status reason))))
+        (retire-workload-runtime-services runtime configuration))
+      ;; The exact configuration stays custody through full qualified service
+      ;; retirement, including a primary detach followed by ERROR/THROW.
       (setf (workload-runtime-environment runtime) nil
             (workload-runtime-context runtime) nil
             (workload-runtime-configuration runtime) nil

@@ -885,7 +885,9 @@
                (:file "test/workload/rest")
                (:file "test/workload/arguments")
                (:file "test/workload/mapc") (:file "test/workload/mapc-capacity")
-               (:file "test/workload/provider-retirement"))
+               (:file "test/workload/provider-retirement")
+               (:file "test/workload/runtime-retirement"
+                :depends-on ("test/workload/provider-retirement")))
   :perform (asdf:test-op (operation component)
              (declare (ignore operation component))
              (unless (and (uiop:symbol-call :clamsara.workload.adapter.test
@@ -913,7 +915,9 @@
                           (uiop:symbol-call :clamsara.workload.mapc-capacity.test
                                            :run-workload-mapc-capacity-tests)
                           (uiop:symbol-call :clamsara.workload.provider-retirement.test
-                                           :run-provider-retirement-tests))
+                                           :run-provider-retirement-tests)
+                          (uiop:symbol-call :clamsara.workload.runtime-retirement.test
+                                           :run-runtime-retirement-tests))
                (error "Workload adapter tests failed"))))
 
 (asdf:defsystem :clamsara/workload/construction/test

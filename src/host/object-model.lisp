@@ -846,23 +846,11 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
                                          (host-variable-size-rule-element-bytes rule))))))))
     (values bytes alignment count)))
 
-(defun %host-unsigned-plane-type (maximum)
-  `(unsigned-byte ,(max 1 (integer-length maximum))))
-
 (defun %host-make-unsigned-plane (cells maximum)
-  (make-array cells :element-type (%host-unsigned-plane-type maximum)
-                    :initial-element 0))
+  (%make-integer-plane cells 0 maximum))
 
 (defun %host-unsigned-plane-covers-p (plane maximum)
-  ;; Inspect the actual native element domain without constructing type lists
-  ;; on a runtime checkpoint validation path.
-  (let ((type (array-element-type plane)))
-    (and (typep plane '(simple-array * (*)))
-         (or (and (eq type 'bit) (<= maximum 1))
-             (and (consp type) (eq (first type) 'unsigned-byte)
-                  (consp (rest type)) (null (cddr type))
-                  (typep (second type) 'fixnum)
-                  (>= (second type) (max 1 (integer-length maximum))))))))
+  (%integer-plane-covers-p plane 0 maximum))
 
 (defun %host-descriptor-planes-cover-p (model)
   (multiple-value-bind (bytes alignment count)

@@ -58,11 +58,14 @@
    (limit :initarg :limit :reader model-limit)
    (bytes :initarg :bytes :reader bytes)
    (words :initarg :words :reader words)
-   (sizes :initarg :sizes :reader sizes)
+   (sizes :initarg :sizes :type (or null (simple-array * (*))) :reader sizes)
    (object-kinds :initarg :object-kinds :reader object-kinds)
-   (generations :initarg :generations :reader generations)
-   (installed-stage-indices :initarg :installed-stage-indices :reader installed-stage-indices)
-   (installed-stage-generations :initarg :installed-stage-generations :reader installed-stage-generations)
+   (generations :initarg :generations :type (or null (simple-array (unsigned-byte 64) (*))) :reader generations)
+   (installed-stage-indices :initarg :installed-stage-indices
+                            :type (or null (simple-array * (*))) :reader installed-stage-indices)
+   (installed-stage-generations :initarg :installed-stage-generations
+                               :type (or null (simple-array (unsigned-byte 64) (*)))
+                               :reader installed-stage-generations)
    (future-stages :initarg :future-stages :reader future-stages)
    (locations :initarg :locations :reader locations)
    (handles :initarg :handles :reader handles)
@@ -256,11 +259,17 @@ Maximum object-size admission remains MAX-OBJECT-BYTES in either profile."
                    :base base :limit limit
                    :bytes (make-array extent :element-type '(unsigned-byte 8) :initial-element 0)
                    :words (make-array cells :initial-element nil)
-                   :sizes (make-array cells :initial-element 0)
+                   ;; This ABI freezes fixed layouts. The maximum admitted size
+                   ;; comes from that catalogue, not an unrelated offered limit.
+                   :sizes (clamsara::%make-integer-plane cells 0
+                            (loop for kind across snapshots maximize (kind-description-bytes kind)))
                    :object-kinds (make-array cells :initial-element nil)
-                   :generations (make-array cells :initial-element 0)
-                   :installed-stage-indices (make-array cells :initial-element -1)
-                   :installed-stage-generations (make-array cells :initial-element 0)
+                   ;; Keep the complete existing fixnum incarnation domain.
+                   :generations (make-array cells :element-type '(unsigned-byte 64) :initial-element 0)
+                   :installed-stage-indices (clamsara::%make-integer-plane cells -1
+                                               (1- (stage-capacity offer)))
+                   :installed-stage-generations (make-array cells :element-type '(unsigned-byte 64)
+                                                                  :initial-element 0)
                    :future-stages (make-array cells :initial-element nil)
                    :locations (make-array (location-capacity offer))
                    :handles (make-array (handle-capacity offer))

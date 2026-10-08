@@ -23,10 +23,15 @@
   :depends-on (:clamsara/construction/protocol)
   :components ((:file "src/models/staging-buffer")))
 
+(asdf:defsystem :clamsara/integer-storage
+  :description "Cold integer banks sized to their complete admitted value bounds."
+  :depends-on (:clamsara/construction/protocol)
+  :components ((:file "src/models/integer-storage")))
+
 (asdf:defsystem :clamsara/word-model
   :version "0.1.0"
   :description "Independent fixed-word object ABI with construction-owned pools."
-  :depends-on (:clamsara/staging-buffer)
+  :depends-on (:clamsara/staging-buffer :clamsara/integer-storage)
   :serial t
   :components ((:file "src/models/word-model")
                (:file "src/models/word-relocation-format")
@@ -106,7 +111,7 @@
 (asdf:defsystem :clamsara/host
   :version "0.1.0"
   :description "Hosted object representation and atomic-place client."
-  :depends-on (:clamsara/host-base :clamsara/staging-buffer)
+  :depends-on (:clamsara/host-base :clamsara/staging-buffer :clamsara/integer-storage)
   :serial t
   :components ((:file "src/host/object-model")
                (:file "src/host/fields")

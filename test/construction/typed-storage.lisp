@@ -106,6 +106,23 @@
     :conditional-capacity 32 :finalizer-capacity 8 :packing-quantum quantum
     :allocation-routes (list (list :nursery nursery :all) (list :outside (second spaces) :all))))
 
+(defun geometry-width-histories ()
+  ;; Independent expected byte widths include both ordinal boundary crossings
+  ;; and high object counts in a single large granule. No huge matrix is acquired.
+  (dolist (case '((4096 16 16 8 8) (8192 16 16 16 16)
+                  (2097152 8192 16 16 8) (1048576 16 16 16 16)
+                  (1048592 16 16 32 32) (2097152 2097152 1 32 8)
+                  (80 24 16 8 8)))
+    (destructuring-bind (extent granule quantum index-width representative-width) case
+      (let* ((facts (make-nursery-relations :extent extent :granule-size granule
+                                           :packing-quantum quantum))
+             (resources (component-resources facts)))
+        (check (and (equal (nth-value 1 (describe-resource-contribution (nth 7 resources)))
+                           (list 'simple-array (list 'unsigned-byte index-width) '(*)))
+                    (equal (nth-value 1 (describe-resource-contribution (nth 8 resources)))
+                           (list 'simple-array (list 'unsigned-byte representative-width) '(*))))
+               "Nursery width does not cover its real index/count range: ~S" case)))))
+
 (defun constructed-nursery-history ()
   (let ((rig (clamsara.claimore.relations.test::fixture
                :word :packed (* 2 1024 1024) 4096 nil nil 64 #'full-capacity-plan)))
@@ -114,12 +131,12 @@
                 (indices (clamsara::%nr-indices facts))
                 (representatives (clamsara::%nr-representatives facts))
                 (object (clamsara.claimore.relations.test::allocate rig)))
-           (check (and (typep indices '(simple-array (unsigned-byte 32) (*)))
-                       (typep representatives '(simple-array (unsigned-byte 32) (*))))
+           (check (and (typep indices '(simple-array (unsigned-byte 16) (*)))
+                       (typep representatives '(simple-array (unsigned-byte 16) (*))))
                   "Public constructor retained boxed index banks")
            (check (< (+ (clamsara::%host-object-storage indices)
-                        (clamsara::%host-object-storage representatives)) 10400)
-                  "Public nursery banks exceeded actual UB32 storage")
+                        (clamsara::%host-object-storage representatives)) 5200)
+                  "Public nursery banks exceeded actual UB16 storage")
            (clamsara.claimore.relations.test::root rig 0 object)
            (clamsara.claimore.relations.test::collect-rig rig)
            (check (reference-value-valid-p (clamsara.claimore.relations.test::rig-model rig) object)
@@ -130,6 +147,7 @@
   (setf *measurements* nil)
   (frozen-representation-history)
   (nursery-boundary-history)
+  (geometry-width-histories)
   (multiple-value-bind (plan clients address)
       (clamsara.construction.host-acquisition.test::host-fixture :normal)
     (declare (ignore plan address))

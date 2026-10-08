@@ -7,7 +7,7 @@
   "Compute a conservative descending relation query in caller-owned scratch.
 MATRIX is a row-major simple bit vector. ROOTS and UNKNOWN are N-bit simple
 vectors; UNKNOWN marks source rows whose outgoing relation is incomplete.
-REPRESENTATIVES is a canonical N-fixnum map in a simple general, fixnum or UB32 vector,
+REPRESENTATIVES is a canonical N-fixnum map in a simple general, fixnum or UB8/16/32 vector,
 describing indivisible spanning components:
 every member maps directly to a representative which maps to itself. Ordinary
 edges within a component cannot sustain that component's liveness.
@@ -33,6 +33,8 @@ with at least those capacities. No input or scratch tail is read or changed."
                (typep next 'simple-bit-vector)
                (or (typep representatives 'simple-vector)
                    (typep representatives '(simple-array fixnum (*)))
+                   (typep representatives '(simple-array (unsigned-byte 8) (*)))
+                   (typep representatives '(simple-array (unsigned-byte 16) (*)))
                    (typep representatives '(simple-array (unsigned-byte 32) (*)))))
     (return-from %peel-retained-granules (values nil 0 nil 0 :invalid-representation)))
   (let ((n (if node-count-p node-count (length roots))))

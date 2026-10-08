@@ -132,8 +132,8 @@
 
 (defun prefix-storage-histories ()
   ;; Real provider shapes. Tails are invalid representatives and graph inputs;
-  ;; only the admitted prefix belongs to the query, including UB32 backing.
-  (dolist (element-type '(t fixnum (unsigned-byte 32)))
+  ;; only the admitted prefix belongs to the query, including UB8/16/32 backing.
+  (dolist (element-type '(t fixnum (unsigned-byte 8) (unsigned-byte 16) (unsigned-byte 32)))
     (dolist (n '(1 3 4))
       (let* ((matrix (bits (+ (* n n) 7) 0)) (roots (bits (+ n 3) 0))
              (unknown (bits (+ n 5) 0)) (active (bits (+ n 4) 0))
@@ -141,7 +141,7 @@
              (reps (make-array (+ n 2) :element-type element-type
                                :initial-element (cond ((eq element-type t) :ignored-tail)
                                                       ((eq element-type 'fixnum) -99)
-                                                      (t #xffffffff)))))
+                                                      (t (1- (ash 1 (second element-type))))))))
         (dotimes (i n) (setf (aref reps i) i))
         ;; Pin every unused root/unknown tail and add unused relation bits.
         ;; They must not make the empty, rootless prefix retain anything.

@@ -39,11 +39,15 @@ authorize reopening allocation. A space invocation visits its fixed owner set.")
    (planes :initform (make-array 7 :initial-element nil) :reader %nr-planes)
    ;; Four N-entry banks: union parents/ranks, occupied-object counts and
    ;; not-yet-scanned initialization counts. No per-object heap records.
-   ;; With E <= 2 MiB and Q >= 1, all parents/ranks and occupied/pending
-   ;; counts fit UB32. The space's object-start bitmap remains allocation authority.
-   (indices :initform nil :type (or null (simple-array (unsigned-byte 32) (*)))
+   ;; Cold geometry selects real UB8/16/32 backing for the proven ranges.
+   ;; The space's object-start bitmap remains allocation authority.
+   (indices :initform nil :type (or null (simple-array (unsigned-byte 8) (*))
+                                       (simple-array (unsigned-byte 16) (*))
+                                       (simple-array (unsigned-byte 32) (*)))
             :accessor %nr-indices)
-   (representatives :initform nil :type (or null (simple-array (unsigned-byte 32) (*)))
+   (representatives :initform nil :type (or null (simple-array (unsigned-byte 8) (*))
+                                               (simple-array (unsigned-byte 16) (*))
+                                               (simple-array (unsigned-byte 32) (*)))
                     :accessor %nr-representatives)
    (scan-row :initform -1 :type (signed-byte 32) :accessor %nr-scan-row)
    (rule :initform nil :accessor %nr-rule)
@@ -139,6 +143,22 @@ no line layout or additional matrix is imposed on the common metadata class."
   (%map-construction-cons-storage (%nr-rules facts) function)
   (funcall function (%nr-rule facts)) (funcall function (%nr-refusal (%nr-rule facts))) (values))
 
+(defun %nr-integer-element-type (maximum)
+  ;; Construction only. Logical ranges choose actual primitive widths.
+  (cond ((<= maximum #xff) '(unsigned-byte 8))
+        ((<= maximum #xffff) '(unsigned-byte 16))
+        (t '(unsigned-byte 32))))
+(defun %nr-index-element-type (facts)
+  ;; Parents/ranks are <= N-1. Distinct Q-aligned charged allocations
+  ;; intersecting one G-byte granule are <= ceil(G/Q)+1, including boundary
+  ;; spans, and never exceed E/Q. Pending first-row counts have the same bound.
+  (%nr-integer-element-type
+   (max (1- (%nr-nodes facts))
+        (min (/ (%nr-extent facts) (%nr-quantum facts))
+             (1+ (ceiling (%nr-granule facts) (%nr-quantum facts)))))))
+(defun %nr-representative-element-type (facts)
+  (%nr-integer-element-type (1- (%nr-nodes facts))))
+
 (defmethod component-resources ((facts nursery-relations))
   (let ((n (%nr-nodes facts)) (ids (%nr-ids facts)))
     (append
@@ -147,23 +167,28 @@ no line layout or additional matrix is imposed on the common metadata class."
          :minimum-physical-bytes (+ 16 (ceiling entries 8)) :logical-entry-bound entries
          :auxiliary-bytes 0 :allocation-context :construction-only
          :exhaustion-action :reject-before-publication))
-     (loop for i from 7 below 9 for entries = (if (= i 7) (* 4 n) n) collect
-       (make-resource-contribution facts (aref ids i) '(simple-array (unsigned-byte 32) (*))
-         :minimum-physical-bytes (+ 16 (* 4 entries)) :logical-entry-bound entries
+     (loop for i from 7 below 9 for entries = (if (= i 7) (* 4 n) n)
+           for type = (if (= i 7) (%nr-index-element-type facts) (%nr-representative-element-type facts))
+           collect
+       (make-resource-contribution facts (aref ids i) (list 'simple-array type '(*))
+         :minimum-physical-bytes (+ 16 (* (/ (second type) 8) entries)) :logical-entry-bound entries
          :auxiliary-bytes 0 :allocation-context :construction-only
          :exhaustion-action :reject-before-publication)))))
 
 (defmethod initialize-component ((facts nursery-relations) construction)
   (let ((n (%nr-nodes facts)) (ids (%nr-ids facts)))
     (dotimes (i 9)
-      (let ((expected (cond ((zerop i) (* n n)) ((= i 7) (* 4 n)) (t n))))
+      (let* ((expected (cond ((zerop i) (* n n)) ((= i 7) (* 4 n)) (t n)))
+             (type (cond ((< i 7) 'bit) ((= i 7) (%nr-index-element-type facts))
+                         (t (%nr-representative-element-type facts)))))
         (multiple-value-bind (handle present physical entries auxiliary)
             (construction-resource construction (aref ids i))
           (declare (ignore auxiliary))
           (unless (and present (typep handle (if (< i 7) 'simple-bit-vector
-                                               '(simple-array (unsigned-byte 32) (*))))
+                                               (list 'simple-array type '(*))))
                        (>= entries expected) (>= (length handle) expected)
-                       (>= physical (+ 16 (if (< i 7) (ceiling expected 8) (* 4 expected)))))
+                       (>= physical (+ 16 (if (< i 7) (ceiling expected 8)
+                                              (* (/ (second type) 8) expected)))))
             (%runtime-reject :resource-capacity-mismatch))
           (fill handle 0 :end expected)
           (cond ((< i 7) (setf (aref (%nr-planes facts) i) handle))

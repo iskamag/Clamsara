@@ -131,9 +131,15 @@
     (maphash (lambda (identity state)
                (declare (ignore identity))
                (check (and (clamsara::%resource-state-released-p state)
+                           (null (clamsara::%resource-state-handle state))
+                           (not (clamsara::%resource-state-acquired-p state))
                            (clamsara::%simulator-resource-released-p
                             (clamsara::%resource-state-release-capability state)))
-                      "Resource/capability was not released")) resources)
+                      "Resource/capability or builder backing alias was not released")) resources)
+    (check (every (lambda (entry)
+                    (null (clamsara::%capacity-account-entry-handle entry)))
+                  (clamsara::%configuration-capacity-account configuration))
+           "Released configuration retained a capacity-account backing alias")
     (check (every #'clamsara::%transaction-entry-released-p
                   (clamsara::%context-transaction-log construction)) "Transaction entry not released")
     (check (and (not (clamsara::%simulator-layout-active-p (observed-layout *construction-observation*)))
@@ -157,6 +163,8 @@
     (maphash (lambda (identity state)
                (declare (ignore identity))
                (check (and (not (clamsara::%resource-state-released-p state))
+                           (clamsara::%resource-state-handle state)
+                           (clamsara::%resource-state-acquired-p state)
                            (not (clamsara::%simulator-resource-released-p
                                  (clamsara::%resource-state-release-capability state))))
                       "Dependency released under failed component cleanup"))

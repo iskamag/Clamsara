@@ -815,6 +815,10 @@ A failed cleanup retains its exact entry and all older owners."
                    (deactivate-component component construction))
                  (dolist (entry (%context-transaction-log construction))
                    (%release-transaction-entry entry configuration))
+                 ;; Failed configurations retain diagnostics too. Sever their
+                 ;; builder aliases only after every whole release ACK, using
+                 ;; the same owner operation as completed shutdown.
+                 (%retire-construction-resource-aliases configuration)
                  (setf (%context-state construction) :released))
              (error (condition)
                ;; Stop here: no older dependency is released under this owner.

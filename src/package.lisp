@@ -201,6 +201,12 @@
    #:checkpoint-owner-supported-p
    #:checkpoint-owner-valid-p
    #:collector-execution-admitted-p
+   #:raw-allocation-execution-admitted-p
+   #:make-threst-owner-root-client #:make-threst-owner-coordinator
+   #:bind-selected-claimore-owner #:bind-selected-actor-root-scope
+   #:await-selected-actor-context #:selected-actor-context-valid-p
+   #:selected-actor-execution-admitted-p #:selected-actor-binding-drained-p
+   #:selected-owner-resume-admitted-p
    #:retain-checkpoint-actor-coverage
    #:release-checkpoint-actor-coverage
    #:object-model-checkpoint-supported-p

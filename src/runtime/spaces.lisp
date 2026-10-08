@@ -161,6 +161,13 @@
 (defun %space-contains-address-p (space address)
   (and (<= (%space-base space) address) (< address (%space-limit space))))
 
+(defun %raw-allocation-admission-values
+    (&optional (allowed nil allowed-p) condition (extra nil extra-p) &rest ignored)
+  (declare (ignore extra ignored))
+  (values allowed condition
+          (and allowed-p (not extra-p) (or (eq allowed t) (null allowed))
+               (or (null condition) (and (null allowed) (typep condition 'condition))))))
+
 (defun %check-raw-allocation-barrier-boundary (allocator)
   ;; Raw allocator handles are retained by contexts too. Do not let direct
   ;; use bypass fatal closure or allocate underneath a borrowed barrier slot.
@@ -173,10 +180,13 @@
         (unless (and (not (%plan-admission-closed-p plan))
                      (member (%plan-state plan) '(:open :collecting)))
           (%runtime-reject :collection-busy))
-        (when (and (eq (%plan-state plan) :open)
-                   (%plan-coordinator plan)
-                   (not (collector-execution-admitted-p (%plan-coordinator plan) plan)))
-          (%runtime-reject :collection-busy))
+        (when (%plan-coordinator plan)
+          (multiple-value-bind (allowed condition exact-p)
+              (multiple-value-call #'%raw-allocation-admission-values
+                (raw-allocation-execution-admitted-p (%plan-coordinator plan) plan allocator))
+            (unless (and exact-p (eq allowed t))
+              (when (and exact-p condition) (error condition))
+              (%runtime-reject :collection-busy))))
         (when (plusp (%plan-barrier-pin-count plan))
           (%runtime-reject :barrier-busy)))))
   ;; A successful reservation owns the sole rollback receipt until its owner

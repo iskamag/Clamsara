@@ -315,6 +315,17 @@
          (not (simulator-coordinator-retired-p coordinator))
          (member (simulator-stop-state coordinator) '(:idle :released :cancelled)))))
 
+(defmethod raw-allocation-execution-admitted-p
+    ((coordinator simulator-coordinator) plan allocator)
+  (declare (ignore allocator))
+  ;; This pre-existing profile is serialized. Its collector owns administrative
+  ;; reservations during collection; an ordinary open entry still needs its gate.
+  (not (null
+        (and (not (simulator-coordinator-retired-p coordinator))
+             (eq plan (configuration-plan (simulator-coordinator-configuration coordinator)))
+             (or (eq :collecting (%plan-state plan))
+                 (collector-execution-admitted-p coordinator plan))))))
+
 (defmethod release-checkpoint-actor-coverage
     ((coordinator simulator-coordinator) pin)
   (unless (and (simulator-coverage-p pin)

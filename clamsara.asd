@@ -665,6 +665,29 @@
                                       :run-publication-view-tests)
                (error "Claimore publication and retained view composition failed"))))
 
+(asdf:defsystem :clamsara/claimore/selected-owner
+  :description "Optional exact owner actor/root binding to a supplied Threst scheduler"
+  :depends-on ("threst" :clamsara/claimore/required-publication
+               :clamsara/claimore/publication-cycle :clamsara/host/concurrent-atomics)
+  :components ((:file "src/claimore/selected-owner")))
+
+(asdf:defsystem :clamsara/claimore/selected-owner/test
+  :depends-on (:clamsara/claimore/selected-owner "threst/tests" :clamsara/claimore/retained-view/test)
+  :components ((:file "test/claimore/selected-owner"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (unless (uiop:symbol-call :clamsara.claimore.selected-owner.test :run-selected-owner-tests)
+               (error "Selected owner/actual actor histories failed"))))
+
+(asdf:defsystem :clamsara/claimore/selected-owner/lifecycle-test
+  :depends-on (:clamsara/claimore/selected-owner/test)
+  :components ((:file "test/claimore/selected-owner-lifecycle"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (unless (uiop:symbol-call :clamsara.claimore.selected-lifecycle.test
+                                      :run-selected-lifecycle-tests)
+               (error "Selected owner lifecycle histories failed"))))
+
 (asdf:defsystem :clamsara/runtime/collection-refusals/test
   :version "0.1.0"
   :depends-on (:clamsara/claimore/publication-cycle/test)

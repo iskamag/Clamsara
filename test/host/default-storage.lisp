@@ -118,7 +118,17 @@
                 (clamsara::%close-resource-manifests context)
                 (let* ((state (gethash :first (clamsara::%context-resources context)))
                        (release (clamsara::%resource-state-release-capability state)))
-                  (check (= 1 (length (clamsara::%simulator-resource-manifest release))) "Member+pool double inventoried"))))))
+                  (check (= 1 (length (clamsara::%simulator-resource-manifest release))) "Member+pool double inventoried")
+                  (check (= (clamsara::%resource-state-auxiliary-bytes state)
+                            (+ (clamsara::%host-object-storage release)
+                               (clamsara::%host-object-storage
+                                (clamsara::%simulator-resource-manifest release))
+                               (clamsara::%host-object-storage
+                                (clamsara::%simulator-resource-auxiliary-reserve release))
+                               (clamsara::%host-object-storage pool)))
+                         "Preexisting dedup entry lost its physical charge")
+                  (check (null (clamsara::%simulator-resource-manifest-seen release))
+                         "Closure retained dedup scratch"))))))
       ;; Explicit pool backing remains a genuine primitive identity. A second
       ;; resource cannot claim the vector even though members charge via pool.
       (let ((context (make-instance 'clamsara::%construction-context :configuration configuration

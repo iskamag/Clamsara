@@ -138,9 +138,32 @@
   ;; Called after all initialization, before validation and immutable account.
   ;; Lists used while constructing the manifest are replaced with its fixed
   ;; representation. Entries do not traverse or grow this manifest at runtime.
-  (let ((owners (make-hash-table :test #'eq)))
+  ;; Registration already built exact EQ sets for each manifest. Reuse the
+  ;; largest one rather than allocate a second whole-inventory hash table while
+  ;; those sets and the model's backing are still retained. Values now name
+  ;; their resource owner; registration is finished at this boundary.
+  (let ((owners nil) (seed-resource nil)
+        (primary-owners (make-hash-table :test #'eq)))
     (maphash
      (lambda (identity state)
+       (declare (ignore identity))
+       (let* ((resource (%resource-state-release-capability state))
+              (seen (and (%simulator-resource-p resource)
+                         (%simulator-resource-manifest-seen resource))))
+         (when (and seen
+                    (or (null owners)
+                        (> (hash-table-count seen) (hash-table-count owners))))
+           (setf owners seen seed-resource resource))))
+     (%context-resources construction))
+    (if owners
+        (maphash (lambda (object present)
+                   (declare (ignore present))
+                   (setf (gethash object owners) seed-resource))
+                 owners)
+        (setf owners (make-hash-table :test #'eq)))
+    (maphash
+     (lambda (identity state)
+       (declare (ignore identity))
        (let ((resource (%resource-state-release-capability state)))
          (when (%simulator-resource-p resource)
            (dolist (object (list (%simulator-resource-handle resource)
@@ -150,12 +173,14 @@
              (when object
                (let ((object (%construction-storage-owner object)))
                (multiple-value-bind (owner present-p) (gethash object owners)
-                 (when (and present-p (not (eql identity owner)))
+                 (when (and present-p (not (eq resource owner)))
                    (error 'construction-rejected :reason :duplicate-resource-storage))
-                 (setf (gethash object owners) identity))))))))
+                 (setf (gethash object owners) resource
+                       (gethash object primary-owners) t))))))))
      (%context-resources construction))
     (maphash
      (lambda (identity state)
+       (declare (ignore identity))
        (let ((resource (%resource-state-release-capability state)))
          (when (%simulator-resource-p resource)
            (unless (%simulator-resource-closed-p resource)
@@ -168,11 +193,16 @@
                (dotimes (i (length manifest))
                  (let ((object (aref manifest i)))
                    (multiple-value-bind (owner present-p) (gethash object owners)
-                     (when (and present-p (not (eql identity owner)))
+                     (when (and present-p
+                                (not (or (eq resource owner) (eq state owner))))
                        (error 'construction-rejected :reason :duplicate-resource-storage))
-                     (unless present-p
-                       (setf (gethash object owners) identity)
-                       (incf auxiliary (%host-object-storage object))))))
+                     ;; Seeded entries are already known owners, but their
+                     ;; storage must still be charged. Only physical primary
+                     ;; backing has already been charged by acquisition. STATE
+                     ;; marks an auxiliary already charged in this manifest.
+                     (unless (or (gethash object primary-owners) (eq state owner))
+                       (incf auxiliary (%host-object-storage object)))
+                     (setf (gethash object owners) state))))
                (%host-checked-size auxiliary)
                (setf (%simulator-resource-manifest resource) manifest
                      ;; Dedup scratch is construction-only and no longer retained.

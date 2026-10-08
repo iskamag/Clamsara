@@ -103,6 +103,22 @@
       (push owner (%simulator-resource-manifest resource)))
     object))
 
+(defun %simulator-auxiliary-retains-object-p (construction object)
+  "Cold exact owner proof; lifecycle state alone does not retain an original."
+  (let* ((state (gethash :configuration-auxiliary (%context-resources construction)))
+         (resource (and state (%resource-state-release-capability state))))
+    (and object state (%resource-state-acquired-p state)
+         (not (%resource-state-released-p state))
+         (%simulator-resource-p resource)
+         (eq construction (%simulator-resource-construction resource))
+         (eq :configuration-auxiliary (%simulator-resource-identity resource))
+         (eq (%simulator-resource-clients resource)
+             (configuration-clients (construction-configuration construction)))
+         (%simulator-resource-closed-p resource)
+         (not (%simulator-resource-released-p resource))
+         (typep (%simulator-resource-manifest resource) 'simple-vector)
+         (not (null (find object (%simulator-resource-manifest resource) :test #'eq))))))
+
 (defun %close-resource-manifests (construction)
   ;; Called after all initialization, before validation and immutable account.
   ;; Lists used while constructing the manifest are replaced with its fixed

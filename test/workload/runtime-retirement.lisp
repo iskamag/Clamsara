@@ -39,6 +39,11 @@
   (loop for role in *roles* for pointer in (retained-runtime-weak owner)
         when (nth-value 1 (sb-ext:weak-pointer-value pointer)) collect role))
 
+(defun closed-configuration-service-roles ()
+  ;; The completed CFG still owns the actual root service and numeric wake
+  ;; diagnostics, while its retired coordinator has disposed of bulk reserve.
+  (remove-if (lambda (role) (member role '(coverage joined))) *roles*))
+
 (defun watch-runtime (runtime &optional keep-configuration-p)
   (make-retained-runtime
    :runtime runtime :offer (workload-runtime-model runtime)
@@ -162,15 +167,15 @@
     ;; Producer locals have genuinely expired. Keep the exact unresolved CFG,
     ;; not a hidden list of original service objects, through ordinary FULL.
     (sb-ext:gc :full t)
-    (assert (equal *roles* (live-roles owner)))
+    (assert (equal (closed-configuration-service-roles) (live-roles owner)))
     (when (member qualifier '(:after :around))
       (assert (every #'null (service-links (retained-runtime-runtime owner)))))
     (produced (lambda () (close-workload-runtime (retained-runtime-runtime owner))))
     (assert-closed-diagnostics owner)
     ;; This independent closed CFG remains deliberately held after ACK. Its
-    ;; service graph is a positive control, outside runtime-only detachment.
+    ;; actual root service remains a positive owner, without expired bank.
     (sb-ext:gc :full t)
-    (assert (equal *roles* (live-roles owner))))
+    (assert (equal (closed-configuration-service-roles) (live-roles owner))))
   (format t "~&RUNTIME-RETIREMENT ~S/~S/~S exact CFG custody; retry full-GF ACK~%" qualifier mode count)
   t)
 

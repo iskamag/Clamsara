@@ -429,6 +429,7 @@
                              (asdf:test-op :clamsara/construction/model-binding/test)
                              (asdf:test-op :clamsara/runtime/completed-backing/test)
                              (asdf:test-op :clamsara/host/test)
+                             (asdf:test-op :clamsara/host/coordinator-retirement/test)
                              (asdf:test-op :clamsara/host/atomics/test)
                              (asdf:test-op :clamsara/host/fields/test)
                              (asdf:test-op :clamsara/runtime/test)
@@ -824,6 +825,16 @@
   :version "0.1.0"
   :depends-on (:clamsara)
   :components ((:file "test/quality/support")))
+
+(asdf:defsystem :clamsara/host/coordinator-retirement/test
+  :version "0.1.0"
+  :depends-on (:clamsara/quality/support)
+  :components ((:file "test/host/coordinator-retirement"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (unless (uiop:symbol-call :clamsara.host.coordinator-retirement.test
+                                      :run-coordinator-retirement-tests)
+               (error "Coordinator retirement histories failed"))))
 
 (asdf:defsystem :clamsara/host/fields/test
   :depends-on (:clamsara/quality/support)

@@ -185,6 +185,24 @@
   :depends-on (:clamsara/claimore/incoming)
   :components ((:file "src/claimore/mgc")))
 
+(asdf:defsystem :clamsara/claimore/conditionals
+  :description "Maintained nursery conditional leases and dead-target corrections"
+  :depends-on (:clamsara/claimore/mgc)
+  :serial t
+  :components ((:file "src/claimore/conditionals") (:file "src/claimore/finalizer-pins")))
+
+(asdf:defsystem :clamsara/claimore/conditionals/ovc
+  :depends-on (:clamsara/claimore/conditionals :clamsara/claimore/ovc)
+  :components ((:file "src/claimore/conditional-ovc")))
+
+(asdf:defsystem :clamsara/claimore/conditionals/test
+  :depends-on (:clamsara/claimore/conditionals/ovc :clamsara/claimore/relations/test)
+  :components ((:file "test/claimore/conditionals"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (unless (uiop:symbol-call :clamsara.claimore.conditionals.test :run-conditional-tests)
+               (error "Sparse nursery conditional ownership failed"))))
+
 (asdf:defsystem :clamsara/claimore/mgc/test
   :version "0.1.0"
   :depends-on (:clamsara/claimore/mgc :clamsara/claimore/relations/test)

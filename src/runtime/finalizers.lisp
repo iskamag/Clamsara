@@ -1,6 +1,24 @@
 ;;;; Bounded hosted finalizer registry; managed-callback admission remains open.
 (in-package #:clamsara)
 
+;; Optional maintained retention owners observe the actual registry producers.
+;; These ordinary owner operations have no callbacks or stored code. The
+;; default registry retains its original behavior.
+(defgeneric %reserve-finalizer-retention (registry context token referent index))
+(defmethod %reserve-finalizer-retention ((registry t) context token referent index)
+  (declare (ignore registry context token referent index)) (values))
+(defgeneric %retire-finalizer-retention (registry index token))
+(defmethod %retire-finalizer-retention ((registry t) index token)
+  (declare (ignore registry index token)) (values))
+(defun %finalizer-retention-ack (&rest result)
+  (declare (dynamic-extent result))
+  (when result (%runtime-reject :invalid-finalizer-retention-receipt)) (values))
+
+(defgeneric %set-finalizer-root (registry index role value))
+(defun %finalizer-root-receipt (expected &optional (actual nil present) &rest excess)
+  (declare (dynamic-extent excess))
+  (unless (and present (null excess) (eql expected actual))
+    (%runtime-reject :invalid-finalizer-retention-receipt)) actual)
 (defclass finalizer-root-location ()
   ((registry :initarg :registry :reader %finalizer-location-registry)
    (index :initarg :index :reader %finalizer-location-index)
@@ -17,11 +35,9 @@
       (:support (aref (%registry-supports registry) index)))))
 
 (defmethod provider-root-store ((location finalizer-root-location) value)
-  (let ((registry (%finalizer-location-registry location))
-        (index (%finalizer-location-index location)))
-    (ecase (%finalizer-location-kind location)
-      (:referent (setf (aref (%registry-referents registry) index) value))
-      (:support (setf (aref (%registry-supports registry) index) value)))))
+  (multiple-value-call #'%finalizer-root-receipt (values value)
+    (%set-finalizer-root (%finalizer-location-registry location) (%finalizer-location-index location)
+                        (%finalizer-location-kind location) value)))
 
 (defstruct (finalizer-owner-key (:constructor %make-finalizer-owner-key)))
 
@@ -58,6 +74,10 @@
    (provider-token :initform nil :accessor %registry-provider-token)
    (configuration :initform nil :accessor %registry-configuration)
    (callback-failure-count :initform 0 :accessor %registry-callback-failure-count)))
+
+(defmethod %set-finalizer-root ((registry sequential-finalizer-registry) index role value)
+  (ecase role (:referent (setf (aref (%registry-referents registry) index) value))
+              (:support (setf (aref (%registry-supports registry) index) value))))
 
 (defun make-sequential-finalizer-registry
     (&key capacity root-client (registration-capacity nil registration-capacity-p))
@@ -269,6 +289,17 @@ by registration. Exhaustion rejects before publishing a record."
       (%runtime-reject :generation-exhausted))
     (let ((token (aref (%registry-token-reserve registry)
                        (%registry-next-token registry))))
+      ;; Observer ownership is prepared before token/record exposure. Unknown
+      ;; observer failure cannot be interpreted as a returned registration.
+      (multiple-value-call #'%finalizer-retention-ack
+        (%reserve-finalizer-retention registry context token referent index))
+      ;; The full observer may legally call other producers. Never overwrite a
+      ;; reentrantly published record or consume its lifetime token.
+      (unless (and (eq :free (aref (%registry-states registry) index))
+                   (< (%registry-next-token registry) (%registry-registration-capacity registry))
+                   (eq token (aref (%registry-token-reserve registry) (%registry-next-token registry)))
+                   (= -1 (sequential-finalizer-token-index token)))
+        (%runtime-reject :invalid-finalizer-retention))
       (setf (sequential-finalizer-token-index token) index)
       (incf (%registry-next-token registry))
       ;; Active registrations are conditional registry entries, not strong
@@ -285,12 +316,15 @@ by registration. Exhaustion rejects before publishing a record."
   ;; Caller owns the record in an open configuration. Keep the physical slot
   ;; unavailable until all retained values have been cleared. Token identities
   ;; stay historical; :FREE invalidates this generation before any reuse.
+  (let ((token (aref (%registry-tokens registry) index)))
   (setf (aref (%registry-states registry) index) terminal-state
         (aref (%registry-registrations registry) index) nil
         (aref (%registry-referents registry) index) nil
         (aref (%registry-supports registry) index) nil
         (aref (%registry-callbacks registry) index) nil
         (aref (%registry-states registry) index) :free)
+  (multiple-value-call #'%finalizer-retention-ack
+    (%retire-finalizer-retention registry index token)))
   (values))
 
 (defmethod cancel-finalizer ((registry sequential-finalizer-registry)
@@ -337,8 +371,9 @@ by registration. Exhaustion rejects before publishing a record."
     (setf (aref (%registry-registrations registry) index) corrected
           ;; Candidate referent becomes a strong provider root only now, in
           ;; the closed commit after its support closure is retained.
-          (aref (%registry-referents registry) index) corrected
-          (aref (%registry-states registry) index) :frozen))
+          (aref (%registry-states registry) index) :frozen)
+    (multiple-value-call #'%finalizer-root-receipt (values corrected)
+      (%set-finalizer-root registry index :referent corrected)))
   (values))
 
 (defun %registry-pending-tail (registry)

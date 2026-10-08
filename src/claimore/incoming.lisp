@@ -69,18 +69,25 @@ cycle's moved/dead source population. PROBE-BOUND caps each descriptor-chain
 and source-dedup lookup; collision exhaustion refuses exposure or preparation,
 never silently omits coverage. The directory neither roots sources nor
 supplies a DLG-R publication epoch, concurrent reader grace or heap stop."
+  (%make-nursery-incoming-directory 'nursery-incoming-directory
+    'nursery-incoming-rule space capacity movement-capacity probe-bound))
+
+(defun %make-nursery-incoming-directory (class rule-class space capacity movement-capacity probe-bound)
+  ;; Cold owner factories share the same lease/capacity implementation.
   (unless (and (typep space 'claimore-nursery-space)
                (typep capacity '(integer 1 #.most-positive-fixnum))
                (typep probe-bound '(integer 1 #.most-positive-fixnum)))
     (%runtime-reject :invalid-incoming-directory))
+  (unless (<= capacity (floor (- most-positive-fixnum 16) 88))
+    (%runtime-reject :arithmetic-overflow))
   (let ((buckets (ash 1 (integer-length (1- (* 2 capacity))))))
     (unless (and (<= capacity (floor (- most-positive-fixnum 16) 88))
                  (<= buckets (floor (- most-positive-fixnum 16) 16)))
       (%runtime-reject :arithmetic-overflow))
-    (let ((directory (make-instance 'nursery-incoming-directory :space space
+    (let ((directory (make-instance class :space space
                        :capacity capacity :buckets buckets :probe-bound probe-bound
                        :repairs (make-source-directory-participant :capacity movement-capacity))))
-      (setf (%ni-rule directory) (make-instance 'nursery-incoming-rule :directory directory)
+      (setf (%ni-rule directory) (make-instance rule-class :directory directory)
             (%ni-rules directory) (list (%ni-rule directory))) directory)))
 
 (defmethod component-dependencies ((directory nursery-incoming-directory))
@@ -107,6 +114,19 @@ supplies a DLG-R publication epoch, concurrent reader grace or heap stop."
 (defun (setf %ni-cell) (value directory bank row)
   (setf (aref (%ni-rows directory) (+ (* bank (%ni-capacity directory)) row)) value))
 (defun %ni-model (directory) (%space-model (%ni-space directory)))
+(defgeneric %plan-nursery-conditional-owner (plan))
+(defmethod %plan-nursery-conditional-owner ((plan t)) (declare (ignore plan)) nil)
+(defgeneric %finish-nursery-conditional-source (owner context reference))
+(defgeneric map-initial-nursery-conditionals (directory reference visitor)
+  (:documentation "Maintain conditional ownership during unpublished object initialization.
+VISITOR is the ordinary initialization owner, not a retained callback. An
+independent conditional directory can retain descriptor policy here while
+using the same exact location lease implementation. This is not an MGC scan."))
+(defmethod map-initial-nursery-conditionals ((directory nursery-incoming-directory) reference visitor)
+  (let ((model (%ni-model directory)))
+    (map-weak-descriptors model reference visitor)
+    (map-ephemeron-descriptors model reference visitor))
+  (values))
 (defun %ni-fail (directory reason)
   (let ((cursor (%ni-cursor directory)))
     (unless (aref cursor 4) (setf (aref cursor 4) reason)))
@@ -130,10 +150,17 @@ supplies a DLG-R publication epoch, concurrent reader grace or heap stop."
 (defun %ni-source (directory address)
   (let ((space (space-of-address (configuration-layout (%ni-configuration directory)) address)))
     (values (and space (reference-from-start (%ni-model directory) space address)) space)))
+(defun %nursery-incoming-release-values (&optional (released nil vp) (status nil sp) (reason nil rp) &rest excess)
+  (declare (dynamic-extent excess))
+  (unless (and vp sp rp (null excess) (eq released :released) (eq status :complete) (null reason))
+    (%runtime-reject :fatal-invariant)) (values))
+(defun %ni-location-result (&optional (result nil supplied-p) &rest excess)
+  (declare (dynamic-extent excess))
+  (unless (and supplied-p (null excess) (member result '(:present :stale) :test #'eq))
+    (%runtime-reject :fatal-invariant)) result)
 (defun %ni-release (directory handle)
-  (multiple-value-bind (released status reason) (release-reference-location-handle (%ni-model directory) handle)
-    (unless (and (eq released :released) (eq status :complete) (null reason))
-      (%runtime-reject :fatal-invariant))) (values))
+  (multiple-value-call #'%nursery-incoming-release-values
+    (release-reference-location-handle (%ni-model directory) handle)))
 (defun %ni-seen-first-p (directory address generation)
   (let* ((b (%ni-bucket-count directory)) (seen (%ni-seen directory))
          (slot (logand (1- b) (logxor (ash address -4) (ash address -17) generation))))
@@ -167,20 +194,26 @@ supplies a DLG-R publication epoch, concurrent reader grace or heap stop."
                             (%plan-movement-participants (configuration-plan configuration)) :test #'eq)))
     (%runtime-reject :invalid-incoming-directory)) (values))
 
+(defgeneric %nursery-incoming-source-admitted-p (directory address kind))
+(defmethod %nursery-incoming-source-admitted-p ((directory nursery-incoming-directory) address kind)
+  (declare (ignore kind))
+  (not (%space-contains-address-p (%ni-space directory) address)))
+
 (defun %ni-register (directory location final)
   (let ((model (%ni-model directory)))
     (multiple-value-bind (address generation strength identity hash) (describe-reference-location model location)
       (let ((kind (%ni-kind strength)))
         ;; Root providers have their own snapshot protocol. Ordinary nursery
         ;; sources belong to the nursery's complete local descriptor set.
-        (when (%space-contains-address-p (%ni-space directory) address) (return-from %ni-register t))
+        (unless (%nursery-incoming-source-admitted-p directory address kind)
+          (return-from %ni-register (values t nil)))
         (when (and (eq kind :strong)
                    (or (not (valid-reference-p model final))
                        (not (%nr-node (%nursery-relations (%ni-space directory))
                              (reference-address model (normalize-reference model final))))))
           (return-from %ni-register t))
         (multiple-value-bind (existing depth complete) (%ni-find directory address generation kind identity hash)
-          (when existing (return-from %ni-register t))
+          (when existing (return-from %ni-register (values t existing)))
           (unless (and complete (< depth (%ni-probe-bound directory))) (return-from %ni-register nil)))
         (let ((row (%ni-free directory)))
           (unless row (return-from %ni-register nil))
@@ -199,7 +232,8 @@ supplies a DLG-R publication epoch, concurrent reader grace or heap stop."
                       (%ni-cell directory 6 row) (aref (%ni-buckets directory) bucket)
                       (aref (%ni-buckets directory) bucket) row
                       (%ni-cell directory 10 row) (%ni-journal directory) (%ni-journal directory) row)
-                (incf (%ni-count directory))))))))) t)
+                (incf (%ni-count directory))
+                (return-from %ni-register (values t row))))))))))
 (defun %ni-finish-journal (directory cancelp)
   (loop for row = (%ni-journal directory) then next while row
         for next = (%ni-cell directory 10 row) do
@@ -260,12 +294,41 @@ supplies a DLG-R publication epoch, concurrent reader grace or heap stop."
     (%runtime-reject :fatal-invariant))
   (%ni-finish-journal reservation t))
 
+(defgeneric %prepare-nursery-incoming-handle (plan cycle directory source row)
+  (:documentation "Prepare a successor lease from the plan's protected movement owner.
+Return exactly HANDLE/INCARNATION/:COMPLETE/NIL, or NIL/NIL/:UNSUPPORTED/NIL for an ordinary
+already-published destination. A bounded client refusal is NIL/NIL/:RETRY/reason.
+No ordinary lookup may stand in for a reserved unpublished destination."))
+(defmethod %prepare-nursery-incoming-handle ((plan t) cycle directory source row)
+  (declare (ignore plan cycle directory source row)) (values nil nil :unsupported nil))
+(defun %ni-successor-handle-values (directory &optional (handle nil hp) (generation nil gp) (status nil sp) (reason nil rp) &rest excess)
+  (declare (dynamic-extent excess))
+  (let* ((row (aref (%ni-cursor directory) 2)) (owned (%ni-cell directory 7 row))
+         (owned-generation (%ni-cell directory 9 row)))
+    ;; The inner owner may have already logged its client receipt. Full outer
+    ;; qualification cannot replace it or erase that custody before ACK.
+    (when (and hp handle)
+      (when (and owned (not (eq owned handle)))
+        (setf (aref (%ni-cursor directory) 6) handle) (%runtime-reject :fatal-invariant))
+      (setf (%ni-cell directory 7 row) handle))
+    (unless (and hp gp sp rp (null excess)) (%runtime-reject :fatal-invariant))
+    (cond ((and handle (typep generation '(integer 0 #.most-positive-fixnum))
+                (or (null owned-generation) (eql owned-generation generation))
+                (eq status :complete) (null reason))
+           (setf (%ni-cell directory 9 row) generation) t)
+          ((and (null owned) (null handle) (null generation) (eq status :unsupported) (null reason)) nil)
+          ((and (null owned) (null handle) (null generation) (eq status :retry) reason) (%ni-fail directory reason) t)
+          (t (%runtime-reject :fatal-invariant)))))
+(defgeneric %nursery-incoming-conditional-replay-source-p (directory space))
+(defmethod %nursery-incoming-conditional-replay-source-p ((directory nursery-incoming-directory) space)
+  (declare (ignore directory space)) t)
 (defun %ni-read-location (directory location)
   (let* ((cursor (%ni-cursor directory)) (row (aref cursor 2)))
     (multiple-value-bind (address generation strength identity hash) (describe-reference-location (%ni-model directory) location)
-      (unless (and (eql address (%ni-cell directory 0 row)) (eql generation (%ni-cell directory 1 row))
+      (unless (or (eq (%ni-phase directory) :validating-successor)
+                  (and (eql address (%ni-cell directory 0 row)) (eql generation (%ni-cell directory 1 row))
                    (eq (%ni-kind strength) (%ni-cell directory 2 row))
-                   (eql identity (%ni-cell directory 3 row)) (eql hash (%ni-cell directory 4 row)))
+                   (eql identity (%ni-cell directory 3 row)) (eql hash (%ni-cell directory 4 row))))
         (%ni-fail directory :stale-source) (return-from %ni-read-location (values)))
       (multiple-value-bind (source space) (%ni-source directory address)
         (unless source (%ni-fail directory :stale-source) (return-from %ni-read-location (values)))
@@ -273,10 +336,20 @@ supplies a DLG-R publication epoch, concurrent reader grace or heap stop."
           (:reading-locations (visit-nursery-incoming-location (aref cursor 3) space source (%ni-cell directory 2 row) location))
           (:reading-indexed-locations
            (visit-indexed-nursery-incoming-location (aref cursor 3) row space source (%ni-cell directory 2 row) location))
-          (:reading-sources (visit-discovered-object (aref cursor 3) space source))
+          (:reading-sources (when (%nursery-incoming-conditional-replay-source-p directory space)
+                             (visit-discovered-object (aref cursor 3) space source)))
+          (:validating-successor
+           ;; The install receipt is now resolvable. Only this exact successor
+           ;; borrow can supply its incarnation; no current-address guess.
+           (unless (and (eql address (%ni-cell directory 8 row))
+                        (eq (%ni-kind strength) (%ni-cell directory 2 row))
+                        (eql identity (%ni-cell directory 3 row)) (eql hash (%ni-cell directory 4 row))
+                        (or (null (%ni-cell directory 9 row)) (eql generation (%ni-cell directory 9 row))))
+             (%runtime-reject :fatal-invariant))
+           (setf (%ni-cell directory 9 row) generation (aref cursor 6) generation))
           (:preparing (values))
           (otherwise (%runtime-reject :fatal-invariant)))))) (values))
-(defun %map-nursery-incoming (directory function sourcesp &optional indexedp)
+(defun %map-nursery-incoming (directory function sourcesp &optional indexedp externalp)
   ;; Caller owns a covering epoch. This guard serializes only directory scratch;
   ;; it is not a publisher seal, heap writer stop or concurrent reader lease.
   (let ((prior-phase (%ni-phase directory)))
@@ -292,6 +365,7 @@ supplies a DLG-R publication epoch, concurrent reader grace or heap stop."
         (progn
           (dotimes (row (%ni-capacity directory))
             (when (and (%ni-cell directory 0 row)
+                       (or (not externalp) (not (%space-contains-address-p (%ni-space directory) (%ni-cell directory 0 row))))
                        (or (not sourcesp) (not (eq (%ni-cell directory 2 row) :strong))))
               (when sourcesp
                 (multiple-value-bind (first complete)
@@ -299,8 +373,8 @@ supplies a DLG-R publication epoch, concurrent reader grace or heap stop."
                   (unless complete (return-from %map-nursery-incoming (values :retained :incoming-probe-bound)))
                   (unless first (go next-row))))
               (setf (aref cursor 2) row)
-              (unless (eq :present (call-with-reference-location model (%ni-cell directory 5 row)
-                                                                directory))
+              (unless (eq :present (multiple-value-call #'%ni-location-result (call-with-reference-location model (%ni-cell directory 5 row)
+                                                                directory)))
                 (%ni-fail directory :stale-source))
               (when (aref cursor 4) (return-from %map-nursery-incoming (values :retained (aref cursor 4)))))
             next-row)
@@ -327,6 +401,10 @@ source nor location may outlive its epoch. Return :COMPLETE/NIL or
 ownership on normal return, known refusal and nonlocal exit. The outer movement
 owner must cancel or commit its prepared state, and retain unknown failure."
   (%map-nursery-incoming directory function nil t))
+(defun %map-indexed-nursery-external-locations (directory visitor)
+  ;; Sliding outside correction must not borrow retired old local source
+  ;; handles. The same indexed physical mapper performs the explicit projection.
+  (%map-nursery-incoming directory visitor nil t t))
 (defun %map-nursery-incoming-conditional-sources (directory function)
   (%map-nursery-incoming directory function t))
 
@@ -359,8 +437,8 @@ owner must cancel or commit its prepared state, and retain unknown failure."
 (defun %ni-cancel-staging (directory cycle)
   (dotimes (row (%ni-capacity directory))
     (let ((handle (%ni-cell directory 7 row)))
-      (setf (%ni-cell directory 7 row) nil (%ni-cell directory 8 row) nil (%ni-cell directory 9 row) nil)
-      (when (and handle (not (eq handle :drop))) (%ni-release directory handle))))
+      (when (and handle (not (eq handle :drop))) (%ni-release directory handle))
+      (setf (%ni-cell directory 7 row) nil (%ni-cell directory 8 row) nil (%ni-cell directory 9 row) nil)))
   (cancel-movement-participant (%ni-repairs directory) cycle)
   (fill (%ni-cursor directory) nil) (setf (%ni-phase directory) :idle) (values))
 (defmethod prepare-movement-participant ((directory nursery-incoming-directory) cycle)
@@ -382,8 +460,8 @@ owner must cancel or commit its prepared state, and retain unknown failure."
             (setf (aref cursor 2) row)
             ;; The repair index is keyed by byte address. A stale lease from
             ;; an earlier incarnation must never borrow a later source's row.
-            (unless (eq :present (call-with-reference-location model (%ni-cell directory 5 row)
-                                                               directory))
+            (unless (eq :present (multiple-value-call #'%ni-location-result (call-with-reference-location model (%ni-cell directory 5 row)
+                                                               directory)))
               (%ni-fail directory :stale-source))
             (when (aref cursor 4) (return))
             (let* ((address (%ni-cell directory 0 row)) (generation (%ni-cell directory 1 row))
@@ -393,8 +471,14 @@ owner must cancel or commit its prepared state, and retain unknown failure."
                     (t
                      (let* ((destination (aref (%participant-values repairs) repair))
                             (destination-address (reference-address model destination)))
-                       (if (%space-contains-address-p (%ni-space directory) destination-address)
+                       (if (not (%nursery-incoming-source-admitted-p directory destination-address
+                                  (%ni-cell directory 2 row)))
                            (setf (%ni-cell directory 7 row) :drop)
+                           (if (or (%ni-cell directory 7 row)
+                                   (multiple-value-call #'%ni-successor-handle-values (values directory)
+                                     (%prepare-nursery-incoming-handle (%cycle-plan cycle) cycle directory
+                                       (nth-value 0 (%ni-source directory address)) row)))
+                               (setf (%ni-cell directory 8 row) destination-address)
                            (multiple-value-bind (first complete) (%ni-seen-first-p directory address generation)
                              (unless complete (%ni-fail directory :incoming-probe-bound))
                              (when first
@@ -402,7 +486,7 @@ owner must cancel or commit its prepared state, and retain unknown failure."
                                      (aref cursor 5) destination-address (aref cursor 6) nil)
                                (map-reference-locations model destination directory)
                                (map-weak-descriptors model destination directory)
-                               (map-ephemeron-descriptors model destination directory))))))))))
+                               (map-ephemeron-descriptors model destination directory)))))))))))
         (dotimes (row (%ni-capacity directory))
           (when (%ni-cell directory 0 row)
             (let ((repair (%participant-find repairs (%ni-cell directory 0 row))))
@@ -441,6 +525,19 @@ owner must cancel or commit its prepared state, and retain unknown failure."
       (let ((staged (%ni-cell directory 7 row)))
         (when staged
           (let ((old (%ni-cell directory 5 row)))
+            (unless (eq staged :drop)
+              (setf (%ni-phase directory) :validating-successor (aref (%ni-cursor directory) 2) row
+                    (aref (%ni-cursor directory) 6) nil)
+              (unless (eq :present (multiple-value-call #'%ni-location-result (call-with-reference-location (%ni-model directory) staged directory)))
+                (%runtime-reject :fatal-invariant))
+              (unless (and (eq (%ni-phase directory) :validating-successor)
+                           (eql (aref (%ni-cursor directory) 6) (%ni-cell directory 9 row))
+                           (typep (aref (%ni-cursor directory) 6) '(integer 0 #.most-positive-fixnum)))
+                (%runtime-reject :fatal-invariant))
+              (setf (%ni-phase directory) :ready (aref (%ni-cursor directory) 2) nil
+                    (aref (%ni-cursor directory) 6) nil))
+            ;; Keep original custody until the entire qualified release ACK.
+            (%ni-release directory old)
             (setf (%ni-cell directory 5 row) nil (%ni-cell directory 7 row) nil)
             (if (eq staged :drop)
                 (progn (dotimes (bank 6) (setf (%ni-cell directory bank row) nil))
@@ -450,7 +547,7 @@ owner must cancel or commit its prepared state, and retain unknown failure."
                       (%ni-cell directory 1 row) (%ni-cell directory 9 row)
                       (%ni-cell directory 5 row) staged))
             (setf (%ni-cell directory 8 row) nil (%ni-cell directory 9 row) nil)
-            (%ni-release directory old)))
+            ))
         (when (%ni-cell directory 0 row)
           (let ((bucket (%ni-bucket directory (%ni-cell directory 0 row) (%ni-cell directory 1 row)
                                     (%ni-cell directory 2 row) (%ni-cell directory 4 row))))

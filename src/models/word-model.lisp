@@ -809,6 +809,20 @@ Maximum object-size admission remains MAX-OBJECT-BYTES in either profile."
       (setf (staged-object-future-address stage) address (staged-object-future-generation stage) (1+ old))
       (values (word-reference address) :complete nil))))
 
+(defmethod clamsara:object-staging-installation-incarnation ((model bound-word-object-model) stage future)
+  (require-bound-model model)
+  ;; All public encoding callbacks precede the final primitive owner checks.
+  (let ((address (when (valid-reference-p model future) (reference-address model future))))
+    (if (and address (staged-object-p stage) (eq model (staged-object-owner stage))
+             (eq :active (staged-object-state stage))
+             (eql address (staged-object-future-address stage))
+             (typep (staged-object-future-generation stage) '(integer 1 #.most-positive-fixnum))
+             (or (null (staged-object-scratch-address stage))
+                 (clamsara::%staging-interval-owned-p model (staged-object-scratch-address stage)
+                                                     (staged-object-size stage) stage))
+             (future-span-p model address (staged-object-size stage) stage))
+        (values (staged-object-future-generation stage) t) (values nil nil))))
+
 (defmethod release-staged-object ((model bound-word-object-model) stage)
   (require-bound-model model)
   (unless (and (staged-object-p stage) (eq model (staged-object-owner stage)))

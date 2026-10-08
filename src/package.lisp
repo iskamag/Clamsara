@@ -160,6 +160,15 @@
    #:rebuild-nursery-metadata
    #:nursery-incoming-space
    #:nursery-incoming-capacity
+   #:nursery-conditional-directory
+   #:make-nursery-conditional-directory
+   #:nursery-conditional-pins
+   #:prepare-nursery-conditionals
+   #:cancel-nursery-conditionals
+   #:commit-nursery-conditionals
+   #:nursery-finalizer-registry
+   #:make-nursery-finalizer-registry
+   #:nursery-finalizer-pins
    #:make-claimore-nursery-space
    #:make-nursery-incoming-directory
    #:make-claimore-reference-plan
@@ -373,6 +382,7 @@
    #:make-resource-contribution
    #:make-result-contribution
    #:make-staged-reference-location-handle
+   #:object-staging-installation-incarnation
    #:make-weak-location-description
    #:managed-arena-offer
    #:map-checkpoint-ranges

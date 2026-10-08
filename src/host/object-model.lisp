@@ -2671,6 +2671,21 @@ caller ABI is MAX-INTERIOR-DISPLACEMENT."
             (host-location-handle-conditional-ordinal handle) ordinal)
       (values handle :complete nil)))))
 
+(defmethod object-staging-installation-incarnation ((model host-object-model) stage future-start)
+  (%host-bound-model model)
+  (let* ((index (%host-base-encoding-descriptor model future-start))
+         (address (and index (%host-descriptor-start model index)))
+         (route (and address (%host-route-at-address model address))))
+    (if (and (host-staged-object-p stage) (eq model (host-staged-object-model stage))
+             (eq :active (host-staged-object-state stage)) route
+             (eql address (host-staged-object-future-address stage))
+             (typep (host-staged-object-future-generation stage) '(integer 1 #.most-positive-fixnum))
+             (or (null (host-staged-object-scratch-address stage))
+                 (%staging-interval-owned-p model (host-staged-object-scratch-address stage)
+                                           (host-staged-object-size stage) stage))
+             (%host-future-span-p model route address (host-staged-object-size stage) stage))
+        (values (host-staged-object-future-generation stage) t) (values nil nil))))
+
 (defmethod release-staged-object ((model host-object-model) stage)
   (%host-bound-model model)
   (unless (and (host-staged-object-p stage) (eq model (host-staged-object-model stage)))

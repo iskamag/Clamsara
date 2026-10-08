@@ -59,6 +59,7 @@ The reference stop is not an owner-local publisher/reader handshake."
     :reasons (append +sequential-core-reasons+
       '((:stale-source . "An exact incoming source incarnation could not be validated")
         (:directory-busy . "An incoming reader or publisher already owns directory scratch")
+        (:ephemeron-key-retention-required . "Readable nonclearing key needs protected retention or repair")
         (:incoming-probe-bound . "Complete exact source coverage exceeded its construction probe bound")))
     :counters (append +sequential-core-counters+
       '((:reclaimed . "Charged nursery bytes committed dead")
@@ -176,7 +177,10 @@ The reference stop is not an owner-local publisher/reader handshake."
     (return-from %plan-allocation-admission-refusal :allocation-busy))
   (setf (%mgc-ready-p (%mgc-query plan)) nil (%mgc-cycle (%mgc-query plan)) nil) (values))
 (defmethod %finish-allocation-metadata :after ((space runtime-space) context reference)
-  (let ((plan (%context-plan context)))
+  (let* ((plan (%context-plan context)) (owner (%plan-nursery-conditional-owner plan)))
+    (when owner
+      (%finish-nursery-conditional-source owner context reference)
+      (return-from %finish-allocation-metadata (values)))
     (when (typep plan 'claimore-reference-plan)
       (let* ((query (%mgc-query plan)) (directory (%mgc-incoming query)))
         (unless (eq space (%mgc-space query))
@@ -186,8 +190,7 @@ The reference stop is not an owner-local publisher/reader handshake."
             (unwind-protect
               (progn
                 (map-reference-locations (%mgc-model query) reference query)
-                (map-weak-descriptors (%mgc-model query) reference query)
-                (map-ephemeron-descriptors (%mgc-model query) reference query)
+                (map-initial-nursery-conditionals directory reference query)
                 (%ni-finish-journal directory nil) (setf (aref (%mgc-cursor query) 0) nil settled t))
               (unless settled (setf (%ni-phase directory) :failed)))))))) (values))
 

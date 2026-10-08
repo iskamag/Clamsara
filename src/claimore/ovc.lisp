@@ -258,7 +258,7 @@
 (defun %slide-incoming-pass (s mode)
   (setf (%slide-mode s) mode)
   (multiple-value-bind (status reason)
-      (map-indexed-nursery-incoming-locations (%slide-incoming s) s)
+      (%map-indexed-nursery-external-locations (%slide-incoming s) s)
     (unless (eq status :complete) (%slide-fail s reason)))
   (when (member mode '(:validate-incoming :commit-incoming))
     (dotimes (i (%slide-c s))

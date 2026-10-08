@@ -127,6 +127,13 @@ foreign/expired/stale and unpublished staged borrows before the callback.
 The fresh borrow expires on every exit and cannot be retained."))
 (defgeneric make-staged-reference-location-handle
     (model staged-object descriptor-strength descriptor-identity future-start))
+(defgeneric object-staging-installation-incarnation (model stage future-start)
+  (:documentation "Project the exact active stage's already reserved future incarnation.
+Return exactly GENERATION/T or NIL/NIL. This query neither reserves a generation
+nor reads current object-start/incarnation metadata; it validates the matching
+owned future extent. It grants no access to the not-yet-installed object."))
+(defmethod object-staging-installation-incarnation ((model t) stage future-start)
+  (declare (ignore model stage future-start)) (values nil nil))
 (defgeneric initialize-object (model address kind size descriptor))
 (defgeneric copy-object-representation (model source destination))
 (defgeneric make-object-staging-buffer (model byte-capacity packing-quantum)

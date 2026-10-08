@@ -75,6 +75,10 @@ does not promise recovery of an earlier unknown construction/registration exit."
     (error 'workload-capability-error :operation 'make-workload-runtime
            :reason :unsupported-host-limb-width))
   (let* ((required-object-capacity (ceiling (* 2 extent) quantum))
+         ;; The default SemiSpace plan traces one copying role per cycle; the
+         ;; two equal halves share direct-index offset zero.  Its work capacity
+         ;; is one role's quantum cells, not the whole managed extent.
+         (required-work-capacity (ceiling extent quantum))
          (effective-object-capacity (or object-capacity
                                         required-object-capacity))
          (runtime (or receiver (make-workload-runtime-receiver))))
@@ -190,9 +194,9 @@ does not promise recovery of an earlier unknown construction/registration exit."
                     :capacity finalizer-capacity :root-client roots))
          (plan
            (if plan-factory
-               ;; A caller-selected collector.  The factory receives the whole
-               ;; managed extent and the shared services; the address-space and
-               ;; model already cover the same [base, base+managed-extent).
+               ;; A caller-selected collector owns its own trace geometry: a
+               ;; whole-extent provider needs extent/quantum cells, so the
+               ;; offered bound stays the full addressable object capacity.
                (funcall plan-factory
                         :base base :byte-extent managed-extent
                         :object-capacity effective-object-capacity
@@ -205,7 +209,7 @@ does not promise recovery of an earlier unknown construction/registration exit."
                (make-semispace-plan
                 :from-space semi-from :to-space semi-to :root-client roots
                 :coordinator coordinator :diagnostics diagnostics
-                :registry registry :trace-capacity effective-object-capacity
+                :registry registry :trace-capacity required-work-capacity
                 :conditional-capacity 4096
                 :finalizer-capacity finalizer-capacity
                 :packing-quantum quantum)))

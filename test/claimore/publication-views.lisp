@@ -10,7 +10,7 @@
 (defvar *order* :views-first)
 (defvar *finished-rigs* nil)
 (defun plan-factory (nursery incoming spaces roots coordinator registry q)
-  (let* ((plan (make-claimore-reference-plan :nursery nursery :incoming incoming :spaces spaces
+  (let* ((plan (make-claimore-comparison-plan :nursery nursery :incoming incoming :spaces spaces
                  :ovc-root-capacity 1024 :root-client roots :coordinator coordinator :registry registry
                  :diagnostics (make-simulator-diagnostics) :trace-capacity 16 :conditional-capacity 32
                  :finalizer-capacity 8 :packing-quantum q

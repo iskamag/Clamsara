@@ -38,12 +38,15 @@
   (let ((locations (simulator-provider-locations provider)))
     (dotimes (i (length locations)) (funcall function (aref locations i))))
   (values))
+(defmethod root-provider-maintenance-mode ((provider simulator-root-provider))
+  (declare (ignore provider)) :barriered)
 
 (defstruct (simulator-provider-token (:constructor %make-provider-token))
   owner identity generation provider (active-p nil) (position 0)
   (entry-head -1) (entry-count 0) (borrowers 0 :type fixnum))
 (defstruct (simulator-root-entry (:constructor %make-root-entry))
   token location (next -1) (seen 0) (active-p nil)
+  (nursery-target-code 0 :type (unsigned-byte 32))
   (ordinal -1 :type fixnum :read-only t))
 (defstruct (simulator-coverage (:constructor %make-simulator-coverage))
   coordinator token roots (root-generation 0) (protected-p nil)
@@ -79,7 +82,7 @@
 (defun make-simulator-root-client
     (&key (provider-capacity 64)
           (registration-capacity (max provider-capacity 64))
-          (root-capacity 1024))
+          (root-capacity 1024) (class 'simulator-root-client))
   (unless (and (typep provider-capacity '(integer 1 #.most-positive-fixnum))
                (typep registration-capacity
                       '(integer 1 #.most-positive-fixnum))
@@ -96,7 +99,7 @@
          (seen (make-hash-table :test #'eq :size (max 1 root-capacity)
                                 :rehash-size 2.0 :rehash-threshold 1.0))
          (client
-           (make-instance 'simulator-root-client
+           (make-instance class
                           :providers providers :token-reserve tokens
                           :entry-reserve entries
                           :registration-capacity registration-capacity
@@ -157,7 +160,7 @@
   (clrhash (simulator-root-registration-seen client))
   (values))
 
-(defun %release-root-entry-chain (client head count &optional remove-directory-p)
+(defun %release-root-entry-chain (client head count &optional remove-directory-p token)
   (let ((entries (simulator-root-entry-reserve client))
         (directory (simulator-root-directory client))
         (index head))
@@ -167,6 +170,11 @@
       (let* ((entry (aref entries index))
              (next (simulator-root-entry-next entry))
              (location (simulator-root-entry-location entry)))
+        ;; A published chain owns its exact remaining prefix across an unknown
+        ;; observer exit. Unpublished registration rollback has no nursery
+        ;; removal hook; its failed input retains conservative private facts.
+        (when token
+          (multiple-value-call #'%root-entry-producer-ack (%root-entry-retiring client entry)))
         (when (and remove-directory-p location) (remhash location directory))
         (setf (simulator-root-entry-token entry) nil
               (simulator-root-entry-location entry) nil
@@ -176,6 +184,9 @@
               (simulator-root-free-entry-head client)
               (simulator-root-free-entry-head client) index)
         (incf (simulator-root-free-entry-count client))
+        (when token
+          (setf (simulator-provider-token-entry-head token) next)
+          (decf (simulator-provider-token-entry-count token)))
         (setf index next))))
   (values))
 
@@ -203,6 +214,8 @@
                     (entry (aref entries entry-index))
                     (next-free (simulator-root-entry-next entry))
                     (location (aref scratch index)))
+               (multiple-value-call #'%root-entry-producer-ack
+                 (%root-entry-initializing client entry provider location))
                (setf (simulator-root-free-entry-head client) next-free)
                (decf (simulator-root-free-entry-count client))
                (setf (simulator-root-entry-token entry) token
@@ -317,7 +330,7 @@
     (host-reject :root-generation-exhausted))
   (%release-root-entry-chain
    client (simulator-provider-token-entry-head token)
-   (simulator-provider-token-entry-count token) t)
+   (simulator-provider-token-entry-count token) t token)
   (setf (aref (simulator-root-providers client)
               (simulator-provider-token-position token)) nil
         (simulator-provider-token-active-p token) nil

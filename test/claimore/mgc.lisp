@@ -48,7 +48,7 @@
                        (:throw (throw 'mgc-size-exit :original-size-exit))))
   (call-next-method))
 (defun plan-factory (nursery incoming spaces roots coordinator registry q)
-  (make-claimore-reference-plan :nursery nursery :incoming incoming :spaces spaces
+  (make-claimore-comparison-plan :nursery nursery :incoming incoming :spaces spaces
     :pass-limit *pass-limit* :root-client roots :coordinator coordinator
     :diagnostics (make-simulator-diagnostics) :registry registry
     :trace-capacity 32 :conditional-capacity *conditional-capacity* :finalizer-capacity 8

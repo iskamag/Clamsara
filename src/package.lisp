@@ -172,6 +172,12 @@
    #:make-claimore-nursery-space
    #:make-nursery-incoming-directory
    #:make-claimore-reference-plan
+   #:make-claimore-comparison-plan
+   #:make-claimore-no-scan-plan
+   #:make-maintained-nursery-root-client #:make-nursery-root-input #:nursery-root-pins
+   #:root-provider-maintenance-mode
+   #:prepare-nursery-granule-retirement #:retire-nursery-granules
+   #:prepare-nursery-granule-metadata #:retire-nursery-granule-metadata
    #:map-nursery-incoming-locations
    #:map-indexed-nursery-incoming-locations
    #:make-immix-space

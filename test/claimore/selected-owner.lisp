@@ -320,7 +320,7 @@
                              :descriptor-capacity 32)))))
            (registry (make-sequential-finalizer-registry :capacity 1 :root-client roots))
            (incoming (make-nursery-incoming-directory :space (first spaces) :capacity 32 :movement-capacity 32))
-           (plan (make-claimore-reference-plan :nursery (first spaces) :incoming incoming :spaces spaces
+           (plan (make-claimore-comparison-plan :nursery (first spaces) :incoming incoming :spaces spaces
                    :root-client roots :coordinator coordinator :registry registry :ovc-root-capacity 8
                    :diagnostics (make-simulator-diagnostics) :trace-capacity 16 :conditional-capacity 32
                    :finalizer-capacity 1 :packing-quantum q

@@ -71,7 +71,7 @@
 (defun factory (nursery incoming spaces roots coordinator old-registry q)
   (declare (ignore old-registry))
   (setf *registry* (change-class (make-nursery-finalizer-registry :owner incoming :capacity 8 :registration-capacity *finalizer-registration-capacity* :root-client roots) 'conditional-registry))
-  (let ((plan (change-class (make-claimore-reference-plan :nursery nursery :incoming incoming
+  (let ((plan (change-class (make-claimore-comparison-plan :nursery nursery :incoming incoming
                 :spaces spaces :ovc-root-capacity (when *ovc-fixture* 1024) :root-client roots :coordinator coordinator :registry *registry*
                 :diagnostics (make-simulator-diagnostics) :trace-capacity 64 :conditional-capacity 64
                 :finalizer-capacity 8 :packing-quantum q

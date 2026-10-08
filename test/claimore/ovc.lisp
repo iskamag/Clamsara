@@ -20,7 +20,7 @@
     (:word (clamsara.word-model:make-word-object-model :handle-capacity 128
              :max-object-bytes 128 :stage-capacity (/ extent 16) :external-staging-only-p t))))
 (defun plan-factory (nursery incoming spaces roots coordinator registry q)
-  (make-claimore-reference-plan :nursery nursery :incoming incoming :spaces (if *reverse-spaces* (reverse spaces) spaces)
+  (make-claimore-comparison-plan :nursery nursery :incoming incoming :spaces (if *reverse-spaces* (reverse spaces) spaces)
     :ovc-root-capacity 1024 :root-client roots :coordinator coordinator :registry registry
     :diagnostics (make-simulator-diagnostics) :trace-capacity (/ (clamsara::%space-extent nursery) q) :conditional-capacity 32
     :finalizer-capacity 8 :packing-quantum q
@@ -208,7 +208,7 @@
                   :packing-quantum extent :descriptor-capacity 1 :relations facts))
          (incoming (make-nursery-incoming-directory :space space :capacity 1 :movement-capacity 1)))
     (flet ((construct (roots)
-             (make-claimore-reference-plan :nursery space :incoming incoming :spaces (list space)
+             (make-claimore-comparison-plan :nursery space :incoming incoming :spaces (list space)
                :ovc-root-capacity roots :trace-capacity 1 :conditional-capacity 0
                :finalizer-capacity 0 :packing-quantum extent)))
       (check (typep (construct #xffffffff) 'clamsara::claimore-sliding-plan)

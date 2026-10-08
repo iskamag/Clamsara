@@ -38,7 +38,7 @@
     (:word (clamsara.word-model:make-word-object-model :handle-capacity 128
              :max-object-bytes 128 :stage-capacity 64 :external-staging-only-p t))))
 (defun plan-factory (nursery incoming spaces roots coordinator registry q)
-  (let ((plan (make-claimore-reference-plan :nursery nursery :incoming incoming :spaces spaces
+  (let ((plan (make-claimore-comparison-plan :nursery nursery :incoming incoming :spaces spaces
                 :ovc-root-capacity 1024 :root-client roots :coordinator coordinator :registry registry
                 :diagnostics (make-simulator-diagnostics) :trace-capacity 16 :conditional-capacity 32
                 :finalizer-capacity 8 :packing-quantum q
@@ -478,7 +478,7 @@
                 (lambda (space) (make-nursery-incoming-directory :space space :capacity 32 :movement-capacity 32))
                 nil 128
                 (lambda (nursery incoming spaces roots coordinator registry q)
-                  (make-claimore-reference-plan :nursery nursery :incoming incoming :spaces spaces
+                  (make-claimore-comparison-plan :nursery nursery :incoming incoming :spaces spaces
                     :ovc-root-capacity (when sliding 1024)
                     :root-client roots :coordinator coordinator :registry registry
                     :diagnostics (make-simulator-diagnostics) :trace-capacity 16 :conditional-capacity 32

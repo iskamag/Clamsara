@@ -185,6 +185,12 @@
   :depends-on (:clamsara/claimore/incoming)
   :components ((:file "src/claimore/mgc")))
 
+(asdf:defsystem :clamsara/claimore/root-input
+  :description "Maintained exact current nursery root counts"
+  :serial t
+  :depends-on (:clamsara/claimore/mgc :clamsara/host)
+  :components ((:file "src/claimore/root-input")))
+
 (asdf:defsystem :clamsara/claimore/conditionals
   :description "Maintained nursery conditional leases and dead-target corrections"
   :depends-on (:clamsara/claimore/mgc)
@@ -202,6 +208,33 @@
              (declare (ignore operation component))
              (unless (uiop:symbol-call :clamsara.claimore.conditionals.test :run-conditional-tests)
                (error "Sparse nursery conditional ownership failed"))))
+(asdf:defsystem :clamsara/claimore/no-scan-mgc
+  :description "Maintained-plane MGC with cycle-owned granule reclamation"
+  :serial t
+  :depends-on (:clamsara/claimore/root-input :clamsara/claimore/conditionals/ovc
+               :clamsara/claimore/granule-retirement/backend)
+  :components ((:file "src/claimore/no-scan-mgc")))
+
+(asdf:defsystem :clamsara/claimore/no-scan-mgc/test
+  :depends-on (:clamsara/claimore/no-scan-mgc/publication :clamsara/host/concurrent-atomics
+               :clamsara/host/granule-retirement
+               :clamsara/word-model/granule-retirement :clamsara/claimore/relations/test)
+  :components ((:file "test/claimore/no-scan-mgc"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (unless (uiop:symbol-call :clamsara.claimore.no-scan.test :run-no-scan-tests)
+               (error "No-scan nursery MGC failed"))))
+
+(asdf:defsystem :clamsara/claimore/no-scan-mgc/retained
+  :description "Explicit saved-cut composition with the sparse nursery driver"
+  :depends-on (:clamsara/claimore/no-scan-mgc :clamsara/claimore/retained-view)
+  :components ((:file "src/claimore/no-scan-retained")))
+
+(asdf:defsystem :clamsara/claimore/no-scan-mgc/publication
+  :description "Static sparse-plan, publisher grace and explicit saved-cut combinations"
+  :depends-on (:clamsara/claimore/no-scan-mgc/retained
+               :clamsara/claimore/publication-views :clamsara/claimore/required-publication)
+  :components ((:file "src/claimore/no-scan-publication")))
 
 (asdf:defsystem :clamsara/claimore/mgc/test
   :version "0.1.0"
@@ -301,7 +334,8 @@
 (asdf:defsystem :clamsara
   :version "0.1.0"
   :description "Clamsara: sequential hosted v16 collector framework."
-  :depends-on (:clamsara/runtime :clamsara/host :clamsara/claimore/ovc)
+  :depends-on (:clamsara/runtime :clamsara/host :clamsara/claimore/no-scan-mgc
+               :clamsara/host/granule-retirement)
   :in-order-to ((asdf:test-op (asdf:test-op :clamsara/test))))
 
 (asdf:defsystem :clamsara/word-model/test
@@ -490,6 +524,7 @@
                              (asdf:test-op :clamsara/claimore/rebuild/test)
                              (asdf:test-op :clamsara/claimore/mgc/test)
                              (asdf:test-op :clamsara/claimore/conditionals/test)
+                             (asdf:test-op :clamsara/claimore/no-scan-mgc/test)
                              (asdf:test-op :clamsara/claimore/ovc/test)
                              (asdf:test-op :clamsara/claimore/typed-ovc/test)
                              (asdf:test-op :clamsara/claimore/publication/test)

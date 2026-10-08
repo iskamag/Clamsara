@@ -22,8 +22,15 @@
   (fill (%mgc-cursor query) nil) (values))
 
 (declaim (ftype function %make-nursery-slide))
-(defun make-claimore-reference-plan (&key nursery incoming spaces (pass-limit 16) ovc-root-capacity
-      root-client coordinator diagnostics registry trace-capacity conditional-capacity
+(defgeneric %make-claimore-plan-instance (slide root-input &rest initargs))
+(defmethod %make-claimore-plan-instance (slide (root-input null) &rest initargs)
+  (apply #'%make-common-plan-instance
+         (if slide 'claimore-sliding-plan 'claimore-reference-plan) initargs))
+(defgeneric %make-claimore-query (root-input space incoming passes))
+(defmethod %make-claimore-query ((root-input null) space incoming passes)
+  (make-instance 'nursery-mgc-query :space space :incoming incoming :passes passes))
+(defun %make-claimore-reference-plan (&key nursery incoming spaces (pass-limit 16) ovc-root-capacity
+      root-client root-input coordinator diagnostics registry trace-capacity conditional-capacity
       finalizer-capacity packing-quantum allocation-routes movement-participants)
   "Bind descending nursery MGC and optional precise sliding under :ALL coverage.
 SPACES is the fixed image profile, including NURSERY and outside source owners.
@@ -46,8 +53,8 @@ The reference stop is not an owner-local publisher/reader handshake."
                    (fboundp '%make-nursery-slide)))
     (%runtime-reject :invalid-ovc-binding))
   (let ((slide (when ovc-root-capacity (%make-nursery-slide nursery incoming ovc-root-capacity))))
-  (apply #'%make-common-plan-instance (if slide 'claimore-sliding-plan 'claimore-reference-plan)
-    :query (make-instance 'nursery-mgc-query :space nursery :incoming incoming :passes pass-limit)
+  (apply #'%make-claimore-plan-instance slide root-input
+    :query (%make-claimore-query root-input nursery incoming pass-limit)
     :spaces (%proper-list-copy spaces :mgc-spaces) :root-client root-client :coordinator coordinator
     :diagnostics diagnostics :registry registry :trace-capacity trace-capacity
     :conditional-capacity conditional-capacity :finalizer-capacity finalizer-capacity
@@ -72,6 +79,19 @@ The reference stop is not an owner-local publisher/reader handshake."
         (:conditional-inspected . "Staged weak/pair descriptors and active finalizer referents")
         (:ovc-scratch-bytes . "Reserved OVC payload and scalar map bytes; representation backing is separately inventoried")))
     (when slide (list :slide slide)))))
+
+(defun make-claimore-reference-plan (&rest arguments &key root-input &allow-other-keys)
+  "Construct the maintained no-scan nursery binding. ROOT-INPUT is required;
+unsupported root services are rejected before construction. The old enumerating
+reference profile is available only through MAKE-CLAIMORE-COMPARISON-PLAN."
+  (unless root-input (%runtime-reject :maintained-root-input-required))
+  (apply #'%make-claimore-reference-plan arguments))
+
+(defun make-claimore-comparison-plan (&rest arguments &key root-input &allow-other-keys)
+  "Construct the explicit enumerating comparison profile. This is not the
+normal sparse MGC binding or a native supervisor admission claim."
+  (when root-input (%runtime-reject :invalid-mgc-binding))
+  (apply #'%make-claimore-reference-plan arguments))
 
 (defmethod component-dependencies ((plan claimore-reference-plan))
   (append (call-next-method) (list (%mgc-query plan))))

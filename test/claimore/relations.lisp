@@ -14,9 +14,10 @@
     ((space clamsara::claimore-nursery-space) context reference)
   (when *observer* (funcall *observer* :finish space context reference nil)))
 
-(defun fixture (abi starts &optional (extent 256) (granule 32) incoming-factory copying-outside-p (handle-capacity 64) plan-factory (descriptor-capacity 32) metadata-factory model-factory reverse-placements-p)
+(defun fixture (abi starts &optional (extent 256) (granule 32) incoming-factory copying-outside-p (handle-capacity 64) plan-factory (descriptor-capacity 32) metadata-factory model-factory reverse-placements-p root-client-factory)
   (let* ((base 4096) (q 16) (space-count (if copying-outside-p 3 2))
-         (roots (make-simulator-root-client :provider-capacity 4))
+         (roots (if root-client-factory (funcall root-client-factory)
+                    (make-simulator-root-client :provider-capacity 4)))
          (provider (make-simulator-root-provider 4))
          (token (register-root-provider roots :application 4 provider))
          (coordinator (make-simulator-coordinator roots :stop-capacity 2048))

@@ -17,6 +17,8 @@
                 (eq roots (construction-root-client (configuration-clients configuration)))
                 (not (simulator-coordinator-retired-p owner))
                 (typep coverage 'simple-vector) (plusp (length coverage))
+                (typep (simulator-stop-capacity owner) '(integer 1 #.most-positive-fixnum))
+                (= (length coverage) (simulator-stop-capacity owner))
                 (typep next 'fixnum) (<= 0 next (length coverage))
                 (typep (simulator-stop-base owner) '(integer 1 #.most-positive-fixnum))
                 (<= (length coverage) (- most-positive-fixnum (simulator-stop-base owner)))

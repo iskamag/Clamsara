@@ -21,11 +21,17 @@ authorize reopening allocation. A space invocation visits its fixed owner set.")
 (defgeneric nursery-incoming-space (incoming))
 (declaim (ftype function map-nursery-incoming-locations))
 
+(defconstant +claimore-maximum-nursery-bytes+ (* 2 1024 1024))
+(defun %check-claimore-nursery-extent (extent quantum)
+  (%check-space-extent extent quantum)
+  (when (> extent +claimore-maximum-nursery-bytes+)
+    (%runtime-reject :nursery-extent-too-large)))
+
 (defclass nursery-relations (nursery-metadata-owner traversal-visitor)
-  ((extent :initarg :extent :reader %nr-extent)
-   (granule :initarg :granule :reader %nr-granule)
-   (nodes :initarg :nodes :reader %nr-nodes)
-   (quantum :initarg :quantum :reader %nr-quantum)
+  ((extent :initarg :extent :type (unsigned-byte 32) :reader %nr-extent)
+   (granule :initarg :granule :type fixnum :reader %nr-granule)
+   (nodes :initarg :nodes :type (unsigned-byte 32) :reader %nr-nodes)
+   (quantum :initarg :quantum :type (unsigned-byte 32) :reader %nr-quantum)
    ;; Seven separately acquired simple bit planes: relation, dirty, unknown,
    ;; root scratch, conservative external-strong pins, active and next scratch.
    (ids :initform (map 'vector (lambda (i) (declare (ignore i)) (gensym "NURSERY-"))
@@ -33,15 +39,29 @@ authorize reopening allocation. A space invocation visits its fixed owner set.")
    (planes :initform (make-array 7 :initial-element nil) :reader %nr-planes)
    ;; Four N-entry banks: union parents/ranks, occupied-object counts and
    ;; not-yet-scanned initialization counts. No per-object heap records.
-   (indices :initform nil :accessor %nr-indices)
-   (representatives :initform nil :accessor %nr-representatives)
-   (scan-row :initform -1 :accessor %nr-scan-row)
+   ;; Cold geometry selects real UB8/16/32 backing for the proven ranges.
+   ;; The space's object-start bitmap remains allocation authority.
+   (indices :initform nil :type (or null (simple-array (unsigned-byte 8) (*))
+                                       (simple-array (unsigned-byte 16) (*))
+                                       (simple-array (unsigned-byte 32) (*)))
+            :accessor %nr-indices)
+   (representatives :initform nil :type (or null (simple-array (unsigned-byte 8) (*))
+                                               (simple-array (unsigned-byte 16) (*))
+                                               (simple-array (unsigned-byte 32) (*)))
+                    :accessor %nr-representatives)
+   (scan-row :initform -1 :type (signed-byte 32) :accessor %nr-scan-row)
    (rule :initform nil :accessor %nr-rule)
    (rules :initform nil :accessor %nr-rules)))
 (defclass nursery-relation-rule ()
   ((facts :initarg :facts :reader %nr-rule-facts)
    (refusal :initform (make-condition 'runtime-rejection :reason :invalid-reference-value)
             :reader %nr-refusal)))
+
+(defmethod deactivate-component ((facts nursery-relations) construction)
+  (declare (ignore construction))
+  (fill (%nr-planes facts) nil)
+  (setf (%nr-indices facts) nil (%nr-representatives facts) nil
+        (%nr-rebuild-cycle facts) nil) (values))
 (defclass claimore-nursery-space (marksweep-space)
   ((relations :initarg :relations :reader %nursery-relations)
    (metadata-owners :initarg :metadata-owners :reader %nursery-metadata-owners)))
@@ -61,7 +81,7 @@ authorize reopening allocation. A space invocation visits its fixed owner set.")
          (primary-p (compute-applicable-methods #'rebuild-nursery-metadata (list owner nil nil))))))
 
 (defun make-nursery-relations (&key extent granule-size packing-quantum)
-  (%check-space-extent extent packing-quantum)
+  (%check-claimore-nursery-extent extent packing-quantum)
   (unless (and (typep extent 'fixnum) (typep granule-size 'fixnum)
                (plusp granule-size))
     (%runtime-reject :invalid-nursery-granules))
@@ -83,7 +103,7 @@ retains its precise liveness; these facts do not relabel that collector as MGC.
 METADATA-OWNERS adds independent optional owners (for example line occupancy).
 Each supplies its own geometry, storage, barriers and four metadata operations;
 no line layout or additional matrix is imposed on the common metadata class."
-  (%check-space-extent extent packing-quantum)
+  (%check-claimore-nursery-extent extent packing-quantum)
   (unless (and (typep relations 'nursery-relations) (null (%nr-space relations))
                (= extent (%nr-extent relations))
                (= packing-quantum (%nr-quantum relations))
@@ -123,6 +143,22 @@ no line layout or additional matrix is imposed on the common metadata class."
   (%map-construction-cons-storage (%nr-rules facts) function)
   (funcall function (%nr-rule facts)) (funcall function (%nr-refusal (%nr-rule facts))) (values))
 
+(defun %nr-integer-element-type (maximum)
+  ;; Construction only. Logical ranges choose actual primitive widths.
+  (cond ((<= maximum #xff) '(unsigned-byte 8))
+        ((<= maximum #xffff) '(unsigned-byte 16))
+        (t '(unsigned-byte 32))))
+(defun %nr-index-element-type (facts)
+  ;; Parents/ranks are <= N-1. Distinct Q-aligned charged allocations
+  ;; intersecting one G-byte granule are <= ceil(G/Q)+1, including boundary
+  ;; spans, and never exceed E/Q. Pending first-row counts have the same bound.
+  (%nr-integer-element-type
+   (max (1- (%nr-nodes facts))
+        (min (/ (%nr-extent facts) (%nr-quantum facts))
+             (1+ (ceiling (%nr-granule facts) (%nr-quantum facts)))))))
+(defun %nr-representative-element-type (facts)
+  (%nr-integer-element-type (1- (%nr-nodes facts))))
+
 (defmethod component-resources ((facts nursery-relations))
   (let ((n (%nr-nodes facts)) (ids (%nr-ids facts)))
     (append
@@ -131,22 +167,28 @@ no line layout or additional matrix is imposed on the common metadata class."
          :minimum-physical-bytes (+ 16 (ceiling entries 8)) :logical-entry-bound entries
          :auxiliary-bytes 0 :allocation-context :construction-only
          :exhaustion-action :reject-before-publication))
-     (loop for i from 7 below 9 for entries = (if (= i 7) (* 4 n) n) collect
-       (make-resource-contribution facts (aref ids i) :runtime-index-vector
-         :minimum-physical-bytes (+ 16 (* 8 entries)) :logical-entry-bound entries
+     (loop for i from 7 below 9 for entries = (if (= i 7) (* 4 n) n)
+           for type = (if (= i 7) (%nr-index-element-type facts) (%nr-representative-element-type facts))
+           collect
+       (make-resource-contribution facts (aref ids i) (list 'simple-array type '(*))
+         :minimum-physical-bytes (+ 16 (* (/ (second type) 8) entries)) :logical-entry-bound entries
          :auxiliary-bytes 0 :allocation-context :construction-only
          :exhaustion-action :reject-before-publication)))))
 
 (defmethod initialize-component ((facts nursery-relations) construction)
   (let ((n (%nr-nodes facts)) (ids (%nr-ids facts)))
     (dotimes (i 9)
-      (let ((expected (cond ((zerop i) (* n n)) ((= i 7) (* 4 n)) (t n))))
+      (let* ((expected (cond ((zerop i) (* n n)) ((= i 7) (* 4 n)) (t n)))
+             (type (cond ((< i 7) 'bit) ((= i 7) (%nr-index-element-type facts))
+                         (t (%nr-representative-element-type facts)))))
         (multiple-value-bind (handle present physical entries auxiliary)
             (construction-resource construction (aref ids i))
           (declare (ignore auxiliary))
-          (unless (and present (typep handle (if (< i 7) 'simple-bit-vector 'simple-vector))
+          (unless (and present (typep handle (if (< i 7) 'simple-bit-vector
+                                               (list 'simple-array type '(*))))
                        (>= entries expected) (>= (length handle) expected)
-                       (>= physical (+ 16 (if (< i 7) (ceiling expected 8) (* 8 expected)))))
+                       (>= physical (+ 16 (if (< i 7) (ceiling expected 8)
+                                              (* (/ (second type) 8) expected)))))
             (%runtime-reject :resource-capacity-mismatch))
           (fill handle 0 :end expected)
           (cond ((< i 7) (setf (aref (%nr-planes facts) i) handle))
@@ -295,7 +337,7 @@ no line layout or additional matrix is imposed on the common metadata class."
   ;; Deaths are frozen in the closed commit. Sizes remain available before the
   ;; primary clears authoritative starts/retires the actual representations.
   (dotimes (i (%cycle-death-count cycle))
-    (when (eq space (aref (%cycle-death-spaces cycle) i))
+    (when (eq space (%runtime-space-ref (%cycle-death-spaces cycle) i))
       (loop for owner across (%nursery-metadata-owners space) do
         (retire-nursery-object owner cycle (aref (%cycle-death-starts cycle) i))))) (values))
 

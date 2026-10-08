@@ -6,6 +6,16 @@
    #:visit-metadata-entry #:visit-reference-location #:visit-borrowed-reference-location
    #:visit-weak-descriptor #:visit-ephemeron-descriptor #:visit-discovered-object
    #:visit-cycle-movement #:visit-cycle-death
+   #:collection-refusal-condition #:reject-collection
+   #:atomic-word-limit #:make-atomic-word #:atomic-execution-identity
+   #:make-sbcl-concurrent-atomics
+   #:publication-owner #:publication-permit #:publication-publisher-permit #:publication-reader-permit
+   #:make-publication-owner #:publication-owner-permit #:publication-interpretation-valid-p
+   #:publication-permit-receipt
+   #:enter-publication #:leave-publication #:seal-publication-owner #:publication-owner-ready-p
+   #:advance-publication-owner #:close-publication-owner #:call-with-publication-permit
+   #:visit-publication-interpretation #:visit-publication-retirement
+   #:bind-claimore-publication #:claimore-publication-owner #:claimore-publication-plan
    #:visit-nursery-incoming-location #:visit-indexed-nursery-incoming-location
    #:visit-finalizer-registration
    ;; Optional workload APIs share this package, including on reload.
@@ -55,6 +65,7 @@
    #:workload-provider-temporary-capacity
    #:workload-provider-temporary-locations
    #:workload-runtime
+   #:make-workload-runtime-receiver
    #:make-workload-runtime
    #:close-workload-runtime
    #:run-workload-smoke
@@ -194,6 +205,8 @@
    #:bind-mutator
    #:bind-object-model
    #:bound-object-model-layout
+   #:bound-object-model-retirement-readiness
+   #:release-bound-object-model
    #:object-allocation-rejection
    #:provider-root-kind
    #:provider-root-load
@@ -224,12 +237,54 @@
    #:construct-plan
    #:construction-placement
    #:construction-resource
+   #:construction-cleanup-failure
+   #:register-construction-acquisition-abort
    #:coordinator
    #:copy-checkpoint-actor
    #:copy-object-representation
    #:copy-object-to-staging
    #:object-staging-capacity
+   #:canonical-reference-encoding
+   #:object-staging-receipt
+   #:object-staging-from-receipt
    #:make-object-staging-buffer
+   #:read-staged-object-byte
+   #:map-staged-object-bytes
+   #:visit-staged-object-byte
+   #:retained-nursery-view
+   #:retained-nursery-consumer
+   #:make-retained-nursery-view
+   #:retained-nursery-capture
+   #:retained-view-plan-mixin
+   #:retained-view-reference-plan
+   #:retained-view-sliding-plan
+   #:make-retained-nursery-capture
+   #:required-nursery-publication
+   #:required-retained-nursery-capture
+   #:required-retained-view-plan-mixin
+   #:required-retained-view-reference-plan
+   #:required-retained-view-sliding-plan
+   #:make-required-retained-nursery-capture
+   #:capture-required-retained-nursery-view
+   #:bind-retained-nursery-capture
+   #:retained-nursery-capture-view
+   #:select-retained-nursery-capture
+   #:capture-retained-nursery-view
+   #:acquire-retained-nursery-consumer
+   #:retained-nursery-consumer-valid-p
+   #:retire-retained-nursery-consumer
+   #:adopt-retained-nursery-view
+   #:release-retained-nursery-view
+   #:retained-view-normalize-reference
+   #:retained-view-object-info
+   #:retained-view-map-roots
+   #:retained-view-map-fields
+   #:retained-view-read-byte
+   #:retained-view-map-bytes
+   #:visit-retained-root-value
+   #:visit-retained-reference-value
+   #:visit-retained-weak-value
+   #:visit-retained-ephemeron-values
    #:object-staging-address
    #:staging-buffer-error
    #:staging-buffer-error-reason
@@ -249,6 +304,7 @@
    #:cycle-result-scope
    #:cycle-result-status
    #:deactivate-component
+   #:drain-component
    #:describe-barrier-contribution
    #:describe-barrier-reservation-claim
    #:describe-construction-constraint
@@ -257,6 +313,8 @@
    #:describe-metadata-field-offer
    #:describe-object-kind
    #:describe-object-start-binding
+   #:bind-object-model-for-construction
+   #:release-object-model-binding
    #:describe-reference-location
    #:reference-value-valid-p
    #:describe-placement-request
@@ -283,6 +341,7 @@
    #:initialize-object
    #:inline-marks
    #:install-managed-layout
+   #:install-managed-layout-for-construction
    #:release-staged-object
    #:reserve-staged-object-destination
    #:install-staged-object

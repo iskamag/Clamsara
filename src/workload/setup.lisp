@@ -12,13 +12,36 @@
   roots root-provider root-token configuration context environment
   model clients plan coordinator address-space from-space to-space)
 
+(defun make-workload-runtime-receiver ()
+  "Reserve a caller-owned record before MAKE-WORKLOAD-RUNTIME installation.
+No services are constructed here. Keep this receiver across unknown exits to
+retain the exact services published before Maclina setup begins."
+  (%make-workload-runtime))
+
+(defun %fresh-workload-runtime-receiver-p (receiver)
+  (and (workload-runtime-p receiver)
+       (null (workload-runtime-roots receiver))
+       (null (workload-runtime-root-provider receiver))
+       (null (workload-runtime-root-token receiver))
+       (null (workload-runtime-configuration receiver))
+       (null (workload-runtime-context receiver))
+       (null (workload-runtime-environment receiver))
+       (null (workload-runtime-model receiver))
+       (null (workload-runtime-clients receiver))
+       (null (workload-runtime-plan receiver))
+       (null (workload-runtime-coordinator receiver))
+       (null (workload-runtime-address-space receiver))
+       (null (workload-runtime-from-space receiver))
+       (null (workload-runtime-to-space receiver))))
+
 (defun make-workload-runtime
     (&key (base 4096) (extent (* 32 1024 1024)) (quantum 16)
           (page-size 256) (object-capacity nil)
           (max-object-bytes (* 8 1024 1024))
           (root-capacity 131072) (root-provider-capacity 4)
+          (stack-size 65536)
           (execution :workload) (allocation-domain :default)
-          plan-factory plan-extent)
+          plan-factory plan-extent receiver)
   "Construct a real workload environment.
 
 The default plan is the SemiSpace reference collector over two equal `extent`
@@ -29,7 +52,19 @@ already-constructed roots/coordinator/diagnostics/registry) and PLAN-EXTENT
 and the host model's opaque variable-size generic, single-float and integer
 array kinds, plus scan-zero bignums with immediate sign/limb words. Variable
 sizes use opaque rules and indexed layouts, never a slot vector proportional to
-element count."
+element count. STACK-SIZE is the explicit cold Maclina VM stack capacity.
+
+Supply a fresh MAKE-WORKLOAD-RUNTIME-RECEIVER to retain ownership across unknown
+Maclina installation exits. Before setup executes, that exact record holds the
+environment, configuration, contexts and all constructed services. Original
+ERROR/THROW exits are unchanged and do not acknowledge teardown. This receipt
+does not promise recovery of an earlier unknown construction/registration exit."
+  (when (and receiver (not (%fresh-workload-runtime-receiver-p receiver)))
+    (error 'workload-capability-error :operation 'make-workload-runtime
+           :reason :runtime-receiver-not-fresh))
+  (unless (typep stack-size '(integer 0 #.most-positive-fixnum))
+    (error 'workload-capability-error :operation 'make-workload-runtime
+           :reason :invalid-stack-size))
   (unless (and (plusp extent) (plusp quantum) (zerop (mod extent quantum))
                (zerop (mod base quantum)) (> extent (* 2 quantum)))
     (error 'workload-capability-error :operation 'make-workload-runtime
@@ -39,13 +74,18 @@ element count."
            :reason :unsupported-host-limb-width))
   (let* ((required-object-capacity (ceiling (* 2 extent) quantum))
          (effective-object-capacity (or object-capacity
-                                        required-object-capacity)))
+                                        required-object-capacity))
+         (runtime (or receiver (make-workload-runtime-receiver))))
     (unless (and (integerp effective-object-capacity)
                  (>= effective-object-capacity required-object-capacity))
       (error 'workload-capability-error :operation 'make-workload-runtime
              :reason (list :object-capacity-too-small
                            effective-object-capacity
                            required-object-capacity)))
+    ;; Reserve the supplied identity before extensible cold constructors or
+    ;; a caller plan factory can reenter. An earlier unknown construction exit
+    ;; keeps this reservation; it never makes the same receiver fresh again.
+    (setf (workload-runtime-configuration runtime) :constructing)
     (let* ((finalizer-capacity 128)
            (semi-domain-0
            (make-metadata-domain :base base :limit (+ base extent)
@@ -200,19 +240,197 @@ element count."
             :root-provider root-provider :root-token root-token
             :root-locations (workload-provider-temporary-locations
                              root-provider)
-            :array-header-bytes 16
+            :array-header-bytes 16 :stack-size stack-size
             :kinds kinds)))
-    ;; Maclina setup initializes the fixed VM and retargets the provider before
-    ;; any source form or benchmark allocation executes.
-    (setup-workload-maclina environment)
-    (%make-workload-runtime
-     :roots roots :root-provider root-provider :root-token root-token
-     :configuration configuration :context context :environment environment
-     :model model :clients clients :plan plan :coordinator coordinator
-     :address-space address-space :from-space (and (not plan-factory) semi-from)
-     :to-space (and (not plan-factory) semi-to)))))
+      ;; Publish the caller's exact owner before any environment-local native
+      ;; method or VM setup effects. Unknown setup exits leave this inventory
+      ;; reachable without intercepting/replacing the original exit.
+      (setf (workload-runtime-roots runtime) roots
+            (workload-runtime-root-provider runtime) root-provider
+            (workload-runtime-root-token runtime) root-token
+            (workload-runtime-configuration runtime) configuration
+            (workload-runtime-context runtime) context
+            (workload-runtime-environment runtime) environment
+            (workload-runtime-model runtime) model
+            (workload-runtime-clients runtime) clients
+            (workload-runtime-plan runtime) plan
+            (workload-runtime-coordinator runtime) coordinator
+            (workload-runtime-address-space runtime) address-space
+            (workload-runtime-from-space runtime) (and (not plan-factory) semi-from)
+            (workload-runtime-to-space runtime) (and (not plan-factory) semi-to))
+      ;; Setup initializes the fixed VM and retargets the provider before any
+      ;; source form or benchmark allocation executes.
+      (setup-workload-maclina environment)
+      runtime)))
+
+(defun %workload-provider-retired-p (provider)
+  (not (or (workload-provider-vm provider)
+           (workload-provider-client provider)
+           (workload-provider-environment provider)
+           (workload-provider-locations provider)
+           (workload-provider-functions provider)
+           (workload-provider-saved-values provider)
+           (workload-provider-control-walk provider)
+           (workload-provider-census-walk provider)
+           (workload-provider-native-cells provider))))
+
+(defun %retain-workload-provider-backing (provider)
+  (loop for cell on (provider-retirement-backing (workload-provider-retirement provider))
+        for object in (list (workload-provider-vm provider)
+                            (workload-provider-client provider)
+                            (workload-provider-environment provider)
+                            (workload-provider-locations provider)
+                            (workload-provider-functions provider)
+                            (workload-provider-saved-values provider)
+                            (workload-provider-control-walk provider)
+                            (workload-provider-census-walk provider)
+                            (workload-provider-native-cells provider))
+        ;; A retry must not overwrite a detached original with NIL. Before
+        ;; the GF starts, any partially copied field still has its provider.
+        when (null (car cell)) do (setf (car cell) object)))
+
+(defgeneric retire-workload-root-provider (provider runtime)
+  (:documentation "Cold owner retirement after exact runtime close acknowledgements.
+The invocation keeps original services/pools through the whole GF, including
+qualified ERROR/THROW. A normal :COMPLETE NIL requires all backing detached.
+Raw aliases are neither cleared nor guessed released."))
+
+(defmethod retire-workload-root-provider ((provider workload-root-provider) runtime)
+  (let ((receipt (workload-provider-retirement provider))
+        (configuration (workload-runtime-configuration runtime))
+        (environment (workload-runtime-environment runtime)))
+    (unless (and (eq provider (workload-runtime-root-provider runtime))
+                 (eq runtime (provider-retirement-runtime receipt))
+                 (provider-retirement-active-p receipt)
+                 (eq :complete (%configuration-state configuration))
+                 (null (workload-runtime-root-token runtime))
+                 (or (null environment)
+                     (and (workload-closed-p environment)
+                          (null (workload-extrinsicl-installation environment))))
+                 (zerop (workload-provider-frame-count provider))
+                 (zerop (workload-provider-native-cell-count provider)))
+      (error 'workload-error :operation 'retire-workload-root-provider
+             :reason :workload-provider-still-owned))
+    ;; Registered root-location loans ended with full unregister ACK. Their
+    ;; opaque token identities remain small, expired diagnostics, without a
+    ;; source/value link into the retired VM or namespace.
+    (let ((locations (workload-provider-locations provider)))
+      (when locations
+        (loop for location across locations do
+          (setf (workload-location-source-kind location) :inactive
+                (workload-location-source location) nil
+                (workload-location-source-index location) 0
+                (workload-location-value location) nil))))
+    ;; These are this owner's authored fields. Do not mutate a VM, namespace,
+    ;; array backing or walk that a caller may legitimately alias.
+    (setf (slot-value provider 'vm) nil
+          (slot-value provider 'client) nil
+          (slot-value provider 'environment) nil
+          (slot-value provider 'locations) nil
+          (slot-value provider 'functions) nil
+          (slot-value provider 'saved-values) nil
+          (slot-value provider 'control-walk) nil
+          (slot-value provider 'census-walk) nil
+          (slot-value provider 'native-cells) nil)
+    (values :complete nil)))
+
+(defun %workload-runtime-services-retired-p (runtime)
+  (not (or (workload-runtime-roots runtime)
+           (workload-runtime-clients runtime)
+           (workload-runtime-plan runtime)
+           (workload-runtime-coordinator runtime)
+           (workload-runtime-address-space runtime)
+           (workload-runtime-from-space runtime)
+           (workload-runtime-to-space runtime))))
+
+(defgeneric retire-workload-runtime-services (runtime configuration)
+  (:documentation "Cold detachment of this completed runtime's service links.
+CONFIGURATION remains exact original custody until the whole invocation returns
+:COMPLETE NIL. Raw service aliases, independently held configurations and the
+original unbound object-model offer are unaffected."))
+
+(defun %workload-runtime-service-custody-p
+    (runtime clients plan roots coordinator address-space spaces)
+  (let ((from (workload-runtime-from-space runtime))
+        (to (workload-runtime-to-space runtime)))
+    ;; NIL is a possible partial-detach result, never an acknowledgement.
+    ;; Every still-present authored link must have this actual CFG as custody.
+    (and (or (null (workload-runtime-clients runtime))
+             (eq clients (workload-runtime-clients runtime)))
+         (or (null (workload-runtime-plan runtime))
+             (eq plan (workload-runtime-plan runtime)))
+         (or (null (workload-runtime-roots runtime))
+             (eq roots (workload-runtime-roots runtime)))
+         (or (null (workload-runtime-coordinator runtime))
+             (eq coordinator (workload-runtime-coordinator runtime)))
+         (or (null (workload-runtime-address-space runtime))
+             (eq address-space (workload-runtime-address-space runtime)))
+         (or (null from) (member from spaces :test #'eq))
+         (or (null to) (member to spaces :test #'eq)))))
+
+(defmethod retire-workload-runtime-services ((runtime workload-runtime) configuration)
+  (let* ((provider (workload-runtime-root-provider runtime))
+         (receipt (workload-provider-retirement provider))
+         (clients (%configuration-clients configuration))
+         (plan (%configuration-plan configuration))
+         (roots (construction-root-client clients))
+         (coordinator (construction-stop-coordinator clients))
+         (address-space (construction-address-space-client clients))
+         (spaces (when (or (workload-runtime-from-space runtime)
+                           (workload-runtime-to-space runtime))
+                   (%plan-spaces plan)))
+         (state (%configuration-state configuration))
+         (owner-runtime (provider-retirement-runtime receipt))
+         (active-p (provider-retirement-active-p receipt))
+         (provider-retired-p (%workload-provider-retired-p provider))
+         (custody-empty-p (not (some #'identity (provider-retirement-backing receipt)))))
+    ;; Finish every MOP owner/provider projection before the final current
+    ;; primitive-field comparison. A query qualifier can reenter and replace
+    ;; a public runtime service link; no later query may hide that replacement.
+    (unless (and (eq configuration (workload-runtime-configuration runtime))
+                 (eq provider (workload-runtime-root-provider runtime))
+                 (eq :complete state)
+                 (eq runtime owner-runtime) active-p
+                 (null (workload-runtime-root-token runtime))
+                 provider-retired-p custody-empty-p
+                 (%workload-runtime-service-custody-p
+                  runtime clients plan roots coordinator address-space spaces))
+      (error 'workload-error :operation 'retire-workload-runtime-services
+             :reason :workload-runtime-still-owned))
+    ;; The exact retained CFG already owns its plan/client service graph.
+    ;; Detach authored runtime links only: never clear another owner's fields,
+    ;; reservations, registrations, historical coverage or backing.
+    (setf (workload-runtime-roots runtime) nil
+          (workload-runtime-clients runtime) nil
+          (workload-runtime-plan runtime) nil
+          (workload-runtime-coordinator runtime) nil
+          (workload-runtime-address-space runtime) nil
+          (workload-runtime-from-space runtime) nil
+          (workload-runtime-to-space runtime) nil)
+    (values :complete nil)))
 
 (defun close-workload-runtime (runtime)
+  "Collect discharged payload and retire this exact runtime's owned services.
+Unknown exits preserve the owner; qualified provider retirement is retryable.
+Live results, application roots and installed consumers still refuse close."
+  (let* ((provider (workload-runtime-root-provider runtime))
+         (receipt (and provider (workload-provider-retirement provider))))
+    (unless (workload-runtime-configuration runtime)
+      (return-from close-workload-runtime (values)))
+    (when receipt
+      (when (provider-retirement-active-p receipt)
+        (error 'workload-error :operation 'close-workload-runtime
+               :reason :workload-close-busy))
+      (when (and (provider-retirement-runtime receipt)
+                 (not (eq runtime (provider-retirement-runtime receipt))))
+        (error 'workload-error :operation 'close-workload-runtime
+               :reason :foreign-workload-provider))
+      (setf (provider-retirement-runtime receipt) runtime
+            (provider-retirement-active-p receipt) t))
+    (unwind-protect (%close-workload-runtime runtime)
+      (when receipt (setf (provider-retirement-active-p receipt) nil)))))
+
+(defun %close-workload-runtime (runtime)
   "Collect dead workload payload, then release this runtime's owned services.
 
 Close never discards application roots. A live result, global, or explicit
@@ -223,49 +441,105 @@ and retry. The discharge collection may move live objects on rejection."
         (configuration (workload-runtime-configuration runtime))
         (context (workload-runtime-context runtime))
         (provider (workload-runtime-root-provider runtime)))
-    (unless configuration (return-from close-workload-runtime (values)))
-    (let ((vm (workload-provider-vm provider)))
+    (unless configuration (return-from %close-workload-runtime (values)))
+    (when (eq configuration :constructing)
+      (error 'workload-error :operation 'close-workload-runtime
+             :reason :incomplete-runtime-construction))
+    (let ((vm (workload-provider-vm provider))
+          (client (and environment (workload-maclina-client environment)))
+          (installation (and environment (workload-extrinsicl-installation environment))))
+      (when (and installation (not (extrinsicl:cl-installation-releasable-p installation)))
+        (error 'workload-error :operation 'close-workload-runtime
+               :reason :installed-function-consumers))
       (when (or (plusp (workload-provider-frame-count provider))
+                (plusp (workload-provider-native-cell-count provider))
                 (and vm (or (plusp (maclina.vm-cross::vm-stack-top vm))
                             (maclina.vm-cross::vm-dynenv-stack vm))))
         (error 'workload-error :operation 'close-workload-runtime
-               :reason :active-workload-execution)))
-    ;; Do not unbind either owned context until the real root set has been
-    ;; traced and all application allocations discharged. A failed collection
-    ;; or live-root rejection leaves the environment and registrations intact.
-    ;; A prior shutdown already in :CLOSING retries its drain/release only.
-    (when (eq :published (%configuration-state configuration))
-      (let* ((plan (workload-runtime-plan runtime))
-             (record (make-cycle-result-record plan)))
-        (collect configuration :all :explicit record)
-        (unless (eq :complete (cycle-result-status record))
-          (error 'workload-error :operation 'close-workload-runtime
-                 :reason (list :discharge-status (cycle-result-status record)
-                               (cycle-result-reason record))))
-        (multiple-value-bind (live known-p)
-            (cycle-result-count record :objects-discovered)
-          (unless (and known-p (zerop live)
-                       (not (%configuration-has-allocated-objects-p plan)))
+               :reason :active-workload-execution))
+      ;; Do not unbind either owned context until the real root set has been
+      ;; traced and all application allocations discharged. A failed collection
+      ;; or live-root rejection leaves the environment and registrations intact.
+      ;; A prior shutdown already in :CLOSING retries its drain/release only.
+      (when (eq :published (%configuration-state configuration))
+        (let* ((plan (workload-runtime-plan runtime))
+               (record (make-cycle-result-record plan)))
+          (collect configuration :all :explicit record)
+          (unless (eq :complete (cycle-result-status record))
             (error 'workload-error :operation 'close-workload-runtime
-                   :reason :reachable-objects-not-discharged))))
-      (when environment (close-workload-environment environment))
-      (when context
-        (let ((status (unbind-mutator configuration context)))
-          (unless (member status '(:unbound :already-unbound))
-            (error 'workload-error :operation 'unbind-mutator :reason status)))))
-    (multiple-value-bind (status reason) (shutdown-configuration configuration)
-      (unless (eq status :complete)
-        (error 'workload-error :operation 'close-workload-runtime
-               :reason (list :shutdown-status status reason))))
-    (when (workload-runtime-root-token runtime)
-      (unregister-root-provider
-       (workload-runtime-roots runtime)
-       (workload-runtime-root-token runtime)))
-    (setf (workload-runtime-environment runtime) nil
-          (workload-runtime-context runtime) nil
-          (workload-runtime-configuration runtime) nil
-          (workload-runtime-root-token runtime) nil)
-    (values)))
+                   :reason (list :discharge-status (cycle-result-status record)
+                                 (cycle-result-reason record))))
+          (multiple-value-bind (live known-p)
+              (cycle-result-count record :objects-discovered)
+            (unless (and known-p (zerop live)
+                         (not (%configuration-has-allocated-objects-p plan)))
+              (error 'workload-error :operation 'close-workload-runtime
+                     :reason :reachable-objects-not-discharged)))))
+      ;; Only successful ordinary discharge admits destructive close. Retain
+      ;; the original services before its first full-GF boundary, including
+      ;; collector, installation and unregister qualifiers. Unknown exits keep
+      ;; custody even after the invocation reservation unwinds.
+      (%retain-workload-provider-backing provider)
+      (when (eq :published (%configuration-state configuration))
+        (when environment (close-workload-environment environment))
+        (when context
+          (let ((status (unbind-mutator configuration context)))
+            (unless (member status '(:unbound :already-unbound))
+              (error 'workload-error :operation 'unbind-mutator :reason status)))))
+      (multiple-value-bind (status reason) (shutdown-configuration configuration)
+        (unless (eq status :complete)
+          (error 'workload-error :operation 'close-workload-runtime
+                 :reason (list :shutdown-status status reason))))
+      ;; No installation is detached on a live-root/VM/collector/shutdown refusal.
+      ;; External aliases own explicit installation loans, preflighted above.
+      (when installation
+        (multiple-value-bind (status reason) (extrinsicl:release-cl-installation installation)
+          (unless (member status '(:released :already-released))
+            (error 'workload-error :operation 'close-workload-runtime
+                   :reason (list :installation-release status reason))))
+        (setf (workload-extrinsicl-installation environment) nil))
+      ;; These globals are VM ownership roots. Closing an older environment must
+      ;; not retire another still-live environment's current client or VM.
+      (when (and client (eq client maclina.machine:*client*)) (setf maclina.machine:*client* nil))
+      ;; *VM* has declared type VM and is initially unbound upstream. Restore
+      ;; that empty ownership state instead of storing a fabricated NIL VM.
+      (when (and vm (boundp 'maclina.vm-cross::*vm*) (eq vm maclina.vm-cross::*vm*))
+        (makunbound 'maclina.vm-cross::*vm*))
+      (when (workload-runtime-root-token runtime)
+        (%unregister-root-provider-with-ack
+         (workload-runtime-roots runtime)
+         (workload-runtime-root-token runtime))
+        ;; The complete unregister invocation acknowledged. A later provider
+        ;; qualifier exit must not retry this already inactive token.
+        (setf (workload-runtime-root-token runtime) nil))
+      (multiple-value-call
+          (lambda (&optional (status nil status-p) (reason nil reason-p) &rest extra)
+            (unless (and status-p reason-p (null extra)
+                         (eq status :complete) (null reason)
+                         (%workload-provider-retired-p provider))
+              (error 'workload-error :operation 'close-workload-runtime
+                     :reason (list :provider-retirement status reason))))
+        (retire-workload-root-provider provider runtime))
+      ;; Full-GF ACK, not physical primary detachment, permits the small
+      ;; receipt to drop its original backing. Runtime/provider identities and
+      ;; numeric capacity diagnostics remain inspectable.
+      (loop for cell on (provider-retirement-backing (workload-provider-retirement provider))
+            do (setf (car cell) nil))
+      (multiple-value-call
+          (lambda (&optional (status nil status-p) (reason nil reason-p) &rest extra)
+            (unless (and status-p reason-p (null extra)
+                         (eq status :complete) (null reason)
+                         (%workload-runtime-services-retired-p runtime))
+              (error 'workload-error :operation 'close-workload-runtime
+                     :reason (list :runtime-service-retirement status reason))))
+        (retire-workload-runtime-services runtime configuration))
+      ;; The exact configuration stays custody through full qualified service
+      ;; retirement, including a primary detach followed by ERROR/THROW.
+      (setf (workload-runtime-environment runtime) nil
+            (workload-runtime-context runtime) nil
+            (workload-runtime-configuration runtime) nil
+            (workload-runtime-root-token runtime) nil)
+      (values))))
 
 (defun run-workload-smoke (&key (extent (* 1024 1024)) (stream *standard-output*))
   "Allocate a managed node pair, collect, and report the composed result."

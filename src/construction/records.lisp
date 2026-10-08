@@ -191,14 +191,15 @@
 
 (defstruct (%resource-state (:constructor %make-resource-state))
   description handle physical-bytes entry-capacity auxiliary-bytes
-  release-capability released-p)
+  release-capability released-p (acquired-p t))
 
 (defstruct (%capacity-account-entry (:constructor %make-capacity-account-entry))
   identity representation placement-identity allocation-context
   exhaustion-action handle physical-bytes entry-capacity auxiliary-bytes)
 
 (defstruct (%transaction-entry (:constructor %make-transaction-entry))
-  kind identity payload released-p)
+  kind identity payload released-p (phase :owned)
+  abort-capability (authority :final) returned-count)
 
 (defclass %reference-layout ()
   ((arena :initarg :arena :reader %layout-arena)
@@ -214,6 +215,11 @@
    (placements :initform (make-hash-table :test #'eql)
                :reader %context-placements)
    (transaction-log :initform nil :accessor %context-transaction-log)
+   ;; Exact current cold owner handoff: a provider invocation while building,
+   ;; or the configuration's whole shutdown invocation after publication.
+   ;; This is not a provider registry or concurrent admission lock.
+   (current-acquisition :initform nil :accessor %context-current-acquisition)
+   (cleanup-failure :initform nil :accessor %context-cleanup-failure)
    (target-maximum :initarg :target-maximum :accessor %context-target-maximum)
    (state :initform :building :accessor %context-state)))
 
@@ -267,12 +273,15 @@
 
 (defmethod construction-resource ((construction %construction-context) identity)
   (let ((state (gethash identity (%context-resources construction))))
-    (if state
+    (if (and state (%resource-state-acquired-p state))
         (values (%resource-state-handle state) t
                 (%resource-state-physical-bytes state)
                 (%resource-state-entry-capacity state)
                 (%resource-state-auxiliary-bytes state))
         (values nil nil nil nil nil))))
+
+(defmethod construction-cleanup-failure ((construction %construction-context))
+  (%context-cleanup-failure construction))
 
 (defmethod construction-placement ((construction %construction-context) identity)
   (let ((solution (gethash identity (%context-placements construction))))

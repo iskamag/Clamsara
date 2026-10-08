@@ -46,6 +46,20 @@
   ((promotion-allocator :initform nil :accessor %space-promotion-allocator)
    (promotion-cycle :initform nil :accessor %space-promotion-cycle)))
 
+(defmethod deactivate-component ((allocator runtime-allocator) context)
+  (declare (ignore context))
+  (setf (%allocator-last-valid-p allocator) nil) (values))
+(defmethod deactivate-component :after ((allocator free-list-runtime-allocator) context)
+  (declare (ignore context))
+  (setf (%free-starts allocator) nil (%free-limits allocator) nil) (values))
+(defmethod deactivate-component ((space runtime-space) context)
+  (when (%space-allocator space) (deactivate-component (%space-allocator space) context))
+  (values))
+(defmethod deactivate-component :after ((space promotion-space) context)
+  (when (%space-promotion-allocator space)
+    (deactivate-component (%space-promotion-allocator space) context))
+  (setf (%space-promotion-cycle space) nil) (values))
+
 (defmethod %prepare-allocation-metadata ((space runtime-space) context address charged-bytes)
   (declare (ignore space context address charged-bytes)) (values))
 (defmethod %finish-allocation-metadata ((space runtime-space) context reference)
@@ -519,6 +533,18 @@
 
 (defclass semispace-plan (sequential-runtime-plan) ())
 
+(defmethod %plan-required-work-capacity ((plan semispace-plan))
+  ;; Only one copying role can be a source domain during a cycle.
+  (loop for space in (%plan-spaces plan)
+        maximize (ceiling (%space-extent space)
+                          (%space-packing-quantum space))))
+
+(defmethod %trace-plan-direct-index ((plan semispace-plan) context space address)
+  ;; The two equal roles are mutually exclusive source domains. Their direct
+  ;; claim cells share offset zero across cycles.
+  (when (member space (%plan-spaces plan) :test #'eq)
+    (%trace-index-in-space context 0 space address)))
+
 (defmethod component-constraints ((plan semispace-plan))
   (let ((spaces (%plan-spaces plan)))
     (list (make-construction-constraint
@@ -623,6 +649,12 @@
    (reclaim-cursor :initform 0 :accessor %marksweep-reclaim-cursor)
    (reclaim-free-start :initform 0 :accessor %marksweep-reclaim-free-start)
    (reclaim-callback :initform nil :accessor %marksweep-reclaim-callback)))
+
+(defmethod deactivate-component :after ((space marksweep-space) context)
+  (declare (ignore context))
+  (setf (%marksweep-active-starts space) nil (%marksweep-active-limits space) nil
+        (%marksweep-candidate-starts space) nil (%marksweep-candidate-limits space) nil
+        (%marksweep-reclaim-cycle space) nil) (values))
 
 (defmethod component-resources ((space marksweep-space))
   (let ((entries (* 4 (%marksweep-descriptor-capacity space))))
@@ -836,7 +868,7 @@
   ;; Death enumeration was completely validated during preflight.  Clearing
   ;; authoritative starts is now a bounded non-failing commit obligation.
   (dotimes (index (%cycle-death-count cycle))
-    (when (eq space (aref (%cycle-death-spaces cycle) index))
+    (when (eq space (%runtime-space-ref (%cycle-death-spaces cycle) index))
       (let ((start (aref (%cycle-death-starts cycle) index)))
         (metadata-reset (%space-object-start-map space)
                         (reference-address (%space-model space) start))

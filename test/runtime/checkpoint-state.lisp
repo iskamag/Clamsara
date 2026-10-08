@@ -44,7 +44,10 @@
                    "Outstanding borrowed location was admitted")))
         (valid plan)
         (check (eq :present (call-with-reference-location model handle #'values))
-               "Stable carried handle failed"))
+               "Stable carried handle failed")
+        (check (equal '(:released :complete nil)
+                      (multiple-value-list (release-reference-location-handle model handle)))
+               "Checkpoint fixture did not release its exact carried handle"))
       (let ((record (collect-world world))) (check (eq (cycle-result-status record) :complete) "Collection failed"))
       (valid plan)
       ;; Historical cycle phase/flags are retained and validation leaves them so.
@@ -218,7 +221,10 @@
             (declare (ignore identity location))
             (check (not (object-model-checkpoint-valid-p model (world-configuration world) :settled))
                    "Borrowed staging location admitted")))
-        (valid plan)))))
+        (valid plan)
+        (check (equal '(:released :complete nil)
+                      (multiple-value-list (release-staged-object model stage)))
+               "Checkpoint fixture did not release its exact stable stage")))))
 
 (defun configure-abort-model (model)
   (make-object-kind-description model :checkpoint-weak :size-rule 32 :alignment-rule 16

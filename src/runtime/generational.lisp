@@ -50,6 +50,12 @@
 ;; method bodies are behavior; instances hold only a plan and validation state.
 (defclass generational-visitor (traversal-visitor)
   ((plan :initarg :plan :reader %generational-visitor-plan)))
+
+(defmethod deactivate-component :after ((plan generational-plan) context)
+  (declare (ignore context))
+  (setf (%gen-card-marks plan) nil (%gen-card-active-p plan) nil
+        (%gen-mature-source-starts plan) nil (%gen-promotion-addresses plan) nil
+        (%gen-promotion-present plan) nil (%gen-enumeration-cycle plan) nil) (values))
 (defclass generational-promotion-visitor (generational-visitor) ())
 (defclass generational-mature-visitor (generational-visitor) ())
 (defclass generational-card-visitor (generational-visitor) ())
@@ -430,14 +436,15 @@ rather than clearing the range (collectors.tex, MarkSweep mark epoch)."
     (and (<= 0 index) (< index (length (%gen-promotion-addresses plan)))
          index)))
 
-(defmethod %require-plan-allocation-admission ((plan generational-plan) cycle scope)
-  (call-next-method)
+(defmethod %plan-allocation-admission-refusal ((plan generational-plan) cycle scope)
+  (let ((refusal (call-next-method)))
+    (when refusal (return-from %plan-allocation-admission-refusal refusal)))
   ;; Minor collection does not trace mature as a selected space, but its
   ;; promotion provider replaces mature allocator state at commit. Its
   ;; existing unpublished raw claim must settle before that owner is prepared.
   (when (and (eq scope :minor)
              (%allocator-last-valid-p (%space-allocator (%gen-mature plan))))
-    (%runtime-reject :allocation-busy))
+    (return-from %plan-allocation-admission-refusal :allocation-busy))
   (values))
 
 (defun %gen-reserve-nursery-start (plan address)

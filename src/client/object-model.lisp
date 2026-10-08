@@ -5,6 +5,34 @@
 
 (in-package #:clamsara)
 
+(defgeneric release-bound-object-model (model configuration)
+  (:documentation "Under acknowledged shutdown drain and component deactivation,
+retire this exact configured owner's bulk backing. Return :COMPLETE/NIL or
+:RETAINED/stable-reason before disposal. Prove zero actual borrows, handles,
+stages and interpretation consumers; preserve immutable reference syntax.
+The construction manifest owns detached storage until the whole generic call
+acknowledges. ERROR/THROW preserves that ownership and the original exit; retry
+continues the same terminal owner, never rebinding it. Arbitrary external raw
+array aliases remain caller-owned. This is not a never-returned binding abort."))
+(defmethod release-bound-object-model ((model t) configuration)
+  (declare (ignore model configuration))
+  (values :retained :unsupported-object-model-retirement))
+
+(defgeneric bound-object-model-retirement-readiness (model configuration)
+  (:documentation "No-effect owner-local check of actual model leases before
+destructive component deactivation. Return exactly :COMPLETE/NIL or
+:RETAINED/stable-reason. This grants neither detachment nor release authority;
+the physical release rechecks its actual owner pools after deactivation."))
+(defmethod bound-object-model-retirement-readiness ((model t) configuration)
+  (declare (ignore model configuration))
+  (values :retained :unsupported-object-model-retirement))
+
+;;; One physical owner operation, shared by published and failed-private
+;;; lifecycles. Callers must retain the original backing through whole-GF ACK.
+(defgeneric %retire-object-model-backing (model))
+(defmethod %retire-object-model-backing ((model t))
+  (declare (ignore model)) (values :retained :unsupported-object-model-retirement))
+
 ;;; References, representations, and construction-time object descriptions.
 (defgeneric make-object-start-binding (model space metadata))
 (defgeneric describe-object-start-binding (model binding))
@@ -37,6 +65,14 @@ normalization may reuse this format operation after its own authoritative lookup
 (defgeneric rebuild-reference (model new-start descriptor))
 (defgeneric reference-address (model start))
 (defgeneric reference-from-start (model space address))
+(defgeneric canonical-reference-encoding (model address)
+  (:documentation "Return the immutable canonical base encoding,T for an
+admitted address in this model's fixed representation geometry, or NIL,NIL.
+Return exactly two values. Read no live object-start, header or incarnation state. This format operation
+grants neither source liveness nor space/extent ownership: a caller must retain
+the matching original interpretation and physical owner independently."))
+(defmethod canonical-reference-encoding ((model t) address)
+  (declare (ignore model address)) (values nil nil))
 (defgeneric retire-object-representation (model start))
 (defgeneric object-size (model start))
 (defgeneric object-alignment (model start))
@@ -113,6 +149,22 @@ selected mover's bound; preflight checks its actual survivor count, not whole
 image idleness. Exhausted monotone generations are unavailable even when free."))
 (defmethod object-staging-capacity ((model t))
   (declare (ignore model)) (values nil nil nil))
+(defgeneric object-staging-receipt (model stage)
+  (:documentation "Return positive pool ordinal, positive nonwrapping fixnum
+ generation, and strict T for the exact unreleased issued stage, or three NILs.
+Return exactly three values. The tuple is model-qualified and grants identity, not payload/span admission.
+It preserves the client's full existing generation range without narrowing it
+by multiplying a generation by pool capacity."))
+(defgeneric object-staging-from-receipt (model ordinal generation)
+  (:documentation "Resolve an exact model-qualified pool ordinal and generation
+ to the same unreleased active/installed stage,T, or NIL,NIL. Released/reused
+backing cannot substitute its successor. Return exactly two values. Resolution grants no interval access
+or whole qualified release acknowledgement; staged endpoints retain those
+existing checks."))
+(defmethod object-staging-receipt ((model t) stage)
+  (declare (ignore model stage)) (values nil nil nil))
+(defmethod object-staging-from-receipt ((model t) ordinal generation)
+  (declare (ignore model ordinal generation)) (values nil nil))
 (defgeneric copy-object-to-staging (model source address byte-capacity)
   (:documentation "Under covering source protection, claim exact scratch and copy
 one representation. Return stage/used-bytes/:COMPLETE/NIL. Known pre-effect

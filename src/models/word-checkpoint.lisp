@@ -27,7 +27,7 @@
                                   (and (typep size 'fixnum) (plusp size)
                                        (< address (+ start size)))))))))))))
 (defmethod object-model-checkpoint-root-valid-p ((model bound-word-object-model) value)
-  (not (null (checkpoint-word-value-p model value))))
+  (and (model-layout model) (not (null (checkpoint-word-value-p model value)))))
 (defun checkpoint-kind-p (model kind)
   (and (kind-description-p kind) (find kind (kinds model) :test #'eq)
        (typep (kind-description-bytes kind) '(integer 8 #.most-positive-fixnum))
@@ -37,7 +37,7 @@
        (<= (* 8 (+ (length (kind-description-strong kind)) (length (kind-description-weak kind))
                    (* 2 (length (kind-description-ephemerons kind))))) (kind-description-bytes kind))))
 (defmethod object-model-checkpoint-supported-p ((model bound-word-object-model) mode)
-  (and (eq mode :settled) (eq (class-of model) (find-class 'bound-word-object-model))))
+  (and (model-layout model) (eq mode :settled) (eq (class-of model) (find-class 'bound-word-object-model))))
 
 (defun checkpoint-kind-words-p (model kind words first)
   (let* ((ordinary-count (+ (length (kind-description-strong kind))
@@ -122,9 +122,10 @@
     (= free expected)))
 
 (defmethod object-model-checkpoint-valid-p ((model bound-word-object-model) configuration mode)
+  (unless (model-layout model) (return-from object-model-checkpoint-valid-p nil))
   (handler-case
       (let* ((cells (/ (- (model-limit model) (model-base model)) 8))
-             (stage-byte-budget (if (external-staging-only-p model) 0 (maximum model)))
+             (stage-byte-budget (stage-byte-budget model))
              (valid
                (and (object-model-checkpoint-supported-p model mode)
                     (member (external-staging-only-p model) '(nil t))

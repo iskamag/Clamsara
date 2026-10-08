@@ -59,15 +59,17 @@
   (let ((clients (make-test-clients)))
     (multiple-value-bind (construction configuration)
         (make-private-construction clients)
-      (declare (ignore configuration))
       (check (construction-rejection
               (lambda ()
                 (acquire-resource construction clients :bad :unsupported)))
              "unsupported acquisition did not reject")
-      (check (and (zerop (hash-table-count
-                          (clamsara::%context-resources construction)))
-                  (null (clamsara::%context-transaction-log construction)))
-             "failed acquisition left resource state or cleanup log")))
+      (check (not (nth-value 1 (construction-resource construction :bad)))
+             "reserved bookkeeping advertised an acquired resource")
+      (clamsara::%prepublication-unwind configuration :rejected)
+      (check (and (eq :released (clamsara::%context-state construction))
+                  (every #'clamsara::%transaction-entry-released-p
+                         (clamsara::%context-transaction-log construction)))
+             "no-effect acquisition did not retire its reserved bookkeeping")))
   t)
 
 (defun test-manifest-is-closed-deduplicated-and-charged ()
@@ -573,6 +575,10 @@
                                    (clamsara::host-model-variant-code-keys bound)
                                    (clamsara::host-model-variant-code-rows bound)))
                      (remember object))
+                   (remember (clamsara::%host-model-base-reference-pool bound))
+                   (remember-vector
+                    (clamsara::host-base-reference-pool-owners
+                     (clamsara::%host-model-base-reference-pool bound)) t)
                    (remember-vector (clamsara::host-model-base-references bound) t)
                    (remember-vector (clamsara::host-model-variants bound) t)
                    (remember-vector (clamsara::host-model-locations bound) t)
@@ -593,7 +599,7 @@
                           (manifest
                             (clamsara::%simulator-resource-manifest resource)))
                      (dolist (object expected)
-                       (check (manifest-has-object-p manifest object)
+                       (check (manifest-has-object-p manifest (clamsara::%construction-storage-owner object))
                               "real host registrar omitted owned object ~S"
                               object))
                      (check (and (typep manifest 'simple-vector)

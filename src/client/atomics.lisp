@@ -11,3 +11,13 @@
 (defgeneric atomic-bit-set (atomics place index order))
 (defgeneric atomic-bit-clear (atomics place index order))
 (defgeneric fence (atomics order))
+
+;; Optional cold construction and authority for genuinely concurrent clients.
+;; The serialized hosted client deliberately does not opt in.
+(defgeneric atomic-word-limit (atomics))
+(defgeneric make-atomic-word (atomics initial-value))
+(defgeneric atomic-execution-identity (atomics))
+(defmethod atomic-word-limit ((atomics t)) nil)
+(defmethod make-atomic-word ((atomics t) initial-value)
+  (declare (ignore initial-value)) (values nil :unsupported))
+(defmethod atomic-execution-identity ((atomics t)) nil)

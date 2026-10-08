@@ -6,6 +6,13 @@
 
 (in-package #:clamsara)
 
+(defgeneric %construction-storage-owner (object)
+  (:documentation "Cold canonical ownership unit for an explicitly inventoried object.
+Primitive storage owns itself. A private immutable pool may own canonical
+members after proving their actual identity; foreign/forged members reject.
+This does not discover reachable objects or grant ownership of arbitrary aliases."))
+(defmethod %construction-storage-owner ((object t)) object)
+
 ;;; Rejections keep stable machine-readable reasons and the declaration paths
 ;;; that led to them.  The original condition is retained where one exists.
 (define-condition construction-rejected (error)
@@ -32,6 +39,15 @@
 (defgeneric initialize-component (component context))
 (defgeneric validate-component (component configuration))
 (defgeneric activate-component (component context))
+(defgeneric drain-component (component configuration)
+  (:documentation "Before any published component deactivation, close or settle
+this owner's admitted shutdown obligations without detaching dependency backing.
+Return exactly :COMPLETE/NIL or :RETAINED/stable-reason. COMPLETE grants safe
+deactivation under this closed configuration; retries are idempotent. A live
+consumer remains owned and administratively releasable on RETAINED. The default
+component declares no outstanding shutdown obligation; an owner retaining
+consumers or operations must supply its own method. Unknown full-generic exits
+do not acknowledge readiness, cancel authority or certify absence of effects."))
 (defgeneric deactivate-component (component context))
 
 (defmethod component-dependencies ((component component))
@@ -54,6 +70,8 @@
   (declare (ignore component configuration)) (values))
 (defmethod activate-component ((component component) context)
   (declare (ignore component context)) (values))
+(defmethod drain-component ((component component) configuration)
+  (declare (ignore component configuration)) (values :complete nil))
 (defmethod deactivate-component ((component component) context)
   (declare (ignore component context)) (values))
 
@@ -128,6 +146,48 @@
 (defgeneric construction-resource (construction identity))
 (defgeneric construction-placement (construction identity))
 (defgeneric release-construction-resource (construction identity handle))
+(defgeneric construction-cleanup-failure (construction)
+  (:documentation "Return NIL, the first retained cleanup ERROR condition, or
+:NON-LOCAL-EXIT. A fault leaves construction unacknowledged and older owners
+retained. A cleanup ERROR does not replace the original exit. A cleanup
+nonlocal exit follows CL transfer semantics and violates the nonfailing contract."))
+(defgeneric register-construction-acquisition-abort
+    (construction provider kind identity capability)
+  (:documentation "Record the current cold acquisition's abort authority before
+externally retained effects. KIND is :RESOURCE, :LAYOUT or :OBJECT-MODEL;
+resource ID is the declared opaque EQL identity, layout ID is :MANAGED-LAYOUT,
+and model ID is :BOUND-OBJECT-MODEL. PROVIDER must be the exact selected owner.
+Register once during the complete
+provider invocation. NIL is a legal opaque capability. Abort authority remains
+usable through all method qualifiers and result capture until the builder's
+final authority commit. The returned release
+capability may differ; the builder retains it before validation and thereafter
+uses only final release authority. The existing owner release operation also
+aborts its partial acquisition."))
+
+(defgeneric bind-object-model-for-construction
+    (offer layout object-start-bindings construction)
+  (:documentation "Return exactly bound-model, final-release-capability. Stateful
+owners register abort authority before retained effects. The default preserves
+the complete legacy BIND-OBJECT-MODEL operation under its private, failure-atomic
+whole-handoff contract; opaque final capabilities may be NIL or differ from
+abort capabilities. Neither primary completion nor a returned prefix ACKs the
+complete operation."))
+(defmethod bind-object-model-for-construction
+    ((offer t) layout bindings construction)
+  (declare (ignore construction))
+  (let ((model (bind-object-model offer layout bindings)))
+    (values model (%make-legacy-object-model-binding offer model))))
+(defgeneric release-object-model-binding (offer capability configuration)
+  (:documentation "Release exact binding acquisition authority after consumer
+deactivation, independently of published shutdown. Normal full-GF return is
+ACK; refuse held or unknown ownership by signaling, never normal :RETAINED.
+The default is only the private legacy no-external-state profile. Stateful or
+bulk-owning bindings must supply their owner release operation. Unknown exits
+retain capability, original backing and older construction dependencies."))
+(defmethod release-object-model-binding ((offer t) capability configuration)
+  (declare (ignore offer capability configuration))
+  (error 'construction-rejected :reason :unsupported-object-model-binding-release))
 
 ;;; Normative managed-layout protocol.  Offers, installed layouts and release
 ;;; capabilities remain opaque to this declaration layer.
@@ -135,6 +195,15 @@
 (defgeneric describe-managed-arena-offer (address-space-client offer))
 (defgeneric validate-managed-layout (address-space-client layout))
 (defgeneric install-managed-layout (address-space-client layout))
+(defgeneric install-managed-layout-for-construction
+    (address-space-client layout construction)
+  (:documentation "Construction-aware layout installation. The default calls
+INSTALL-MANAGED-LAYOUT unchanged. A stateful provider registers abort authority
+through CONSTRUCTION before any reservation, mapping or other retained effect."))
+(defmethod install-managed-layout-for-construction
+    ((address-space-client t) layout construction)
+  (declare (ignore construction))
+  (install-managed-layout address-space-client layout))
 (defgeneric release-managed-layout (address-space-client release-capability))
 (defgeneric space-of-reference (layout bound-model start-reference))
 (defgeneric space-of-address (layout address)
@@ -164,8 +233,10 @@ Location owners use it with an already validated borrowed source address."))
 
 ;;; Resource provisioning.  DESCRIPTION is a frozen builder record, and
 ;;; PLACEMENT is NIL or a (BASE . EXCLUSIVE-LIMIT) pair.  The acquisition must
-;;; leave no state if it signals.  Its release capability must be bounded,
-;;; non-failing and idempotent.
+;;; leave no externally retained state throughout the whole handoff (including
+;;; receiver entry/capture) on an unknown exit unless it first
+;;; registers usable abort authority with the builder. Its release capability
+;;; must be bounded, non-failing and idempotent across partial and full effects.
 (defgeneric %acquire-construction-resource
     (clients construction description placement))
 (defgeneric %release-acquired-construction-resource (clients release-capability))

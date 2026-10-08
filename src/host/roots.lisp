@@ -269,7 +269,42 @@
          client *simulator-registration-count*)
         (setf (simulator-root-registration-active-p client) nil)))))
 
+(defun %issued-provider-token-p (client token)
+  ;; Tokens are never reissued: only this consumed prefix proves issuance.
+  ;; Owner/generation alone also match unissued or copied records.
+  (let ((reserve (simulator-root-token-reserve client))
+        (issued (simulator-root-next-token client))
+        (generation (simulator-root-generation client)))
+    (and (simulator-provider-token-p token)
+         (eq client (simulator-provider-token-owner token))
+         (typep reserve 'simple-vector)
+         (typep issued '(integer 0 #.most-positive-fixnum))
+         (<= issued (length reserve))
+         (= (length reserve) (simulator-root-registration-capacity client))
+         (typep generation '(integer 0 #.most-positive-fixnum))
+         (typep (simulator-provider-token-generation token)
+                '(integer 1 #.most-positive-fixnum))
+         (<= (simulator-provider-token-generation token) generation)
+         (let ((position (simulator-provider-token-position token)))
+           (and (typep position '(integer 0 #.most-positive-fixnum))
+                (< position (length (simulator-root-providers client)))))
+         (loop for index below issued thereis (eq token (aref reserve index))))))
+
+(defun %retired-provider-token-p (token)
+  (and (null (simulator-provider-token-active-p token))
+       (null (simulator-provider-token-identity token))
+       (null (simulator-provider-token-provider token))
+       (eql -1 (simulator-provider-token-entry-head token))
+       (eql 0 (simulator-provider-token-entry-count token))
+       (eql 0 (simulator-provider-token-borrowers token))))
+
 (defmethod unregister-root-provider ((client simulator-root-client) token)
+  (unless (%issued-provider-token-p client token)
+    (host-reject :invalid-provider-token))
+  ;; A later whole-GF return can acknowledge retry. This no-effect primary
+  ;; does not acknowledge the earlier call or touch a reused slot/entry chain.
+  (when (%retired-provider-token-p token)
+    (return-from unregister-root-provider (values)))
   (unless (%valid-provider-token client token)
     (host-reject :invalid-provider-token))
   (when (or (plusp (simulator-provider-token-borrowers token))

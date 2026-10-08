@@ -45,6 +45,7 @@
   (let ((slide (clamsara::%plan-slide (r::rig-plan rig))))
     (and (null (clamsara::%slide-cycle slide))
          (every #'null (clamsara::%slide-bank slide))
+         (every #'zerop (clamsara::%slide-numeric-bank slide))
          (every #'null (clamsara::fixed-staging-buffer-owners (clamsara::%slide-buffer slide))))))
 (defun close-rig (rig)
   ;; These are nursery-only profiles: unselected outside allocations still have
@@ -66,7 +67,7 @@
     (let ((result (complete rig)))
       (check (= 16 (cycle-result-count result :reclaimed)) "Wrong charged death bytes")
       (check (= 64 (cycle-result-count result :moved)) "Wrong charged survivor bytes")
-      (check (= (+ extent (* 8 (clamsara::%slide-entries (clamsara::%plan-slide (r::rig-plan rig)))))
+      (check (= (+ extent (clamsara::%slide-map-bytes (clamsara::%plan-slide (r::rig-plan rig))))
                 (cycle-result-count result :ovc-scratch-bytes)) "Scratch maps omitted"))
     (setf a (read-root rig 0) b (read-field rig a :strong))
     (check (and (= base (reference-address model a)) (= (+ base 48) (reference-address model b))) "Objects did not slide left")
@@ -193,32 +194,26 @@
                   (eq cycle (clamsara::%slide-cycle (clamsara::%plan-slide (r::rig-plan rig))))) "Unknown exit lost ownership"))
     (push rig *retained-rigs*)))
 (defun scratch-arithmetic-admission ()
-  ;; Cold public construction proves the complete counter bound without
-  ;; requesting huge backing. One granule/quantum makes the bank itself fit
-  ;; while adding its separately owned payload crosses the fixnum boundary.
-  (let* ((extent (ash 1 (1- (integer-length most-positive-fixnum))))
+  ;; The admitted <=2MiB extent and UB32 root domain supersede the old
+  ;; fixnum-sized root fixture. Keep exact maximum-width cold admission.
+  (let* ((extent (* 2 1024 1024))
          (domain (make-metadata-domain :base 0 :limit extent :granularity extent))
-         (facts (make-nursery-relations :extent extent :granule-size extent
-                                        :packing-quantum extent))
+         (facts (make-nursery-relations :extent extent :granule-size extent :packing-quantum extent))
          (space (make-claimore-nursery-space :name :cold-arithmetic
                   :object-start-map (make-object-start-marks :domain domain)
                   :marks (make-epoch-marks :domain domain) :extent extent
                   :packing-quantum extent :descriptor-capacity 1 :relations facts))
-         (incoming (make-nursery-incoming-directory :space space :capacity 1
-                                                   :movement-capacity 1))
-         ;; N=C=1 gives 4N+4R+3C = 4R+7 cells. The independently bounded
-         ;; payload plus bank uses extent+32R+56 bytes before headers.
-         (last-roots (floor (- most-positive-fixnum extent 56) 32)))
+         (incoming (make-nursery-incoming-directory :space space :capacity 1 :movement-capacity 1)))
     (flet ((construct (roots)
-             (make-claimore-reference-plan :nursery space :incoming incoming
-               :spaces (list space) :ovc-root-capacity roots :trace-capacity 1
-               :conditional-capacity 0 :finalizer-capacity 0 :packing-quantum extent)))
-      (check (typep (construct last-roots) 'clamsara::claimore-sliding-plan)
-             "Last representable aggregate scratch profile rejected")
-      (check (handler-case (progn (construct (1+ last-roots)) nil)
+             (make-claimore-reference-plan :nursery space :incoming incoming :spaces (list space)
+               :ovc-root-capacity roots :trace-capacity 1 :conditional-capacity 0
+               :finalizer-capacity 0 :packing-quantum extent)))
+      (check (typep (construct #xffffffff) 'clamsara::claimore-sliding-plan)
+             "Last UB32 root capacity rejected")
+      (check (handler-case (progn (construct #x100000000) nil)
                (runtime-rejection (condition)
                  (eq :invalid-ovc-binding (runtime-rejection-reason condition))))
-             "OVC admitted overflowing aggregate scratch bytes"))))
+             "OVC admitted a root capacity outside its typed schema"))))
 (defun run-ovc-tests ()
   (scratch-arithmetic-admission)
   (dolist (abi '(:host :word))

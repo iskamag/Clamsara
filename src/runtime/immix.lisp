@@ -52,6 +52,14 @@
    (cursor-line :initform 0 :accessor %immix-cursor-line)
    (last-cursor-line :initform 0 :accessor %immix-last-cursor-line)))
 
+(defmethod deactivate-component :after ((allocator immix-runtime-allocator) context)
+  (declare (ignore context))
+  (setf (%immix-allocator-free allocator) nil) (values))
+(defmethod deactivate-component :after ((space immix-space) context)
+  (declare (ignore context))
+  (setf (%immix-free-lines space) nil (%immix-candidate-free-lines space) nil
+        (%immix-current-cycle space) nil) (values))
+
 (defun %immix-line-count (space)
   (ceiling (%space-extent space) (%immix-line-size space)))
 
@@ -266,7 +274,7 @@ reserved extent."
   ;; authoritative starts and retiring dead representations is now a bounded
   ;; non-failing commit obligation.
   (dotimes (index (%cycle-death-count cycle))
-    (when (eq space (aref (%cycle-death-spaces cycle) index))
+    (when (eq space (%runtime-space-ref (%cycle-death-spaces cycle) index))
       (let ((start (aref (%cycle-death-starts cycle) index)))
         (metadata-reset (%space-object-start-map space)
                         (reference-address (%space-model space) start))

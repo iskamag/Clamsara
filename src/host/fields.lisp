@@ -27,6 +27,16 @@
   (loop for index below (host-model-kind-count model)
         always (%host-field-kind-covered-p field index)))
 
+(defmethod make-metadata-field-offer :before
+    ((model host-bound-object-model) identity width
+     &key legal-values operations orders object-kinds overlaps
+       copy-behavior checkpoint-preservation)
+  (declare (ignore model identity width legal-values operations orders
+                   object-kinds overlaps copy-behavior checkpoint-preservation))
+  ;; Retirement revokes backing; it never turns a bound owner's frozen
+  ;; construction catalogue back into an extensible offered model.
+  (error "A bound object-model field catalogue cannot be extended"))
+
 (defmethod make-metadata-field-offer
     ((model host-object-model) identity width
      &key legal-values operations orders object-kinds overlaps
@@ -84,9 +94,11 @@
       (error "Hosted field does not cover the final object-kind catalogue"))))
 
 (defun %host-field-cell (model field key)
-  (%host-bound-model model)
-  (unless (%simulator-layout-active-p (host-model-layout model))
+  (%host-model model)
+  (unless (and (host-model-layout model)
+               (%simulator-layout-active-p (host-model-layout model)))
     (host-reject :released-layout))
+  (%host-bound-model model)
   (%host-field model field)
   (let* ((address (if (valid-reference-p model key)
                       (reference-address model (normalize-reference model key))

@@ -16,6 +16,11 @@
 (defclass claimore-reference-plan (sequential-runtime-plan)
   ((query :initarg :query :reader %mgc-query)))
 
+(defmethod deactivate-component ((query nursery-mgc-query) construction)
+  (declare (ignore construction))
+  (setf (%mgc-pins query) nil (%mgc-cycle query) nil (%mgc-ready-p query) nil)
+  (fill (%mgc-cursor query) nil) (values))
+
 (declaim (ftype function %make-nursery-slide))
 (defun make-claimore-reference-plan (&key nursery incoming spaces (pass-limit 16) ovc-root-capacity
       root-client coordinator diagnostics registry trace-capacity conditional-capacity
@@ -164,10 +169,11 @@ The reference stop is not an owner-local publisher/reader handshake."
   (ceiling (%space-extent (%mgc-space (%mgc-query plan))) (%plan-packing-quantum plan)))
 (defmethod %plan-collection-space-p ((plan claimore-reference-plan) scope space)
   (declare (ignore scope)) (eq space (%mgc-space (%mgc-query plan))))
-(defmethod %require-plan-allocation-admission ((plan claimore-reference-plan) cycle scope)
+(defmethod %plan-allocation-admission-refusal ((plan claimore-reference-plan) cycle scope)
   (declare (ignore cycle scope))
   ;; Outside initialization also publishes incoming leases; admit all publishers.
-  (unless (%plan-raw-allocations-idle-p plan) (%runtime-reject :allocation-busy))
+  (unless (%plan-raw-allocations-idle-p plan)
+    (return-from %plan-allocation-admission-refusal :allocation-busy))
   (setf (%mgc-ready-p (%mgc-query plan)) nil (%mgc-cycle (%mgc-query plan)) nil) (values))
 (defmethod %finish-allocation-metadata :after ((space runtime-space) context reference)
   (let ((plan (%context-plan context)))
@@ -242,7 +248,7 @@ The reference stop is not an owner-local publisher/reader handshake."
 (defmethod %finish-plan-reclamation :before ((plan claimore-reference-plan) cycle)
   (let ((space (%mgc-space (%mgc-query plan))))
     (dotimes (i (%cycle-death-count cycle))
-      (when (eq space (aref (%cycle-death-spaces cycle) i))
+      (when (eq space (%runtime-space-ref (%cycle-death-spaces cycle) i))
         (%cycle-counter-incf cycle :reclaimed
           (%align-up (object-size (%space-model space) (aref (%cycle-death-starts cycle) i))
                      (%space-packing-quantum space)))))) (values))

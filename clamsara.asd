@@ -13,7 +13,9 @@
 (asdf:defsystem :clamsara/construction/protocol
   :version "0.1.0"
   :depends-on (:clamsara/protocol)
-  :components ((:file "src/construction/protocol")))
+  :serial t
+  :components ((:file "src/construction/protocol")
+               (:file "src/construction/object-model-binding")))
 
 (asdf:defsystem :clamsara/staging-buffer
   :version "0.1.0"
@@ -27,7 +29,19 @@
   :depends-on (:clamsara/staging-buffer)
   :serial t
   :components ((:file "src/models/word-model")
+               (:file "src/models/word-relocation-format")
                (:file "src/models/word-checkpoint")))
+
+(asdf:defsystem :clamsara/staged-read
+  :version "0.1.0"
+  :description "Actual client-owned read borrows over retained staged payload."
+  :depends-on (:clamsara/host :clamsara/word-model)
+  :components ((:file "src/models/staged-read")))
+
+(asdf:defsystem :clamsara/relocation-format
+  :description "Immutable canonical formats and exact staging pool receipts."
+  :depends-on (:clamsara/host)
+  :components ((:file "src/models/relocation-format")))
 
 (asdf:defsystem :clamsara/protocol/test
   :version "0.1.0"
@@ -74,7 +88,7 @@
   :depends-on (:clamsara/host-base)
   :serial t
   :components ((:module "src/runtime" :serial t
-                :components ((:file "protocol") (:file "records") (:file "checkpoint-primitives") (:file "barrier") (:file "finalizers") (:file "trace") (:file "participants") (:file "spaces") (:file "nogc") (:file "immix") (:file "cycle") (:file "allocation")
+                :components ((:file "protocol") (:file "space-storage") (:file "records") (:file "checkpoint-primitives") (:file "barrier") (:file "finalizers") (:file "trace") (:file "participants") (:file "spaces") (:file "nogc") (:file "immix") (:file "cycle") (:file "allocation")
                              (:file "checkpoint-state") (:file "checkpoint")))))
 
 (asdf:defsystem :clamsara/construction/test
@@ -84,7 +98,7 @@
   :perform (asdf:test-op (operation component)
              (declare (ignore operation))
              (uiop:run-program
-              (list "sbcl" "--noinform" "--script"
+              (list "sbcl" "--noinform" "--no-sysinit" "--no-userinit" "--script"
                     (namestring (asdf:system-relative-pathname
                                  component "test/construction/contract.lisp")))
               :output *standard-output* :error-output *error-output*)))
@@ -182,7 +196,7 @@
 
 (asdf:defsystem :clamsara/claimore/ovc
   :description "Precise stopped sliding nursery driver with full metadata refresh"
-  :depends-on (:clamsara/claimore/mgc)
+  :depends-on (:clamsara/claimore/mgc :clamsara/relocation-format)
   :components ((:file "src/claimore/ovc")))
 
 (asdf:defsystem :clamsara/claimore/ovc/test
@@ -192,6 +206,42 @@
              (declare (ignore operation component))
              (unless (uiop:symbol-call :clamsara.claimore.ovc.test :run-ovc-tests)
                (error "Claimore OVC histories failed"))))
+
+(asdf:defsystem :clamsara/claimore/typed-ovc/test
+  :depends-on (:clamsara/claimore/ovc/test :clamsara/staged-read)
+  :components ((:file "test/claimore/typed-ovc"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (unless (uiop:symbol-call :clamsara.claimore.typed-ovc.test :run-typed-ovc-tests)
+               (error "Typed OVC histories failed"))))
+
+(asdf:defsystem :clamsara/claimore/retained-view
+  :version "0.1.0"
+  :description "Retained immutable nursery source/payload/root view mechanism."
+  :depends-on (:clamsara/claimore/ovc :clamsara/staged-read)
+  :components ((:file "src/claimore/retained-view")))
+
+(asdf:defsystem :clamsara/claimore/retained-view/test
+  :depends-on (:clamsara/claimore/retained-view :clamsara/claimore/relations/test)
+  :components ((:file "test/claimore/retained-view"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (unless (uiop:symbol-call :clamsara.claimore.retained-view.test :run-retained-view-tests)
+               (error "Retained nursery view histories failed"))))
+
+(asdf:defsystem :clamsara/claimore/required-publication
+  :description "Required exact-view publication before local MGC stop release"
+  :depends-on (:clamsara/claimore/retained-view)
+  :components ((:file "src/claimore/required-publication")))
+
+(asdf:defsystem :clamsara/claimore/required-publication/test
+  :depends-on (:clamsara/claimore/required-publication :clamsara/claimore/retained-view/test)
+  :components ((:file "test/claimore/required-publication"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (unless (uiop:symbol-call :clamsara.claimore.required-publication.test
+                                     :run-required-publication-tests)
+               (error "Required MGC publication histories failed"))))
 
 (asdf:defsystem :clamsara
   :version "0.1.0"
@@ -254,6 +304,16 @@
              (declare (ignore operation component))
              (unless (uiop:symbol-call :clamsara.runtime.staged-borrow.test :run-staged-borrow-tests)
                (error "Staged scalar borrow histories failed"))))
+
+(asdf:defsystem :clamsara/runtime/staging-geometry/test
+  :version "0.1.0"
+  :depends-on (:clamsara/runtime/staging-admission/test :clamsara/runtime/staged-borrow/test
+               :clamsara/runtime/staging-checkpoint/test :clamsara/staged-read)
+  :components ((:file "test/runtime/staging-geometry"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (unless (uiop:symbol-call :clamsara.runtime.staging-geometry.test :run-staging-geometry-tests)
+               (error "Staged backing geometry failed"))))
 
 (asdf:defsystem :clamsara/runtime/test
   :version "0.1.0"
@@ -319,13 +379,16 @@
   :version "0.1.0"
   :depends-on (:clamsara/host-base)
   :serial t
-  :components ((:file "test/host/roots") (:file "test/host/coordination"))
+  :components ((:file "test/host/roots") (:file "test/host/coordination")
+               (:file "test/host/root-unregister"))
   :perform (asdf:test-op (operation component)
              (declare (ignore operation component))
              (unless (and (uiop:symbol-call :clamsara.host.test
                                            :run-v14-root-host-contracts)
                           (uiop:symbol-call :clamsara.host.coordination.test
-                                           :run-v14-coordination-host-contracts))
+                                           :run-v14-coordination-host-contracts)
+                          (uiop:symbol-call :clamsara.host.unregister.test
+                                           :run-root-unregister-tests))
                (error "Host contracts failed"))))
 
 (asdf:defsystem :clamsara/acceptance/test
@@ -359,6 +422,8 @@
   :description "Current rewrite contracts; not full benchmark/target acceptance."
   :depends-on (:clamsara)
   :in-order-to ((asdf:test-op (asdf:test-op :clamsara/protocol/test)
+                             (asdf:test-op :clamsara/host/default-storage/test)
+                             (asdf:test-op :clamsara/host/runtime-planes/test)
                              (asdf:test-op :clamsara/claimore/peel/test)
                              (asdf:test-op :clamsara/claimore/relations/test)
                              (asdf:test-op :clamsara/claimore/incoming/test)
@@ -366,8 +431,22 @@
                              (asdf:test-op :clamsara/claimore/rebuild/test)
                              (asdf:test-op :clamsara/claimore/mgc/test)
                              (asdf:test-op :clamsara/claimore/ovc/test)
+                             (asdf:test-op :clamsara/claimore/typed-ovc/test)
+                             (asdf:test-op :clamsara/claimore/publication/test)
+                             (asdf:test-op :clamsara/claimore/publication-cycle/test)
+                             (asdf:test-op :clamsara/claimore/retained-view/test)
+                             (asdf:test-op :clamsara/claimore/required-publication/test)
+                             (asdf:test-op :clamsara/claimore/publication-views/test)
+                             (asdf:test-op :clamsara/runtime/collection-refusals/test)
                              (asdf:test-op :clamsara/construction/test)
+                             (asdf:test-op :clamsara/construction/acquisition/test)
+                             (asdf:test-op :clamsara/construction/host-acquisition/test)
+                             (asdf:test-op :clamsara/construction/final-constraints/test)
+                             (asdf:test-op :clamsara/construction/typed-storage/test)
+                             (asdf:test-op :clamsara/construction/model-binding/test)
+                             (asdf:test-op :clamsara/runtime/completed-backing/test)
                              (asdf:test-op :clamsara/host/test)
+                             (asdf:test-op :clamsara/host/coordinator-retirement/test)
                              (asdf:test-op :clamsara/host/atomics/test)
                              (asdf:test-op :clamsara/host/fields/test)
                              (asdf:test-op :clamsara/runtime/test)
@@ -385,6 +464,7 @@
                              (asdf:test-op :clamsara/runtime/staging-admission/test)
                              (asdf:test-op :clamsara/runtime/staging-checkpoint/test)
                              (asdf:test-op :clamsara/runtime/staged-borrow/test)
+                             (asdf:test-op :clamsara/runtime/staging-geometry/test)
                              (asdf:test-op :clamsara/runtime/reference-identity/test)
                              (asdf:test-op :clamsara/runtime/reference-interpretation/test)
                              (asdf:test-op :clamsara/word-model/test)
@@ -532,6 +612,68 @@
                                       :run-v14-atomics-host-contracts)
                (error "Atomic-place contracts failed"))))
 
+(asdf:defsystem :clamsara/host/concurrent-atomics
+  :version "0.1.0"
+  :depends-on (:clamsara/protocol)
+  :components ((:file "src/host/concurrent-atomics")))
+
+(asdf:defsystem :clamsara/claimore/publication
+  :version "0.1.0"
+  :depends-on (:clamsara/runtime)
+  :components ((:file "src/claimore/publication")))
+
+(asdf:defsystem :clamsara/claimore/publication/test
+  :version "0.1.0"
+  :depends-on (:clamsara/claimore/publication :clamsara/host/concurrent-atomics
+               :clamsara/claimore/incoming/test)
+  :components ((:file "test/claimore/publication"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (unless (uiop:symbol-call :clamsara.claimore.publication.test :run-publication-tests)
+               (error "Claimore owner publication failed"))))
+
+(asdf:defsystem :clamsara/claimore/publication-cycle
+  :version "0.1.0"
+  :depends-on (:clamsara/claimore/publication :clamsara/claimore/ovc)
+  :components ((:file "src/claimore/publication-cycle")))
+
+(asdf:defsystem :clamsara/claimore/publication-cycle/test
+  :version "0.1.0"
+  :depends-on (:clamsara/claimore/publication-cycle :clamsara/host/concurrent-atomics
+               :clamsara/claimore/mgc/test)
+  :components ((:file "test/claimore/publication-cycle"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (unless (uiop:symbol-call :clamsara.claimore.publication-cycle.test
+                                      :run-publication-cycle-tests)
+               (error "Claimore collection publication binding failed"))))
+
+(asdf:defsystem :clamsara/claimore/publication-views
+  :version "0.1.0"
+  :depends-on (:clamsara/claimore/publication-cycle :clamsara/claimore/retained-view)
+  :components ((:file "src/claimore/publication-views")))
+
+(asdf:defsystem :clamsara/claimore/publication-views/test
+  :version "0.1.0"
+  :depends-on (:clamsara/claimore/publication-views :clamsara/host/concurrent-atomics
+               :clamsara/claimore/retained-view/test)
+  :components ((:file "test/claimore/publication-views"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (unless (uiop:symbol-call :clamsara.claimore.publication-views.test
+                                      :run-publication-view-tests)
+               (error "Claimore publication and retained view composition failed"))))
+
+(asdf:defsystem :clamsara/runtime/collection-refusals/test
+  :version "0.1.0"
+  :depends-on (:clamsara/claimore/publication-cycle/test)
+  :components ((:file "test/runtime/collection-refusals"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (unless (uiop:symbol-call :clamsara.runtime.collection-refusals.test
+                                      :run-collection-refusal-tests)
+               (error "Owned public collection refusals failed"))))
+
 (asdf:defsystem :clamsara/runtime/participants/test
   :version "0.1.0"
   :depends-on (:clamsara/quality/support)
@@ -673,6 +815,15 @@
                                             :run-retained-failure-test))
                (error "Collector lifecycle tests failed"))))
 
+(asdf:defsystem :clamsara/runtime/completed-backing/test
+  :version "0.1.0"
+  :depends-on (:clamsara/quality/support :clamsara/word-model :clamsara/claimore/retained-view/test)
+  :components ((:file "test/runtime/completed-backing"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (unless (uiop:symbol-call :clamsara.runtime.completed-backing.test :run-completed-backing-tests)
+               (error "Completed backing retirement failed"))))
+
 (asdf:defsystem :clamsara/tools
   :version "0.1.0"
   :description "Native development diagnostics, not collector entry code."
@@ -691,6 +842,16 @@
   :version "0.1.0"
   :depends-on (:clamsara)
   :components ((:file "test/quality/support")))
+
+(asdf:defsystem :clamsara/host/coordinator-retirement/test
+  :version "0.1.0"
+  :depends-on (:clamsara/quality/support)
+  :components ((:file "test/host/coordinator-retirement"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (unless (uiop:symbol-call :clamsara.host.coordinator-retirement.test
+                                      :run-coordinator-retirement-tests)
+               (error "Coordinator retirement histories failed"))))
 
 (asdf:defsystem :clamsara/host/fields/test
   :depends-on (:clamsara/quality/support)
@@ -734,6 +895,20 @@
              (declare (ignore operation component))
              (uiop:symbol-call :clamsara.structure.test :run-structure-tests)))
 
+(asdf:defsystem :clamsara/host/default-storage/test
+  :depends-on (:clamsara/quality/support)
+  :components ((:file "test/host/default-storage"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (uiop:symbol-call :clamsara.host.default-storage.test :run-default-storage-tests)))
+
+(asdf:defsystem :clamsara/host/runtime-planes/test
+  :depends-on (:clamsara/quality/support)
+  :components ((:file "test/host/runtime-planes"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (uiop:symbol-call :clamsara.host.runtime-planes.test :run-runtime-plane-tests)))
+
 (asdf:defsystem :clamsara/quality/model-resources/test
   :version "0.1.0"
   :depends-on (:clamsara/quality/support)
@@ -749,11 +924,16 @@
   :description "Bounded adapter regressions, not the full benchmark gate."
   :depends-on (:clamsara/workload)
   :components ((:file "test/workload/adapter") (:file "test/workload/values")
-               (:file "test/workload/teardown") (:file "test/workload/code-roots")
+               (:file "test/workload/teardown") (:file "test/workload/construction")
+               (:file "test/workload/installations")
+               (:file "test/workload/code-roots")
                (:file "test/workload/selectors") (:file "test/workload/numbers")
                (:file "test/workload/rest")
                (:file "test/workload/arguments")
-               (:file "test/workload/mapc") (:file "test/workload/mapc-capacity"))
+               (:file "test/workload/mapc") (:file "test/workload/mapc-capacity")
+               (:file "test/workload/provider-retirement")
+               (:file "test/workload/runtime-retirement"
+                :depends-on ("test/workload/provider-retirement")))
   :perform (asdf:test-op (operation component)
              (declare (ignore operation component))
              (unless (and (uiop:symbol-call :clamsara.workload.adapter.test
@@ -762,6 +942,10 @@
                                            :run-workload-value-lifetime-tests)
                           (uiop:symbol-call :clamsara.workload.teardown.test
                                            :run-workload-teardown-tests)
+                          (uiop:symbol-call :clamsara.workload.construction.test
+                                           :run-workload-construction-tests)
+                          (uiop:symbol-call :clamsara.workload.installations.test
+                                           :run-workload-installation-tests)
                           (uiop:symbol-call :clamsara.workload.code-roots.test
                                            :run-workload-code-root-tests)
                           (uiop:symbol-call :clamsara.workload.selectors.test
@@ -775,8 +959,30 @@
                           (uiop:symbol-call :clamsara.workload.mapc.test
                                            :run-workload-mapc-tests)
                           (uiop:symbol-call :clamsara.workload.mapc-capacity.test
-                                           :run-workload-mapc-capacity-tests))
+                                           :run-workload-mapc-capacity-tests)
+                          (uiop:symbol-call :clamsara.workload.provider-retirement.test
+                                           :run-provider-retirement-tests)
+                          (uiop:symbol-call :clamsara.workload.runtime-retirement.test
+                                           :run-runtime-retirement-tests))
                (error "Workload adapter tests failed"))))
+
+(asdf:defsystem :clamsara/workload/construction/test
+  :depends-on (:clamsara/workload)
+  :components ((:file "test/workload/construction"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (unless (uiop:symbol-call :clamsara.workload.construction.test
+                                      :run-workload-construction-tests)
+               (error "Workload construction ownership tests failed"))))
+
+(asdf:defsystem :clamsara/workload/installations/test
+  :depends-on (:clamsara/workload)
+  :components ((:file "test/workload/installations"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (unless (uiop:symbol-call :clamsara.workload.installations.test
+                                      :run-workload-installation-tests)
+               (error "Workload installation ownership tests failed"))))
 
 (asdf:defsystem :clamsara/generational
   :version "0.1.0"
@@ -900,13 +1106,16 @@
   :depends-on (:clamsara/quality/support)
   :serial t
   :components ((:file "test/quality/finalizers")
-               (:file "test/quality/finalizer-index"))
+               (:file "test/quality/finalizer-index")
+               (:file "test/quality/root-unregister"))
   :perform (asdf:test-op (operation component)
              (declare (ignore operation component))
              (unless (and (uiop:symbol-call :clamsara.quality.finalizers
                                            :run-finalizer-registration-tests)
                           (uiop:symbol-call :clamsara.quality.finalizer-index
-                                           :run-finalizer-index-tests))
+                                           :run-finalizer-index-tests)
+                          (uiop:symbol-call :clamsara.quality.root-unregister.test
+                                           :run-finalizer-unregister-tests))
                (error "Finalizer registration tests failed"))))
 
 (asdf:defsystem :clamsara/quality/finalizer-drain/test
@@ -922,3 +1131,46 @@
                           (uiop:symbol-call :clamsara.quality.finalizer-history
                                             :run-finalizer-history-tests))
                (error "Finalizer drain tests failed"))))
+
+(asdf:defsystem :clamsara/construction/acquisition/test
+  :depends-on (:clamsara/construction)
+  :components ((:file "test/construction/acquisition"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (uiop:symbol-call :clamsara.construction.acquisition.test :run-acquisition-tests)))
+
+(asdf:defsystem :clamsara/construction/host-acquisition/test
+  :depends-on (:clamsara/quality/support)
+  :components ((:file "test/construction/host-acquisition"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (uiop:symbol-call :clamsara.construction.host-acquisition.test :run-host-acquisition-tests)))
+
+(asdf:defsystem :clamsara/construction/final-constraints/test
+  :depends-on (:clamsara/construction/host-acquisition/test)
+  :components ((:file "test/construction/final-constraints"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (uiop:symbol-call :clamsara.construction.final-constraints.test
+                              :run-final-constraint-tests)))
+
+(asdf:defsystem :clamsara/construction/typed-storage/test
+  :depends-on (:clamsara/construction/host-acquisition/test :clamsara/claimore/relations/test)
+  :components ((:file "test/construction/typed-storage"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (uiop:symbol-call :clamsara.construction.typed-storage.test :run-typed-storage-tests)))
+
+(asdf:defsystem :clamsara/construction/model-binding/test
+  :depends-on (:clamsara/quality/support :clamsara/word-model)
+  :serial t
+  :components ((:file "test/construction/model-binding")
+               (:file "test/construction/model-binding-tuples")
+               (:file "test/construction/model-binding-cap-expiry")
+               (:file "test/construction/model-binding-cap-fence"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (uiop:symbol-call :clamsara.construction.model-binding.test :run-model-binding-tests)
+             (uiop:symbol-call :clamsara.construction.model-binding-tuples.test :run-model-binding-tuple-tests)
+             (uiop:symbol-call :clamsara.construction.model-binding-cap-expiry.test :run-model-binding-cap-expiry-tests)
+             (uiop:symbol-call :clamsara.construction.model-binding-cap-fence.test :run-model-binding-cap-fence-tests)))

@@ -22,7 +22,8 @@
   clients construction identity handle physical-padding auxiliary-reserve
   manifest manifest-seen (closed-p nil) (released-p nil))
 
-(defun %host-object-storage (object)
+(defgeneric %host-object-storage (object))
+(defmethod %host-object-storage ((object t))
   ;; Construction-only explicit primitive ownership, not arbitrary graph walk.
   #+sbcl
   (cond
@@ -46,6 +47,26 @@
     (error 'construction-rejected :reason :host-capacity-overflow))
   n)
 
+(defun %host-resource-element-type (representation)
+  ;; Standard array type specifiers declare actual backing, not a boxed vector
+  ;; whose values merely happen to fit. Other clients may support other types.
+  (case representation
+    (:packed-bit-vector (values 'bit 1 0))
+    ((:scalar-bit-vector :runtime-index-vector) (values t 64 0))
+    ((:forwarding-vector :runtime-object-vector) (values t 64 nil))
+    (otherwise
+     (let* ((types '((bit . 1)
+                    ((unsigned-byte 8) . 8) ((unsigned-byte 16) . 16)
+                    ((unsigned-byte 32) . 32) ((unsigned-byte 64) . 64)
+                    ((signed-byte 8) . 8) ((signed-byte 16) . 16)
+                    ((signed-byte 32) . 32) ((signed-byte 64) . 64)))
+            (entry (find representation types :test #'equal
+                         :key (lambda (entry) (list 'simple-array (car entry) '(*))))))
+       (unless (and entry
+                    (equal (car entry) (upgraded-array-element-type (car entry))))
+         (error 'construction-rejected :reason :unsupported-resource-representation))
+       (values (car entry) (cdr entry) 0)))))
+
 (defmethod %acquire-construction-resource
     ((clients simulator-clients) construction description placement)
   (unless (and (eq :sequential-host (construction-client-profile clients))
@@ -58,18 +79,10 @@
   (let* ((entries (%host-checked-size (%resource-description-logical-entry-bound description)))
          (minimum (%host-checked-size (%resource-description-minimum-physical-bytes description)))
          (auxiliary (%host-checked-size (%resource-description-auxiliary-bytes description)))
-         (representation (%resource-description-representation description))
-         (element-type (case representation
-                         (:packed-bit-vector 'bit)
-                         ((:scalar-bit-vector :forwarding-vector
-                           :runtime-object-vector :runtime-index-vector) t)
-                         (otherwise
-                          (error 'construction-rejected
-                                 :reason :unsupported-resource-representation))))
-         (initial (case representation
-                    ((:forwarding-vector :runtime-object-vector) nil)
-                    (otherwise 0))))
-    (%host-checked-size (+ minimum auxiliary (* entries (if (eq element-type 'bit) 1 8))))
+         (representation (%resource-description-representation description)))
+   (multiple-value-bind (element-type element-bits initial)
+       (%host-resource-element-type representation)
+    (%host-checked-size (+ minimum auxiliary (ceiling (* entries element-bits) 8)))
     ;; All allocation is still private. Signaling retains no installed state.
     (let* ((handle (make-array entries :element-type element-type :initial-element initial))
            (handle-bytes (%host-object-storage handle))
@@ -85,21 +98,41 @@
                         :manifest-seen (make-hash-table :test #'eq))))
       (values handle (+ handle-bytes (if padding (%host-object-storage padding) 0))
               entries (+ (%host-object-storage reserve) (%host-object-storage capability))
-              capability))))
+              capability)))))
 
 (defun %register-resource-auxiliary (construction identity object)
-  (let* ((state (gethash identity (%context-resources construction)))
+  (let* ((owner (%construction-storage-owner object))
+         (state (gethash identity (%context-resources construction)))
          (resource (and state (%resource-state-release-capability state))))
     (unless (and (eq :building (%context-state construction))
                  (%simulator-resource-p resource)
                  (not (%simulator-resource-closed-p resource))
                  (not (%simulator-resource-released-p resource)))
       (error 'construction-rejected :reason :auxiliary-registration-closed))
-    (unless (or (eq object (%simulator-resource-handle resource))
-                (gethash object (%simulator-resource-manifest-seen resource)))
-      (setf (gethash object (%simulator-resource-manifest-seen resource)) t)
-      (push object (%simulator-resource-manifest resource)))
+    (unless (or (eq owner (%simulator-resource-handle resource))
+                (gethash owner (%simulator-resource-manifest-seen resource)))
+      (setf (gethash owner (%simulator-resource-manifest-seen resource)) t)
+      (push owner (%simulator-resource-manifest resource)))
     object))
+
+(defun %simulator-auxiliary-retains-object-p (construction object)
+  "Cold exact owner proof; lifecycle state alone does not retain an original."
+  ;; This private owner proof can be the last check before primitive detach.
+  ;; It must not invoke ordinary getters that could replace fields afterward.
+  (let* ((configuration (slot-value construction 'configuration))
+         (state (gethash :configuration-auxiliary (slot-value construction 'resources)))
+         (resource (and state (%resource-state-release-capability state))))
+    (and object state (%resource-state-acquired-p state)
+         (not (%resource-state-released-p state))
+         (%simulator-resource-p resource)
+         (eq construction (%simulator-resource-construction resource))
+         (eq :configuration-auxiliary (%simulator-resource-identity resource))
+         (eq (%simulator-resource-clients resource)
+             (slot-value configuration 'clients))
+         (%simulator-resource-closed-p resource)
+         (not (%simulator-resource-released-p resource))
+         (typep (%simulator-resource-manifest resource) 'simple-vector)
+         (not (null (find object (%simulator-resource-manifest resource) :test #'eq))))))
 
 (defun %close-resource-manifests (construction)
   ;; Called after all initialization, before validation and immutable account.
@@ -115,10 +148,11 @@
                                  (%simulator-resource-auxiliary-reserve resource)
                                  resource))
              (when object
+               (let ((object (%construction-storage-owner object)))
                (multiple-value-bind (owner present-p) (gethash object owners)
                  (when (and present-p (not (eql identity owner)))
                    (error 'construction-rejected :reason :duplicate-resource-storage))
-                 (setf (gethash object owners) identity)))))))
+                 (setf (gethash object owners) identity))))))))
      (%context-resources construction))
     (maphash
      (lambda (identity state)

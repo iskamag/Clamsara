@@ -173,6 +173,10 @@
 (defun future-plane (model)
   (if (typep model 'clamsara::host-object-model) (clamsara::host-model-future-stages model)
       (clamsara.word-model::future-stages model)))
+(defun future-code (model stage)
+  (if (typep model 'clamsara::host-object-model)
+      (if stage (1+ (clamsara::host-staged-object-pool-index stage)) 0)
+      stage))
 (defun identity-history (factory starts)
   (let ((clamsara.runtime.location-handle-lifecycle.test::*mutable-id* (list :stable)))
     (with-quality-world (world :algorithm :marksweep :object-starts starts :model-factory factory :configure-model #'configure)
@@ -185,17 +189,18 @@
         ;; A real carried generation at the finite endpoint, without an enormous loop.
         (setf (model-generation model address) most-positive-fixnum)
         (refused model stage address :generation-exhausted)
-        (check (every #'null plane) "Generation exhaustion retained a partial reservation")
+        (check (every (lambda (value) (eql value (future-code model nil))) plane)
+               "Generation exhaustion retained a partial reservation")
         (setf (model-generation model address) old-generation)
         (let* ((future (reserve model stage address)) (lease (acquire model stage :strong :strong future))
-               (cell (position stage plane :test #'eq)))
+               (cell (position (future-code model stage) plane :test #'eql)))
           (check (reference-encoding-equal-p model source future) "Same-address encoding changed")
           (check (rejected-p (lambda () (retire-object-representation model source))) "Published representation retired")
           ;; Exact loss of the owner's index cannot cause prefix cleanup.
-          (setf (aref plane cell) nil)
+          (setf (aref plane cell) (future-code model nil))
           (check-equal '(nil :failed :reservation-lost) (multiple-value-list (release-staged-object model stage)))
-          (check (find stage plane :test #'eq) "Lost reservation cleared its remaining extent")
-          (setf (aref plane cell) stage) ; undo only this test's exact corruption
+          (check (find (future-code model stage) plane :test #'eql) "Lost reservation cleared its remaining extent")
+          (setf (aref plane cell) (future-code model stage)) ; undo only this test's exact corruption
           (map-staged-reference-locations model stage
             (lambda (id loc) (declare (ignore id)) (store-reference-raw model loc :same-address)))
           (remove-old world source)
@@ -215,7 +220,8 @@
           (assert-value model lease :same-address)
           (check (eq :stale (call-with-reference-location model old-lease #'values)) "Restore revived the old incarnation")
           (release-reference-location-handle model lease) (release-reference-location-handle model old-lease)
-          (check (every #'null plane) "Released reservation kept temporary entries"))
+          (check (every (lambda (value) (eql value (future-code model nil))) plane)
+                 "Released reservation kept temporary entries"))
         (format t "~&STAGING-DESTINATION-IDENTITY ~A/~A PASS~%" (if (eq factory #'host-offer) :host :word) starts)))))
 
 (defvar *route-hook* nil)

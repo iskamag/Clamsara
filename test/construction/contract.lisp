@@ -144,6 +144,15 @@
 (defclass %ct-model () ())
 (defclass %ct-bound-model ()
   ((layout :initarg :layout) (bindings :initarg :bindings)))
+(defmethod bound-object-model-retirement-readiness ((model %ct-bound-model) configuration)
+  ;; This independent construction owner has only frozen binding geometry;
+  ;; it exposes no runtime borrow, handle, staging or consumer operations.
+  (declare (ignore model configuration))
+  (values :complete nil))
+(defmethod release-bound-object-model ((model %ct-bound-model) configuration)
+  (declare (ignore configuration))
+  (setf (slot-value model 'layout) nil (slot-value model 'bindings) nil)
+  (values :complete nil))
 (defmethod make-object-start-binding
     ((model %ct-model) space metadata)
   (declare (ignore model))
@@ -156,6 +165,9 @@
   (declare (ignore model))
   (push '(:bind :model) *ct-log*)
   (make-instance '%ct-bound-model :layout layout :bindings (copy-seq bindings)))
+
+(defmethod bound-object-model-layout ((model %ct-bound-model))
+  (slot-value model 'layout))
 
 (defun %register-installed-layout-auxiliary (construction layout identity)
   (%register-resource-auxiliary construction identity layout)

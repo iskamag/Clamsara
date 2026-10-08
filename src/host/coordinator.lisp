@@ -6,6 +6,8 @@
 (defclass simulator-coordinator (coordinator)
   ((roots :initarg :roots :reader simulator-coordinator-roots)
    (coverage :initarg :coverage :reader simulator-coordinator-coverage)
+   ;; Immutable reserve geometry outlives its retired record bank.
+   (stop-capacity :initarg :stop-capacity :reader simulator-stop-capacity)
    (base :initarg :base :reader simulator-stop-base)
    (next :initform 0 :accessor simulator-stop-next)
    (await-bound :initarg :await-bound :reader simulator-await-bound)
@@ -31,7 +33,8 @@
       (host-reject :invalid-coordinator-bound))
     (let* ((coverage (make-array stop-capacity))
            (coordinator (make-instance 'simulator-coordinator :roots roots
-                         :coverage coverage :base base :await-bound bound
+                         :coverage coverage :stop-capacity stop-capacity
+                         :base base :await-bound bound
                          :joined (make-array provider-capacity :element-type 'bit
                                              :initial-element 0)
                          :wake-counts (make-array provider-capacity :initial-element 0))))
@@ -118,11 +121,21 @@
 (defmethod release-safepoint ((coordinator simulator-coordinator) token)
   ;; The retained finite reserve identifies every admitted token, including
   ;; exact repeats older than the current stop. No token identity is reused.
-  (unless (and (typep token 'fixnum)
+  (unless (and (%simulator-stop-geometry-valid-p coordinator)
+               (typep token 'fixnum)
                (<= (simulator-stop-base coordinator) token)
                (< token (+ (simulator-stop-base coordinator)
                            (simulator-stop-next coordinator))))
     (return-from release-safepoint :invalid))
+  ;; Successful bank retirement proved the complete issued prefix terminal.
+  ;; The immutable interval and never-reissued NEXT retain exact repeat
+  ;; admission without holding all unused coverage records. This is a new
+  ;; no-effect invocation, not acknowledgement of any earlier qualified exit.
+  (when (null (simulator-coordinator-coverage coordinator))
+    (return-from release-safepoint
+      (if (and (simulator-coordinator-retired-p coordinator)
+               (%simulator-coordinator-drained-p coordinator))
+          :already-released :invalid)))
   (let ((coverage (aref (simulator-coordinator-coverage coordinator)
                         (- token (simulator-stop-base coordinator)))))
     (when (simulator-coverage-terminal-result coverage)
@@ -161,11 +174,107 @@
                (eq (simulator-coordinator-roots coordinator)
                    (construction-root-client (configuration-clients configuration))))
     (error 'construction-rejected :reason :unsupported-coordinator-profile)))
-(defmethod deactivate-component :before ((coordinator simulator-coordinator) context)
-  (declare (ignore context))
-  (when (member (simulator-stop-state coordinator) '(:pending :covered :coverage-failed))
+(defun %simulator-stop-geometry-values-valid-p (base capacity next current)
+  (and (typep base '(integer 1 #.most-positive-fixnum))
+         (typep capacity '(integer 1 #.most-positive-fixnum))
+         (<= capacity (- most-positive-fixnum base))
+         (typep next 'fixnum) (<= 0 next capacity)
+         (if (zerop next)
+             (null current)
+             (eql current (+ base next -1)))))
+
+(defun %simulator-stop-geometry-valid-p (coordinator)
+  (%simulator-stop-geometry-values-valid-p
+   (simulator-stop-base coordinator) (simulator-stop-capacity coordinator)
+   (simulator-stop-next coordinator) (simulator-current-stop coordinator)))
+
+(defun %simulator-coordinator-state-drained-p
+    (coordinator bank roots base capacity next current state retired-p)
+  ;; One pure state algorithm serves full getter queries and the last primitive
+  ;; owner check. No callback or GF is invoked while traversing actual records.
+  (and (%simulator-stop-geometry-values-valid-p base capacity next current)
+       (if (zerop next) (eq :idle state) (member state '(:released :cancelled)))
+         (if (null bank)
+             retired-p
+             (and (typep bank 'simple-vector)
+                  (= (length bank) capacity)
+                  (loop for record across bank for index from 0
+                        always
+                        (and (simulator-coverage-p record)
+                             (eq coordinator (simulator-coverage-coordinator record))
+                             (eq roots (simulator-coverage-roots record))
+                             (eql (+ base index) (simulator-coverage-token record))
+                             (typep (simulator-coverage-root-generation record)
+                                    '(integer 0 #.most-positive-fixnum))
+                             (eql 0 (simulator-coverage-borrowers record))
+                             (not (simulator-coverage-protected-p record))
+                             (not (simulator-coverage-correction-failed-p record))
+                             (if (< index next)
+                                 (and (member (simulator-coverage-terminal-result record)
+                                              '(:released :cancelled))
+                                      (or (/= index (1- next))
+                                          (eq state
+                                              (simulator-coverage-terminal-result record))))
+                                 (null (simulator-coverage-terminal-result record)))))))))
+
+(defun %simulator-coordinator-drained-p (coordinator)
+  (%simulator-coordinator-state-drained-p
+   coordinator (simulator-coordinator-coverage coordinator)
+   (simulator-coordinator-roots coordinator) (simulator-stop-base coordinator)
+   (simulator-stop-capacity coordinator) (simulator-stop-next coordinator)
+   (simulator-current-stop coordinator) (simulator-stop-state coordinator)
+   (simulator-coordinator-retired-p coordinator)))
+(defmethod drain-component ((coordinator simulator-coordinator) configuration)
+  (declare (ignore configuration))
+  (if (%simulator-coordinator-drained-p coordinator)
+      (values :complete nil)
+      (values :retained :coordinator-stop-retained)))
+(defmethod deactivate-component ((coordinator simulator-coordinator) context)
+  (unless (%simulator-coordinator-drained-p coordinator)
     (host-reject :coordinator-stop-retained))
-  (setf (simulator-coordinator-retired-p coordinator) t))
+  (let* ((bank (simulator-coordinator-coverage coordinator))
+        (joined (simulator-joined-providers coordinator))
+        (configuration (simulator-coordinator-configuration coordinator))
+        (published-retirement-p
+          (and (eq :closing (%context-state context))
+               (eq configuration (construction-configuration context)))))
+    (when published-retirement-p
+      ;; State alone does not prove custody. The independently registered
+      ;; exact originals survive every remaining qualifier and retry. Private
+      ;; initialization unwind may precede this inventory: keep its bank.
+      (unless (and (or (null bank) (%simulator-auxiliary-retains-object-p context bank))
+                   (or (null joined) (%simulator-auxiliary-retains-object-p context joined)))
+        (host-reject :coordinator-backing-not-retained)))
+    (call-next-method)
+    (unless (and (%simulator-coordinator-drained-p coordinator)
+                 (eq bank (simulator-coordinator-coverage coordinator))
+                 (eq joined (simulator-joined-providers coordinator)))
+      (host-reject :coordinator-retirement-state-changed))
+    ;; All full owner queries are finished. A late getter may itself replace
+    ;; fields or mutate records; compare the actual owner and re-run the same
+    ;; pure drain algorithm immediately before primitive commit. The host
+    ;; resource proof also reads actual owner fields, with no getter callback.
+    (unless (and (eq bank (slot-value coordinator 'coverage))
+                 (eq joined (slot-value coordinator 'joined))
+                 (%simulator-coordinator-state-drained-p
+                  coordinator bank (slot-value coordinator 'roots)
+                  (slot-value coordinator 'base) (slot-value coordinator 'stop-capacity)
+                  (slot-value coordinator 'next) (slot-value coordinator 'current)
+                  (slot-value coordinator 'state) (slot-value coordinator 'retired-p))
+                 (eq published-retirement-p
+                     (and (eq :closing (slot-value context 'state))
+                          (eq configuration (slot-value coordinator 'configuration))
+                          (eq configuration (slot-value context 'configuration))
+                          (eq context (slot-value configuration 'construction))))
+                 (or (not published-retirement-p)
+                     (and (or (null bank) (%simulator-auxiliary-retains-object-p context bank))
+                          (or (null joined) (%simulator-auxiliary-retains-object-p context joined)))))
+      (host-reject :coordinator-retirement-state-changed))
+    (setf (slot-value coordinator 'retired-p) t)
+    (when published-retirement-p
+      (setf (slot-value coordinator 'coverage) nil
+            (slot-value coordinator 'joined) nil)))
+  (values))
 
 (defmethod retain-checkpoint-actor-coverage
     ((coordinator simulator-coordinator) plan actor coverage)

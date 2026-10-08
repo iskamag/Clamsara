@@ -11,6 +11,12 @@
 (defgeneric refill-mutator (allocator context request))
 (defgeneric make-cycle-result-record (collection-owner))
 (defgeneric cycle-result-owner (result-record))
+(defgeneric collection-refusal-condition (refusal-owner reason)
+  (:documentation "Return an immutable cold-owned condition for an admitted reason, or NIL.
+This is data ownership, not permission to infer clean failure from a condition."))
+(defgeneric reject-collection (result-record reason)
+  (:documentation "Signal the owned collection refusal after every surrounding owner settles.
+Bounded owners reuse immutable cold conditions; unsupported reasons retain legacy signaling."))
 (defgeneric collect (configuration scope cause result-record &key algorithm))
 (defgeneric automatic-collect (configuration scope cause))
 (defgeneric cycle-result-status (result-record))

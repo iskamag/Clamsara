@@ -15,6 +15,8 @@
   reference-array-kind numeric-array-kind float-array-kind identity-function
   identity-count domains objects)
 
+(defvar *failed-model-worlds* nil)
+
 (defun signals-error-p (function)
   (handler-case (progn (funcall function) nil)
     (error () t)))
@@ -201,20 +203,69 @@
   (values))
 
 (defun call-with-model-world (function &rest arguments)
-  (let ((world nil))
+  (let ((world nil) (returned-p nil))
     (unwind-protect
          (progn
            (setf world (apply #'make-model-world arguments))
-           (funcall function world))
+           (multiple-value-prog1 (funcall function world)
+             (setf returned-p t)))
       (when world
-        (ignore-errors
-          (when (model-world-context world)
-            (unbind-mutator (model-world-configuration world)
-                            (model-world-context world))
-            (setf (model-world-context world) nil)))
-        (ignore-errors (retire-world-objects world))
-        (ignore-errors
-          (shutdown-configuration (model-world-configuration world)))))))
+        (if returned-p
+            (progn
+              (when (model-world-context world)
+                (check (eq :stored
+                           (nth-value 1
+                             (root-provider-store
+                              (model-world-roots world) (model-world-context world)
+                              (model-world-root-token world)
+                              (simulator-root-location (model-world-root-provider world) 0) nil)))
+                       "Model-world fixture did not discharge its actual root"))
+              (retire-world-objects world)
+              (let* ((configuration (model-world-configuration world))
+                     (record (make-cycle-result-record (clamsara::configuration-plan configuration))))
+                (collect configuration :all :explicit record)
+                (check (eq :complete (cycle-result-status record))
+                       "Model-world fixture did not discharge moved objects"))
+              (when (model-world-context world)
+                (check (eq :unbound
+                           (unbind-mutator (model-world-configuration world)
+                                           (model-world-context world)))
+                       "Model-world fixture did not unbind its actual context")
+                (setf (model-world-context world) nil))
+              (check (equal '(:complete nil)
+                            (multiple-value-list
+                             (shutdown-configuration (model-world-configuration world))))
+                     "Model-world fixture did not acknowledge complete teardown"))
+            ;; Unknown body exits retain the real failed fixture. Do not guess
+            ;; its held claims or let another cleanup ERROR/THROW replace it.
+            (push world *failed-model-worlds*))))))
+
+(defun test-model-world-original-exits ()
+  (dolist (mode '(:error :throw))
+    (let ((original (make-condition 'simple-error :format-control "model-world original exit"))
+          (owned nil) (object nil) (caught nil))
+      (let ((values
+              (multiple-value-list
+               (catch 'model-world-exit
+                 (handler-case
+                     (call-with-model-world
+                      (lambda (world)
+                        (setf owned world
+                              object (world-allocate-object world (model-world-node-kind world) 32))
+                        (ecase mode
+                          (:error (error original))
+                          (:throw (throw 'model-world-exit (values :original 57 original))))))
+                   (error (condition) (setf caught condition)))))))
+        (check (if (eq mode :error) (eq original caught)
+                   (and (null caught) (equal values (list :original 57 original))))
+               "Model-world helper replaced an original ~S exit" mode))
+      (check (and (member owned *failed-model-worlds* :test #'eq)
+                  (model-world-context owned)
+                  (eq :published (clamsara::%configuration-state (model-world-configuration owned)))
+                  (eql 1 (metadata-ref (model-world-from-map owned)
+                                       (reference-address (model-world-model owned) object))))
+             "Unknown model-world exit disposed its actual failed owner")))
+  (format t "~&MODEL-WORLD original ERROR/THROW and failed owners PASS~%"))
 
 (defun map-value (model object identity)
   (multiple-value-bind (value status reason)
@@ -356,6 +407,9 @@
                   (call-with-reference-location
                    model handle (lambda (location) (declare (ignore location)))))
               "handle survived source retirement")
+       (check (equal '(:released :complete nil)
+                     (multiple-value-list (release-reference-location-handle model handle)))
+              "Borrowed-location fixture did not release its exact handle")
        (setf (model-world-objects world)
              (delete start (model-world-objects world) :key #'car :test #'eq))))
    :extent 4096 :model-capacity 512 :max-object-bytes 128
@@ -435,6 +489,9 @@
                    (check (= 1 (load-reference model location))
                           "installed staged handle names wrong payload"))))
             "installed staged handle did not resolve")
+           (check (equal '(:released :complete nil)
+                         (multiple-value-list (release-reference-location-handle model handle)))
+                  "Staged-copy fixture did not release its exact installed handle")
            (check (eq :released (release-staged-object model stage)) "Installed scratch did not release")))
        ;; Same-kind but different-size arrays force an install rejection.  It
        ;; must happen before any destination byte/word changes.
@@ -469,7 +526,10 @@
            (let ((correct-destination
                    (world-initialize-object
                     world (+ to-base 192) array-kind small-bytes to-map)))
-             (install-staged-object model stage correct-destination))))))
+             (install-staged-object model stage correct-destination))
+           (check (equal '(:released :complete nil)
+                         (multiple-value-list (release-staged-object model stage)))
+                  "Array-copy fixture did not release its exact installed stage")))))
    :extent 4096 :model-capacity 512 :max-object-bytes 256
    :stage-capacity 1 :handle-capacity 8 :maximum-array-elements 16)
   ;; The former two-live-representation limit is now rejected at construction:
@@ -529,7 +589,10 @@
                     (call-with-reference-location
                      model first-handle
                      (lambda (location) (load-reference model location))))
-                "handle-capacity failure invalidated existing handle"))
+                "handle-capacity failure invalidated existing handle")
+         (check (equal '(:released :complete nil)
+                       (multiple-value-list (release-reference-location-handle model first-handle)))
+                "Capacity fixture did not release its exact surviving handle"))
        (map-reference-locations
         model first
         (lambda (identity location)
@@ -557,7 +620,10 @@
             (and (eq :active (clamsara::host-staged-object-state stage))
                  (= generation (clamsara::host-staged-object-generation stage))
                  (equalp words (clamsara::host-staged-object-words stage)))
-            "staging-capacity rejection disturbed active stage")))))
+            "staging-capacity rejection disturbed active stage"))
+         (check (equal '(:released :complete nil)
+                       (multiple-value-list (release-staged-object model stage)))
+                "Capacity fixture did not release its exact surviving stage"))))
    :extent 4096 :model-capacity 512 :max-object-bytes 128
    ;; One complete code row over the existing 512 descriptor cells. A second
    ;; distinct form must still fail before changing the first encoding.
@@ -1235,7 +1301,7 @@
            (check (typep reference 'clamsara::host-reference)
                   "managed guest object fell back to host payload: ~S" reference)
            (multiple-value-bind (owner present-p)
-               (gethash reference owners-before)
+               (gethash (clamsara::%construction-storage-owner reference) owners-before)
              (check (and present-p owner)
                     "guest base encoding was not fixed/charged before allocation")))
          (check-fixed-plane-snapshot model planes-before)
@@ -1590,6 +1656,7 @@
     result))
 
 (defun run-model-resource-quality (&key (element-count 4096))
+  (test-model-world-original-exits)
   (test-authoritative-publication-and-reference-forms)
   (test-borrowed-locations-and-handles)
   (test-staged-copy-and-capacity-failure-atomicity)

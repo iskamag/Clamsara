@@ -1,0 +1,165 @@
+;;;; Construction-frozen Space identity storage; no allocation/liveness facts.
+(in-package #:clamsara)
+
+(defgeneric %runtime-space-ref (storage index))
+(defgeneric (setf %runtime-space-ref) (value storage index))
+(defgeneric %runtime-space-clear (storage end))
+(defgeneric %runtime-space-storage-valid-p (storage capacity spaces))
+
+;; Array consumers remain valid protocol participants. The stock owner below
+;; uses the already-required runtime-index-vector, with no client capability.
+(defmethod %runtime-space-ref ((storage array) index) (aref storage index))
+(defmethod (setf %runtime-space-ref) (value (storage array) index)
+  (setf (aref storage index) value))
+(defmethod %runtime-space-clear ((storage array) end)
+  (fill storage nil :end end) (values))
+(defmethod %runtime-space-storage-valid-p ((storage array) capacity spaces)
+  (and (vectorp storage) (= (length storage) capacity)
+       (loop for value across storage always (or (null value) (member value spaces :test #'eq)))))
+(defmethod %runtime-space-storage-valid-p ((storage t) capacity spaces)
+  (declare (ignore storage capacity spaces)) nil)
+
+(defun %runtime-low-mask (width)
+  ;; ASH 1 at the full positive FIXNUM width would make a temporary bignum.
+  (ash most-positive-fixnum (- width (integer-length most-positive-fixnum))))
+
+(defun %runtime-space-geometry (space-count capacity)
+  (let* ((bits (max 1 (integer-length space-count)))
+         (slots (floor (integer-length most-positive-fixnum) bits)))
+    (unless (and (typep capacity 'fixnum) (not (minusp capacity)) (plusp slots))
+      (%runtime-reject :resource-capacity-mismatch))
+    (values bits slots (ceiling capacity slots) (%runtime-low-mask bits)
+            (%runtime-low-mask (* bits slots)))))
+
+(defclass packed-runtime-space-storage ()
+  ((words :initarg :words :reader %space-storage-words)
+   (offset :initarg :offset :reader %space-storage-offset)
+   (capacity :initarg :capacity :reader %space-storage-capacity)
+   (catalogue :initarg :catalogue :reader %space-storage-catalogue)
+   (bits :initarg :bits :reader %space-storage-bits)
+   (slots :initarg :slots :reader %space-storage-slots)
+   (mask :initarg :mask :reader %space-storage-mask)
+   (word-mask :initarg :word-mask :reader %space-storage-word-mask)))
+
+(defgeneric %retire-runtime-space-storage (storage))
+(defmethod %retire-runtime-space-storage ((storage t))
+  ;; Ordinary array aliases are caller-owned; the cycle detaches its field.
+  (declare (ignore storage)) (values))
+(defmethod %retire-runtime-space-storage ((storage packed-runtime-space-storage))
+  (setf (slot-value storage 'words) nil) (values))
+
+(defun %runtime-space-word-p (storage word)
+  (and (typep word 'fixnum) (<= 0 word (%space-storage-word-mask storage))))
+
+(defun %runtime-space-position (storage index)
+  (unless (%space-storage-words storage) (%runtime-reject :resource-capacity-mismatch))
+  (unless (and (typep index 'fixnum) (<= 0 index) (< index (%space-storage-capacity storage)))
+    (%runtime-reject :resource-capacity-mismatch))
+  (multiple-value-bind (word slot) (floor index (%space-storage-slots storage))
+    (values (+ word (%space-storage-offset storage)) (* slot (%space-storage-bits storage)))))
+
+(defmethod %runtime-space-ref ((storage packed-runtime-space-storage) index)
+  (multiple-value-bind (position shift) (%runtime-space-position storage index)
+    (let ((word (aref (%space-storage-words storage) position)))
+      (unless (%runtime-space-word-p storage word) (%runtime-reject :fatal-invariant))
+      (let ((code (logand (%space-storage-mask storage) (ash word (- shift)))))
+        (cond ((zerop code) nil)
+              ((<= code (length (%space-storage-catalogue storage)))
+               (aref (%space-storage-catalogue storage) (1- code)))
+              (t (%runtime-reject :fatal-invariant)))))))
+
+(defmethod (setf %runtime-space-ref) (value (storage packed-runtime-space-storage) index)
+  ;; Exact identity lookup is O(S), as the existing plan Space route is. No
+  ;; Space ordinal is exposed as allocation or object-start authority.
+  (let ((ordinal (and value (position value (%space-storage-catalogue storage) :test #'eq))))
+    (when (and value (null ordinal)) (%runtime-reject :foreign-space))
+    (multiple-value-bind (position shift) (%runtime-space-position storage index)
+      (let* ((words (%space-storage-words storage)) (word (aref words position))
+             (mask (ash (%space-storage-mask storage) shift)))
+        (unless (%runtime-space-word-p storage word) (%runtime-reject :fatal-invariant))
+        (setf (aref words position)
+              (logior (logand word (lognot mask)) (ash (if ordinal (1+ ordinal) 0) shift))))))
+  value)
+
+(defmethod %runtime-space-clear ((storage packed-runtime-space-storage) end)
+  (unless (and (typep end 'fixnum) (<= 0 end (%space-storage-capacity storage)))
+    (%runtime-reject :resource-capacity-mismatch))
+  (multiple-value-bind (complete partial) (floor end (%space-storage-slots storage))
+    (let ((words (%space-storage-words storage)) (offset (%space-storage-offset storage)))
+      ;; Refuse malformed storage before clearing any earlier word. The final
+      ;; partial word preserves every row beyond the preceding populated span.
+      (dotimes (i (+ complete (if (plusp partial) 1 0)))
+        (unless (%runtime-space-word-p storage (aref words (+ offset i)))
+          (%runtime-reject :fatal-invariant)))
+      (fill words 0 :start offset :end (+ offset complete))
+      (when (plusp partial)
+        (let ((position (+ offset complete))
+              (mask (%runtime-low-mask (* partial (%space-storage-bits storage)))))
+          (setf (aref words position) (logand (aref words position) (lognot mask)))))))
+  (values))
+
+(defmethod %runtime-space-storage-valid-p ((storage packed-runtime-space-storage) capacity spaces)
+  (and (typep capacity 'fixnum) (not (minusp capacity))
+       (eql capacity (%space-storage-capacity storage))
+       (typep (%space-storage-catalogue storage) 'simple-vector)
+       (= (length spaces) (length (%space-storage-catalogue storage)))
+       (loop for space in spaces for i from 0 always
+         (and space (eq space (aref (%space-storage-catalogue storage) i))))
+       (multiple-value-bind (bits slots count mask word-mask)
+           (%runtime-space-geometry (length spaces) capacity)
+         (let ((words (%space-storage-words storage)) (offset (%space-storage-offset storage)))
+           (and (vectorp words) (typep offset 'fixnum) (not (minusp offset))
+                (<= offset (length words)) (<= count (- (length words) offset))
+                (eql bits (%space-storage-bits storage)) (eql slots (%space-storage-slots storage))
+                (eql mask (%space-storage-mask storage)) (eql word-mask (%space-storage-word-mask storage))
+                (loop for i below count always
+                  (let ((word (aref words (+ offset i)))
+                        (used (min slots (- capacity (* i slots)))))
+                    (and (%runtime-space-word-p storage word)
+                         (zerop (ash word (- (* used bits))))
+                         (loop for field below used always
+                           (<= (logand mask (ash word (- (* field bits)))) (length spaces)))))))))))
+
+(defun %make-runtime-space-storage (words offset capacity catalogue)
+  (multiple-value-bind (bits slots count mask word-mask)
+      (%runtime-space-geometry (length catalogue) capacity)
+    (unless (and (vectorp words) (typep offset 'fixnum) (<= 0 offset)
+                 (<= offset (length words)) (<= count (- (length words) offset)))
+      (%runtime-reject :resource-capacity-mismatch))
+    (fill words 0 :start offset :end (+ offset count))
+    (let ((storage (make-instance 'packed-runtime-space-storage :words words :offset offset
+                                 :capacity capacity :catalogue catalogue :bits bits :slots slots
+                                 :mask mask :word-mask word-mask)))
+      ;; Ordinary construction hooks cannot silently substitute another owner.
+      (unless (and (eq words (%space-storage-words storage)) (eql offset (%space-storage-offset storage))
+                   (eq catalogue (%space-storage-catalogue storage))
+                   (%runtime-space-storage-valid-p storage capacity (coerce catalogue 'list)))
+        (%runtime-reject :resource-capacity-mismatch))
+      (values storage count))))
+
+(defgeneric %runtime-space-family-valid-p (source work death counters capacity spaces handle))
+(defmethod %runtime-space-family-valid-p ((source t) work death counters capacity spaces handle)
+  (declare (ignore source work death counters capacity spaces handle)) nil)
+(defmethod %runtime-space-family-valid-p
+    ((source packed-runtime-space-storage) (work packed-runtime-space-storage)
+     (death packed-runtime-space-storage) counters capacity spaces handle)
+  ;; Construction's exact acquired handle anchors this family. Independent
+  ;; all-zero headers must not forge a new backing or overlap another plane.
+  (and (typep handle 'simple-vector) (vectorp counters)
+       (%runtime-space-storage-valid-p source capacity spaces)
+       (%runtime-space-storage-valid-p work capacity spaces)
+       (%runtime-space-storage-valid-p death capacity spaces)
+       (let ((words (%space-storage-words source))
+             (catalogue (%space-storage-catalogue source)) (prefix (length counters)))
+         (and (eq words (%space-storage-words work)) (eq words (%space-storage-words death))
+              (eq catalogue (%space-storage-catalogue work)) (eq catalogue (%space-storage-catalogue death))
+              (multiple-value-bind (backing offset) (array-displacement words)
+                (and (eq backing handle) (eql offset 0)))
+              (multiple-value-bind (backing offset) (array-displacement counters)
+                (and (eq backing words) (eql offset 0)))
+              (multiple-value-bind (bits slots count) (%runtime-space-geometry (length spaces) capacity)
+                (declare (ignore bits slots))
+                (and (= (length words) (+ prefix (* 3 count)))
+                     (eql prefix (%space-storage-offset source))
+                     (eql (+ prefix count) (%space-storage-offset work))
+                     (eql (+ prefix (* 2 count)) (%space-storage-offset death))))))))

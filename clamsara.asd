@@ -212,6 +212,33 @@
              (unless (uiop:symbol-call :clamsara.claimore.mgc.test :run-mgc-tests)
                (error "Claimore MGC binding failed"))))
 
+(asdf:defsystem :clamsara/claimore/granule-retirement
+  :depends-on (:clamsara/claimore/mgc)
+  :components ((:file "src/claimore/granule-retirement")))
+
+(asdf:defsystem :clamsara/claimore/granule-retirement/backend
+  :depends-on (:clamsara/claimore/granule-retirement :clamsara/metadata)
+  :components ((:file "src/claimore/granule-retirement-backend")))
+
+(asdf:defsystem :clamsara/host/granule-retirement
+  :description "Hosted bulk namespace revocation; no target supervisor admission."
+  :depends-on (:clamsara/host :clamsara/claimore/granule-retirement/backend)
+  :components ((:file "src/host/nursery-retirement")))
+
+(asdf:defsystem :clamsara/word-model/granule-retirement
+  :depends-on (:clamsara/word-model :clamsara/claimore/granule-retirement/backend)
+  :components ((:file "src/models/word-nursery-retirement")))
+
+(asdf:defsystem :clamsara/claimore/granule-retirement/test
+  :depends-on (:clamsara/host/granule-retirement :clamsara/word-model/granule-retirement
+               :clamsara/claimore/relations/test)
+  :components ((:file "test/claimore/granule-retirement"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (unless (uiop:symbol-call :clamsara.claimore.granule-retirement.test
+                                     :run-granule-retirement-tests)
+               (error "Granule retirement geometry/authority failed"))))
+
 (asdf:defsystem :clamsara/claimore/ovc
   :description "Precise stopped sliding nursery driver with full metadata refresh"
   :depends-on (:clamsara/claimore/mgc :clamsara/relocation-format)

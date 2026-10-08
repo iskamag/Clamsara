@@ -67,16 +67,16 @@
     ;; A real constructed image's dormant/unqueried cycle grants no authority.
     ;; No successful authority is synthesized by this test.
     (assert (equal (multiple-value-list (clamsara::retire-nursery-granules model space cycle))
-                   '(:retained :unsupported-granule-retirement)))
+                   '(:retained :preflight-failed)))
     (assert (equal (multiple-value-list (clamsara::prepare-nursery-granule-retirement model space cycle))
                    '(:retained :unsupported-granule-retirement)))
     (dolist (tuple '((nil) (nil nil nil) (nil nil nil nil :excess)
                     (nil nil nil t) (nil nil :foreign nil)))
       (let ((*malformed-authority* tuple))
-        (assert (handler-case
-                    (progn (clamsara::retire-nursery-granules model space cycle) nil)
-                  (runtime-rejection (condition)
-                    (eq :fatal-invariant (runtime-rejection-reason condition)))))
+        ;; Destructive entry refuses this dormant cycle before any callback;
+        ;; only the read-only preparation reaches malformed authority methods.
+        (assert (equal (multiple-value-list (clamsara::retire-nursery-granules model space cycle))
+                       '(:retained :preflight-failed)))
         (assert (handler-case
                     (progn (clamsara::prepare-nursery-granule-retirement model space cycle) nil)
                   (runtime-rejection (condition)

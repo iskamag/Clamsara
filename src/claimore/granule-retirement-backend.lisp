@@ -36,6 +36,27 @@
     (values model space cycle)
     (%nursery-granule-retirement-authority (%cycle-plan cycle) space cycle)))
 
+(defun %enter-nursery-model-retirement (model space cycle)
+  ;; The driver admits one full GF invocation. Claim before its first callback;
+  ;; a second NEXT or recursive primary cannot retire/debit the same starts.
+  (unless (and (typep cycle 'sequential-cycle) (typep space 'claimore-nursery-space)
+               (eq model (%space-model space)) (%cycle-commit-started-p cycle)
+               (eq (%cycle-configuration cycle) (%space-configuration space))
+               (eq (%plan-state (%cycle-plan cycle)) :collecting))
+    (return-from %enter-nursery-model-retirement nil))
+  (unless (eq (%cycle-phase cycle) :nursery-model-retirement-admitted)
+    (%runtime-reject :fatal-invariant))
+  (setf (%cycle-phase cycle) :nursery-model-retirement-entered)
+  t)
+
+(defun %finish-nursery-model-retirement (cycle)
+  (unless (eq (%cycle-phase cycle) :nursery-model-retirement-entered)
+    (%runtime-reject :fatal-invariant))
+  ;; Physical completion is visible before outer qualifiers finish; only their
+  ;; full normal receipt plus this marker admits the driver's bitmap mutation.
+  (setf (%cycle-phase cycle) :nursery-model-retired)
+  (values))
+
 (defun %next-nursery-dead-range (facts retained cursor)
   "Return the union of Q-expanded dead granules as nonoverlapping ranges.
 The authority owner separately proves complete allocation-span selection.

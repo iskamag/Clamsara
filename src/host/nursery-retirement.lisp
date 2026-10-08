@@ -47,11 +47,11 @@
     (if facts (values :ready nil) (values :retained reason))))
 
 (defmethod retire-nursery-granules ((model host-bound-object-model) space cycle)
+  (unless (%enter-nursery-model-retirement model space cycle)
+    (return-from retire-nursery-granules (values :retained :preflight-failed)))
   (multiple-value-bind (facts retained route population reason)
       (%host-nursery-retirement-preflight model space cycle)
     (unless facts (return-from retire-nursery-granules (values :retained reason)))
-    (unless (%cycle-commit-started-p cycle)
-      (return-from retire-nursery-granules (values :retained :preflight-failed)))
       (loop with cursor = 0 do
         (multiple-value-bind (start end next) (%next-nursery-dead-range facts retained cursor)
           (unless start (return))
@@ -72,4 +72,5 @@
       ;; Count real starts once, rather than adding overlapping span counts.
       ;; Historical generations/immutable encodings and saved stages survive.
       (decf (host-model-live-count model) population)
+      (%finish-nursery-model-retirement cycle)
       (values :complete population)))

@@ -39,11 +39,11 @@
     (if facts (values :ready nil) (values :retained reason))))
 
 (defmethod clamsara::retire-nursery-granules ((model bound-word-object-model) space cycle)
+  (unless (clamsara::%enter-nursery-model-retirement model space cycle)
+    (return-from clamsara::retire-nursery-granules (values :retained :preflight-failed)))
   (multiple-value-bind (facts retained route population reason)
       (nursery-retirement-preflight model space cycle)
     (unless facts (return-from clamsara::retire-nursery-granules (values :retained reason)))
-    (unless (clamsara::%cycle-commit-started-p cycle)
-      (return-from clamsara::retire-nursery-granules (values :retained :preflight-failed)))
       (loop with cursor = 0 do
         (multiple-value-bind (start end next) (clamsara::%next-nursery-dead-range facts retained cursor)
           (unless start (return))
@@ -57,4 +57,5 @@
             (fill (bytes model) 0 :start byte-start :end byte-end)
             (fill (words model) nil :start first :end limit))
           (setf cursor next)))
+      (clamsara::%finish-nursery-model-retirement cycle)
       (values :complete population)))

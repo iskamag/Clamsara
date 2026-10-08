@@ -1095,9 +1095,11 @@
   :serial t
   :components ((:file "test/construction/model-binding")
                (:file "test/construction/model-binding-tuples")
-               (:file "test/construction/model-binding-cap-expiry"))
+               (:file "test/construction/model-binding-cap-expiry")
+               (:file "test/construction/model-binding-cap-fence"))
   :perform (asdf:test-op (operation component)
              (declare (ignore operation component))
              (uiop:symbol-call :clamsara.construction.model-binding.test :run-model-binding-tests)
              (uiop:symbol-call :clamsara.construction.model-binding-tuples.test :run-model-binding-tuple-tests)
-             (uiop:symbol-call :clamsara.construction.model-binding-cap-expiry.test :run-model-binding-cap-expiry-tests)))
+             (uiop:symbol-call :clamsara.construction.model-binding-cap-expiry.test :run-model-binding-cap-expiry-tests)
+             (uiop:symbol-call :clamsara.construction.model-binding-cap-fence.test :run-model-binding-cap-fence-tests)))

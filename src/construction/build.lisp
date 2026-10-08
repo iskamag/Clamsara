@@ -157,12 +157,19 @@
       (%reject :resource-release-outside-lifecycle
                (list (%resource-description-path
                       (%resource-state-description state)))))
-    (when (and (eq identity :configuration-auxiliary)
-               (eq (%context-state construction) :closing)
-               (not (member (%configuration-runtime-state
-                             (construction-configuration construction))
-                            '(:model-released :backing-retired) :test #'eq)))
-      (%reject :object-model-backing-still-owned))
+    (when (eq identity :configuration-auxiliary)
+      (let ((binding (find :object-model (%context-transaction-log construction)
+                           :key #'%transaction-entry-kind :test #'eq)))
+        ;; A physical primary may already have detached while its full binding
+        ;; release is still executing or unacknowledged. The independent
+        ;; manifest remains the actual owner across all such qualifiers/retries.
+        ;; Earlier unwind with no binding entry still releases its own resource.
+        (when (or (and binding (not (%transaction-entry-released-p binding)))
+                  (and (eq (%context-state construction) :closing)
+                       (not (member (%configuration-runtime-state
+                                     (construction-configuration construction))
+                                    '(:model-released :backing-retired) :test #'eq))))
+          (%reject :object-model-backing-still-owned))))
     (%release-acquired-construction-resource
      (configuration-clients (construction-configuration construction))
      (%resource-state-release-capability state))

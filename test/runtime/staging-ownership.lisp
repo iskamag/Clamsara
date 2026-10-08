@@ -197,6 +197,7 @@
               (install-staged-object model stage destination)
               (when host-p (metadata-set map address 1))
               (release-staged-object model stage))))
+        (unwind-protect
         (flet ((one-round ()
                  (let ((stage (copy-object-to-staging model source 16384 80)))
                    ;; Exact refusal values below avoid MULTIPLE-VALUE-LIST in the measured callback.
@@ -208,4 +209,12 @@
           (dotimes (i 16) (one-round))
           (let ((bytes (sb-aprof:aprof-run (lambda () (dotimes (i 256) (one-round))) :stream nil)))
             (check (eql 0 bytes) "Scratch ownership allocated ~S" bytes)
-            (format t "~&STAGING-ALLOCATION ~A/~A bytes=~D rounds=256~%" (if (eq factory #'host-offer) :host :word) scope bytes)))))))
+            (format t "~&STAGING-ALLOCATION ~A/~A bytes=~D rounds=256~%" (if (eq factory #'host-offer) :host :word) scope bytes)))
+          ;; The measured persistent lease belongs to this fixture. End that
+          ;; scope explicitly before WITH-QUALITY-WORLD asks its actual owner
+          ;; to close; dropping the Lisp variable is not a lease release.
+          (when lease
+            (multiple-value-bind (value status reason)
+                (release-reference-location-handle model lease)
+              (check (and (eq :released value) (eq :complete status) (null reason))
+                     "Measured installed lease did not retire"))))))))

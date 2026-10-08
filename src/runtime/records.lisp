@@ -123,19 +123,21 @@
    (generation :initform 0 :accessor %trace-generation)
    (capacity :initarg :capacity :reader %trace-capacity)
    (source-spaces :initarg :source-spaces :reader %trace-source-spaces)
-   ;; One canonical source byte address per direct claim cell.  Identity is the
-   ;; model's opaque address, never a reference object's identity.
+   ;; One plus the source's byte offset in its owning space. Zero is unused.
+   ;; Space identity supplies the base; no absolute-address width is imposed.
    (source-addresses :initarg :source-addresses :reader %trace-source-addresses)
    (states :initarg :states :reader %trace-states)
    (work-spaces :initarg :work-spaces :reader %trace-work-spaces)
-   ;; One committed destination byte address per work item.  A reference is
-   ;; rebuilt from the owning space only when a consumer scans or matches it.
+   ;; One plus the destination byte offset per committed work item. A reference
+   ;; is rebuilt from the owning space only when a consumer scans or matches it.
    (work-addresses :initarg :work-addresses :reader %trace-work-addresses)
    (reserved-count :initform 0 :accessor %trace-reserved-count)
    (committed-count :initform 0 :accessor %trace-committed-count)
    (take-index :initform 0 :accessor %trace-take-index)
    (active-index :initform nil :accessor %trace-active-index)
    (failed-reason :initform nil :accessor %trace-failed-reason)))
+
+(defclass relative-address-trace-context (sequential-trace-context) ())
 
 (defmethod trace-context-scope ((context sequential-trace-context))
   (%trace-scope context))
@@ -240,6 +242,7 @@
 (defun %runtime-object-resource-auxiliary (index)
   (if (< index 7) 256 16384))
 
+
 (defun %plan-object-resource-id (plan)
   ;; Fixed suffix also owns cycle/result headers, preserving their inventory ID.
   (aref (%plan-object-resource-ids plan) 7))
@@ -298,7 +301,9 @@
                      :counts (make-array (length (%plan-counters plan))
                                          :displaced-to index-storage))))
         (setf (%cycle-trace cycle)
-              (make-instance 'sequential-trace-context
+              (make-instance (if (equal '(simple-array (unsigned-byte 32) (*))
+                                        (%runtime-object-resource-representation plan 0))
+                                 'relative-address-trace-context 'sequential-trace-context)
                              :cycle cycle :capacity trace-capacity
                              :source-spaces trace-source-spaces
                              :source-addresses trace-source-addresses
@@ -466,8 +471,54 @@ to the first space under a full (:ALL) scope."
   ;; Three data owners, one exact catalogue and the counter displaced header.
   (+ 4096 (* 8 (length (%plan-spaces plan)))))
 
+(defgeneric %runtime-object-resource-representation (plan index)
+  (:documentation "Cold physical representation of a complete scratch plane.
+Source/work offsets depend on declared space extents, not eventual placements.
+All logical cells remain provisioned; opaque references keep object storage."))
+(defgeneric %runtime-relative-address-bounds-p (metadata))
+(defmethod %runtime-relative-address-bounds-p ((metadata t))
+  (declare (ignore metadata)) nil)
+(defmethod %runtime-relative-address-bounds-p ((metadata metadata-storage))
+  ;; Optional cold proof from the concrete geometry owner. Unresolved placement
+  ;; domains and independent providers keep the original absolute representation.
+  (and (typep (storage-base metadata) '(integer 0 #.most-positive-fixnum))
+       (typep (storage-limit metadata) '(integer 1 #.most-positive-fixnum))))
+(defmethod %runtime-object-resource-representation
+    ((plan sequential-runtime-plan) index)
+  (if (and (member index '(0 2))
+           (every (lambda (space)
+                    (and (typep (%space-extent space) '(integer 1 4294967295))
+                         (%runtime-relative-address-bounds-p (%space-object-start-map space))))
+                  (%plan-spaces plan)))
+      '(simple-array (unsigned-byte 32) (*))
+      :runtime-object-vector))
+
+(defun %runtime-object-resource-element-type (plan index)
+  (let ((representation (%runtime-object-resource-representation plan index)))
+    (cond ((equal representation '(simple-array (unsigned-byte 32) (*)))
+           '(unsigned-byte 32))
+          ((eq representation :runtime-object-vector) t)
+          (t (%runtime-reject :resource-capacity-mismatch)))))
+
+(defun %runtime-object-resource-storage-p (plan index storage)
+  ;; Standard TYPEP recognizes native upgraded element aliases. The shared
+  ;; domain proof also refuses general T arrays: matching values alone never
+  ;; establishes the physical numeric representation.
+  (if (eq t (%runtime-object-resource-element-type plan index))
+      (typep storage 'simple-vector)
+      (and (%integer-plane-covers-p storage 0 4294967295)
+           (typep storage '(simple-array (unsigned-byte 32) (*))))))
+
+(defun %runtime-object-resource-minimum (plan index count)
+  (+ 16 (* count (if (equal '(simple-array (unsigned-byte 32) (*))
+                           (%runtime-object-resource-representation plan index))
+                    4 8))))
+
+
 (defmethod component-resources ((plan sequential-runtime-plan))
-  (unless (%runtime-object-resource-ids-valid-p plan)
+  (unless (and (%runtime-object-resource-ids-valid-p plan)
+               (equal (%runtime-object-resource-representation plan 0)
+                      (%runtime-object-resource-representation plan 2)))
     (%runtime-reject :resource-capacity-mismatch))
   (append
    (list (make-resource-contribution
@@ -480,8 +531,9 @@ to the first space under a full (:ALL) scope."
    (loop for identity across (%plan-object-resource-ids plan) for index from 0
          for count = (%runtime-object-resource-entry-count plan index) collect
            (make-resource-contribution
-            plan identity :runtime-object-vector
-            :minimum-physical-bytes (+ 16 (* 8 count)) :logical-entry-bound count
+            plan identity (%runtime-object-resource-representation plan index)
+            :minimum-physical-bytes (%runtime-object-resource-minimum plan index count)
+            :logical-entry-bound count
             :auxiliary-bytes (%runtime-object-resource-auxiliary index)
             :allocation-context :construction-only
             :exhaustion-action :reject-before-publication))
@@ -503,22 +555,27 @@ to the first space under a full (:ALL) scope."
   (declare (ignore plan)) t)
 
 (defun %runtime-object-resource-views (plan context)
-  (unless (%runtime-object-resource-ids-valid-p plan)
+  (unless (and (%runtime-object-resource-ids-valid-p plan)
+               (equal (%runtime-object-resource-representation plan 0)
+                      (%runtime-object-resource-representation plan 2)))
     (%runtime-reject :resource-capacity-mismatch))
   (let ((views (make-array 8)))
     (loop for identity across (%plan-object-resource-ids plan) for index from 0
           for expected = (%runtime-object-resource-entry-count plan index) do
       (multiple-value-bind (objects present-p physical entries auxiliary)
           (construction-resource context identity)
-        (unless (and present-p (typep objects 'simple-vector)
-                     (>= physical (+ 16 (* 8 expected)))
+        (unless (and present-p (%runtime-object-resource-storage-p plan index objects)
+                     (>= physical (%runtime-object-resource-minimum plan index expected))
                      (>= auxiliary (%runtime-object-resource-auxiliary index))
                      (>= entries expected) (>= (length objects) expected)
                      (loop for previous below index never
                        (eq objects (array-displacement (aref views previous)))))
           (%runtime-reject :resource-capacity-mismatch))
         ;; The exact prefix view preserves a legal overprovisioned handle.
-        (setf (aref views index) (make-array expected :displaced-to objects))
+        (setf (aref views index)
+              (make-array expected
+                          :element-type (%runtime-object-resource-element-type plan index)
+                          :displaced-to objects))
         (%register-resource-auxiliary context identity (aref views index))))
     views))
 

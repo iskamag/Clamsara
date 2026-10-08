@@ -90,6 +90,62 @@
     (%cycle-configuration (trace-context-cycle context)))
    start))
 
+(defun %trace-relative-space-bounds (space)
+  (let ((base (%space-base space)) (limit (%space-limit space))
+        (extent (%space-extent space)))
+    ;; Validate every arithmetic operand first. Matching resolved FIXNUM
+    ;; geometry proves BASE + CODE - 1 remains below the admitted LIMIT.
+    (unless (and (typep base '(integer 0 #.most-positive-fixnum))
+                 (typep limit '(integer 1 #.most-positive-fixnum))
+                 (typep extent '(integer 1 #.most-positive-fixnum))
+                 (<= extent 4294967295) (< base limit)
+                 (= extent (- limit base)))
+      (%runtime-reject :fatal-invariant))
+    (values base limit)))
+
+(defun %trace-recorded-address (spaces offsets index)
+  (let ((space (%runtime-space-ref spaces index)) (code (aref offsets index)))
+    (when space
+      (unless (typep code '(integer 1 #.most-positive-fixnum))
+        (%runtime-reject :fatal-invariant))
+      (multiple-value-bind (base limit) (%trace-relative-space-bounds space)
+        (unless (<= code (- limit base)) (%runtime-reject :fatal-invariant))
+        (+ base (1- code))))))
+
+(defun (setf %trace-recorded-address) (address spaces offsets index)
+  (let ((space (%runtime-space-ref spaces index)))
+    (unless (and space (typep address '(integer 0 #.most-positive-fixnum)))
+      (%runtime-reject :fatal-invariant))
+    (multiple-value-bind (base limit) (%trace-relative-space-bounds space)
+      (unless (<= base address (1- limit)) (%runtime-reject :fatal-invariant))
+      (setf (aref offsets index) (1+ (- address base)))))
+  address)
+
+(defgeneric %trace-source-address-at (context index))
+(defgeneric (setf %trace-source-address-at) (address context index))
+(defgeneric %trace-work-address-at (context index))
+(defgeneric (setf %trace-work-address-at) (address context index))
+(defmethod %trace-source-address-at ((context sequential-trace-context) index)
+  (aref (%trace-source-addresses context) index))
+(defmethod (setf %trace-source-address-at) (address (context sequential-trace-context) index)
+  (setf (aref (%trace-source-addresses context) index) address))
+(defmethod %trace-work-address-at ((context sequential-trace-context) index)
+  (aref (%trace-work-addresses context) index))
+(defmethod (setf %trace-work-address-at) (address (context sequential-trace-context) index)
+  (setf (aref (%trace-work-addresses context) index) address))
+(defmethod %trace-source-address-at ((context relative-address-trace-context) index)
+  (%trace-recorded-address (%trace-source-spaces context)
+                           (%trace-source-addresses context) index))
+(defmethod (setf %trace-source-address-at) (address (context relative-address-trace-context) index)
+  (setf (%trace-recorded-address (%trace-source-spaces context)
+                                (%trace-source-addresses context) index) address))
+(defmethod %trace-work-address-at ((context relative-address-trace-context) index)
+  (%trace-recorded-address (%trace-work-spaces context)
+                           (%trace-work-addresses context) index))
+(defmethod (setf %trace-work-address-at) (address (context relative-address-trace-context) index)
+  (setf (%trace-recorded-address (%trace-work-spaces context)
+                                (%trace-work-addresses context) index) address))
+
 (defun %trace-work-start (context space address)
   ;; Rebuild the canonical destination reference at the model boundary.
   (reference-from-start
@@ -103,7 +159,7 @@
     (when (and index
                (%trace-cell-state context index)
                (eq space (%runtime-space-ref (%trace-source-spaces context) index))
-               (eql address (aref (%trace-source-addresses context) index))
+               (eql address (%trace-source-address-at context index))
                (not (eq :abandoned (%trace-cell-state context index))))
       index)))
 
@@ -138,7 +194,7 @@
       (when state
         (unless (and (eq space (%runtime-space-ref (%trace-source-spaces context) direct-index))
                      (eql address
-                          (aref (%trace-source-addresses context) direct-index)))
+                          (%trace-source-address-at context direct-index)))
           (trace-fail context :fatal-invariant)
           (return-from trace-claim-object (values :failed nil nil)))
         (return-from trace-claim-object
@@ -154,7 +210,7 @@
         (trace-fail context :capacity-exhausted)
         (return-from trace-claim-object (values :failed nil nil)))
       (setf (%runtime-space-ref (%trace-source-spaces context) direct-index) space
-            (aref (%trace-source-addresses context) direct-index) address
+            (%trace-source-address-at context direct-index) address
             (%trace-cell-state context direct-index) :claimed)
       (incf (%trace-reserved-count context))
       (values :first
@@ -182,7 +238,7 @@
         (trace-fail context :capacity-exhausted)
         (return-from trace-commit-object :failed))
       (setf (%runtime-space-ref (%trace-work-spaces context) work-index) work-space
-            (aref (%trace-work-addresses context) work-index)
+            (%trace-work-address-at context work-index)
             (%trace-source-address context work-start)
             (%trace-cell-state context claim-index) :committed)
       (incf (%trace-committed-count context))
@@ -210,7 +266,7 @@
        (values (%runtime-space-ref (%trace-work-spaces context) index)
                (%trace-work-start context
                                   (%runtime-space-ref (%trace-work-spaces context) index)
-                                  (aref (%trace-work-addresses context) index))
+                                  (%trace-work-address-at context index))
                :work)))
     ((< (%trace-committed-count context) (%trace-reserved-count context))
      (values nil nil :wait))
@@ -222,7 +278,7 @@
     (unless (and index
                  (eq space (%runtime-space-ref (%trace-work-spaces context) index))
                  (eql (%trace-source-address context start)
-                      (aref (%trace-work-addresses context) index)))
+                      (%trace-work-address-at context index)))
       (trace-fail context :fatal-invariant)
       (return-from trace-finish-work (values)))
     (setf (%trace-active-index context) nil
@@ -250,7 +306,7 @@
              (%runtime-space-ref (%trace-work-spaces context) index)
              (%trace-work-start context
                                 (%runtime-space-ref (%trace-work-spaces context) index)
-                                (aref (%trace-work-addresses context) index))))
+                                (%trace-work-address-at context index))))
   (values))
 
 (defun %metadata-present-p (metadata key)

@@ -65,6 +65,14 @@ normalization may reuse this format operation after its own authoritative lookup
 (defgeneric rebuild-reference (model new-start descriptor))
 (defgeneric reference-address (model start))
 (defgeneric reference-from-start (model space address))
+(defgeneric canonical-reference-encoding (model address)
+  (:documentation "Return the immutable canonical base encoding,T for an
+admitted address in this model's fixed representation geometry, or NIL,NIL.
+Return exactly two values. Read no live object-start, header or incarnation state. This format operation
+grants neither source liveness nor space/extent ownership: a caller must retain
+the matching original interpretation and physical owner independently."))
+(defmethod canonical-reference-encoding ((model t) address)
+  (declare (ignore model address)) (values nil nil))
 (defgeneric retire-object-representation (model start))
 (defgeneric object-size (model start))
 (defgeneric object-alignment (model start))
@@ -141,6 +149,22 @@ selected mover's bound; preflight checks its actual survivor count, not whole
 image idleness. Exhausted monotone generations are unavailable even when free."))
 (defmethod object-staging-capacity ((model t))
   (declare (ignore model)) (values nil nil nil))
+(defgeneric object-staging-receipt (model stage)
+  (:documentation "Return positive pool ordinal, positive nonwrapping fixnum
+ generation, and strict T for the exact unreleased issued stage, or three NILs.
+Return exactly three values. The tuple is model-qualified and grants identity, not payload/span admission.
+It preserves the client's full existing generation range without narrowing it
+by multiplying a generation by pool capacity."))
+(defgeneric object-staging-from-receipt (model ordinal generation)
+  (:documentation "Resolve an exact model-qualified pool ordinal and generation
+ to the same unreleased active/installed stage,T, or NIL,NIL. Released/reused
+backing cannot substitute its successor. Return exactly two values. Resolution grants no interval access
+or whole qualified release acknowledgement; staged endpoints retain those
+existing checks."))
+(defmethod object-staging-receipt ((model t) stage)
+  (declare (ignore model stage)) (values nil nil nil))
+(defmethod object-staging-from-receipt ((model t) ordinal generation)
+  (declare (ignore model ordinal generation)) (values nil nil))
 (defgeneric copy-object-to-staging (model source address byte-capacity)
   (:documentation "Under covering source protection, claim exact scratch and copy
 one representation. Return stage/used-bytes/:COMPLETE/NIL. Known pre-effect

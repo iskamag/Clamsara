@@ -244,6 +244,9 @@
    #:copy-object-representation
    #:copy-object-to-staging
    #:object-staging-capacity
+   #:canonical-reference-encoding
+   #:object-staging-receipt
+   #:object-staging-from-receipt
    #:make-object-staging-buffer
    #:read-staged-object-byte
    #:map-staged-object-bytes

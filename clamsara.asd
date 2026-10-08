@@ -29,6 +29,7 @@
   :depends-on (:clamsara/staging-buffer)
   :serial t
   :components ((:file "src/models/word-model")
+               (:file "src/models/word-relocation-format")
                (:file "src/models/word-checkpoint")))
 
 (asdf:defsystem :clamsara/staged-read
@@ -36,6 +37,11 @@
   :description "Actual client-owned read borrows over retained staged payload."
   :depends-on (:clamsara/host :clamsara/word-model)
   :components ((:file "src/models/staged-read")))
+
+(asdf:defsystem :clamsara/relocation-format
+  :description "Immutable canonical formats and exact staging pool receipts."
+  :depends-on (:clamsara/host)
+  :components ((:file "src/models/relocation-format")))
 
 (asdf:defsystem :clamsara/protocol/test
   :version "0.1.0"
@@ -190,7 +196,7 @@
 
 (asdf:defsystem :clamsara/claimore/ovc
   :description "Precise stopped sliding nursery driver with full metadata refresh"
-  :depends-on (:clamsara/claimore/mgc)
+  :depends-on (:clamsara/claimore/mgc :clamsara/relocation-format)
   :components ((:file "src/claimore/ovc")))
 
 (asdf:defsystem :clamsara/claimore/ovc/test
@@ -200,6 +206,14 @@
              (declare (ignore operation component))
              (unless (uiop:symbol-call :clamsara.claimore.ovc.test :run-ovc-tests)
                (error "Claimore OVC histories failed"))))
+
+(asdf:defsystem :clamsara/claimore/typed-ovc/test
+  :depends-on (:clamsara/claimore/ovc/test :clamsara/staged-read)
+  :components ((:file "test/claimore/typed-ovc"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (unless (uiop:symbol-call :clamsara.claimore.typed-ovc.test :run-typed-ovc-tests)
+               (error "Typed OVC histories failed"))))
 
 (asdf:defsystem :clamsara/claimore/retained-view
   :version "0.1.0"
@@ -417,6 +431,7 @@
                              (asdf:test-op :clamsara/claimore/rebuild/test)
                              (asdf:test-op :clamsara/claimore/mgc/test)
                              (asdf:test-op :clamsara/claimore/ovc/test)
+                             (asdf:test-op :clamsara/claimore/typed-ovc/test)
                              (asdf:test-op :clamsara/claimore/publication/test)
                              (asdf:test-op :clamsara/claimore/publication-cycle/test)
                              (asdf:test-op :clamsara/claimore/retained-view/test)

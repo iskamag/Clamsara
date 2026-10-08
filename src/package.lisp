@@ -218,6 +218,7 @@
    #:collector-execution-admitted-p
    #:raw-allocation-execution-admitted-p
    #:make-threst-owner-root-client #:make-threst-owner-coordinator
+   #:make-maintained-threst-owner-root-client
    #:bind-selected-claimore-owner #:bind-selected-actor-root-scope
    #:await-selected-actor-context #:selected-actor-context-valid-p
    #:selected-actor-execution-admitted-p #:selected-actor-binding-drained-p

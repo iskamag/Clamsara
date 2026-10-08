@@ -785,6 +785,21 @@
                                       :run-selected-lifecycle-tests)
                (error "Selected owner lifecycle histories failed"))))
 
+(asdf:defsystem :clamsara/claimore/no-scan-mgc/selected-owner
+  :description "Static maintained-root composition with an actual selected Threst actor."
+  :depends-on (:clamsara/claimore/selected-owner :clamsara/claimore/no-scan-mgc/publication)
+  :components ((:file "src/claimore/no-scan-selected-owner")))
+
+(asdf:defsystem :clamsara/claimore/no-scan-mgc/selected-owner/test
+  :depends-on (:clamsara/claimore/no-scan-mgc/selected-owner
+               :clamsara/claimore/selected-owner/test :clamsara/claimore/no-scan-mgc/test)
+  :components ((:file "test/claimore/no-scan-selected-owner"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (unless (uiop:symbol-call :clamsara.claimore.no-scan-selected-owner.test
+                                      :run-no-scan-selected-owner-tests)
+               (error "Maintained selected owner histories failed"))))
+
 (asdf:defsystem :clamsara/runtime/collection-refusals/test
   :version "0.1.0"
   :depends-on (:clamsara/claimore/publication-cycle/test)

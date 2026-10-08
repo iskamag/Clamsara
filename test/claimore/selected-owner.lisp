@@ -293,11 +293,14 @@
           (setf (actor-carrier a) (aref (threst:scheduler-carriers s) 0)
                 (actor-carrier b) (aref (threst:scheduler-carriers s) 1))
           s))))
-  (defun selected-fixture (abi starts actor scheduler)
-    (let* ((extent 256) (q 16) (roots (make-threst-owner-root-client :root-capacity 8 :provider-capacity 4))
+  (defun selected-fixture (abi starts actor scheduler &key no-scan (sliding t) binding-roots)
+    (let* ((extent 256) (q 16)
+           (roots (funcall (if no-scan #'make-maintained-threst-owner-root-client
+                              #'make-threst-owner-root-client)
+                          :root-capacity 8 :provider-capacity 4))
            (provider (make-simulator-root-provider 2)) (token (register-root-provider roots :application 2 provider))
            (atomics (make-sbcl-concurrent-atomics))
-           (coordinator (make-threst-owner-coordinator scheduler (actor-entity actor) roots actor atomics))
+           (coordinator (make-threst-owner-coordinator scheduler (actor-entity actor) (or binding-roots roots) actor atomics))
            (address (make-simulator-address-space :base 4096 :byte-extent 512 :alignment q :page-size 256
                                                  :coordinator coordinator))
            (offer (v::model-offer abi))
@@ -318,10 +321,16 @@
                                            (:scalar (make-scalar-object-start-marks :domain domain)))
                              :marks (make-epoch-marks :domain domain) :extent extent :packing-quantum q
                              :descriptor-capacity 32)))))
-           (registry (make-sequential-finalizer-registry :capacity 1 :root-client roots))
-           (incoming (make-nursery-incoming-directory :space (first spaces) :capacity 32 :movement-capacity 32))
-           (plan (make-claimore-comparison-plan :nursery (first spaces) :incoming incoming :spaces spaces
-                   :root-client roots :coordinator coordinator :registry registry :ovc-root-capacity 8
+           (incoming (funcall (if no-scan #'make-nursery-conditional-directory
+                                 #'make-nursery-incoming-directory)
+                             :space (first spaces) :capacity 32 :movement-capacity 32))
+           (registry (if no-scan
+                         (make-nursery-finalizer-registry :owner incoming :capacity 1 :root-client roots)
+                         (make-sequential-finalizer-registry :capacity 1 :root-client roots)))
+           (input (when no-scan (make-nursery-root-input :space (first spaces) :root-client roots)))
+           (plan (funcall (if no-scan #'make-claimore-reference-plan #'make-claimore-comparison-plan)
+                   :nursery (first spaces) :incoming incoming :spaces spaces :root-input input
+                   :root-client roots :coordinator coordinator :registry registry :ovc-root-capacity (when sliding 8)
                    :diagnostics (make-simulator-diagnostics) :trace-capacity 16 :conditional-capacity 32
                    :finalizer-capacity 1 :packing-quantum q
                    :allocation-routes (list (list :nursery (first spaces) :all) (list :outside (second spaces) :all))))

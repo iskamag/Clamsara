@@ -421,7 +421,7 @@
                            (clamsara::fixed-staging-buffer-bytes
                             (clamsara::%retained-buffer (clamsara::%retained-payload view)))))))
           (dotimes (i 4) (clamsara.claimore.relations.test::root rig i nil))
-          (clamsara.claimore.retained-view.test::collect-complete rig :mgc)
+          (clamsara.claimore.retained-view.test::collect-complete rig :mgc t)
           (unbind-mutator configuration (clamsara.claimore.relations.test::rig-ca rig))
           (unbind-mutator configuration (clamsara.claimore.relations.test::rig-cb rig))
           (let* ((plan (clamsara::configuration-plan configuration))

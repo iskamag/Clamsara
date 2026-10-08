@@ -353,7 +353,7 @@
     ;; publishes its complete managed frame the result remains untouched.
     (let ((pending nil))
     (handler-case
-      (collect (r::rig-configuration rig) :all :explicit record :algorithm :mgc)
+      (collect (r::rig-configuration rig) :all :explicit record :algorithm :mgc :checkpoint t)
       (runtime-rejection (condition)
         (unless (eq :collection-busy (runtime-rejection-reason condition)) (error condition))
         (setf pending t)))
@@ -361,7 +361,7 @@
     ;; enough for the first bounded call. A previous wake is not a new receipt.
     (await (actor-saved actor))
     (when pending
-      (collect (r::rig-configuration rig) :all :explicit record :algorithm :mgc))
+      (collect (r::rig-configuration rig) :all :explicit record :algorithm :mgc :checkpoint t))
     record))
   (defun exit-actual (scheduler actor)
     (let ((*control-carrier* (actor-carrier actor)))
@@ -384,7 +384,7 @@
         (setf (actor-delay-save a) t)
         (let ((record (make-cycle-result-record (r::rig-plan rig))) (generation (threst:scheduler-sequence scheduler)))
           (check (eq :collection-busy (handler-case
-                   (progn (collect (r::rig-configuration rig) :all :explicit record :algorithm :mgc) nil)
+                   (progn (collect (r::rig-configuration rig) :all :explicit record :algorithm :mgc :checkpoint t) nil)
                    (runtime-rejection (c) (runtime-rejection-reason c)))) "Pending save did not refuse cleanly")
           (check (and (eq :uninitialized (cycle-result-status record))
                       (eq :open (clamsara::%plan-state (r::rig-plan rig)))
@@ -395,7 +395,7 @@
           (setf (actor-delay-save a) nil)
           (let ((*progress-actor* b) (*progress-binding* coordinator) (*progress-count* 0))
             (check (eq :complete (cycle-result-status
-                     (collect (r::rig-configuration rig) :all :explicit record :algorithm :mgc))) "Selected owner MGC failed")
+                     (collect (r::rig-configuration rig) :all :explicit record :algorithm :mgc :checkpoint t))) "Selected owner MGC failed")
             (check (= *progress-count* 1) "No actual other actor allocation/mutation during held root pass"))
           (check (and (eq :running (threst:entity-phase (actor-entity b)))
                       (eq :running (actor-phase b)) (eq :parked (actor-phase a))) "Selected stop affected unrelated actor or resumed early")
@@ -446,12 +446,12 @@
             (check (eq receipt permit) "Reader lost its exact permit")
             ;; First bounded call requests the actor; second reaches the live
             ;; reader fence with the real saved continuation still held.
-            (handler-case (collect (r::rig-configuration rig) :all :explicit record :algorithm :mgc)
+            (handler-case (collect (r::rig-configuration rig) :all :explicit record :algorithm :mgc :checkpoint t)
               (runtime-rejection (c) (check (eq :collection-busy (runtime-rejection-reason c)) "Wrong pending refusal")))
             (await (actor-saved a))
             (let ((token (clamsara::%oc-current-token binding)))
               (check (eq :collection-busy (handler-case
-                       (progn (collect (r::rig-configuration rig) :all :explicit record :algorithm :mgc) :unexpected)
+                       (progn (collect (r::rig-configuration rig) :all :explicit record :algorithm :mgc :checkpoint t) :unexpected)
                        (runtime-rejection (c) (runtime-rejection-reason c)))) "Held reader did not refuse")
               (check (and (eq :uninitialized (cycle-result-status record))
                           (eq :open (clamsara::%plan-state plan))
@@ -460,7 +460,7 @@
                      "Known reader refusal destroyed pending selected ownership")
               (check (eq :released (leave-publication owner permit generation epoch)) "Reader did not discharge")
               (check (eq :complete (cycle-result-status
-                       (collect (r::rig-configuration rig) :all :explicit record :algorithm :mgc))) "Drained owner retry failed")
+                       (collect (r::rig-configuration rig) :all :explicit record :algorithm :mgc :checkpoint t))) "Drained owner retry failed")
               (check (eq :released (threst:stop-status token)) "Retry did not release actual same stop")))
           (multiple-value-bind (view ticket state) (retained-nursery-capture-view capture 0)
             (check (eq :sealed state) "Reader retry did not capture")
@@ -488,7 +488,7 @@
               (setf (actor-preempt-exit a) exit)
               (progn
                 ;; Settle actual save before introducing the root full-GF exit.
-                (handler-case (collect (r::rig-configuration rig) :all :explicit record :algorithm :mgc)
+                (handler-case (collect (r::rig-configuration rig) :all :explicit record :algorithm :mgc :checkpoint t)
                   (runtime-rejection (c) (check (eq :collection-busy (runtime-rejection-reason c)) "Wrong pending fault setup")))
                 (await (actor-saved a))))
           (let ((*fault-binding* (and (eq site :root) binding))
@@ -496,13 +496,13 @@
             (ecase exit
               (:error
                (check (eq *original-error* (handler-case
-                        (progn (collect (r::rig-configuration rig) :all :explicit record :algorithm :mgc) nil)
+                        (progn (collect (r::rig-configuration rig) :all :explicit record :algorithm :mgc :checkpoint t) nil)
                         (error (c) c))) "Unknown owner ERROR identity changed"))
               (:throw
                (check (eq (ecase site (:preempt :original-preempt-exit) (:root :original-root-exit)
                                                 (:release :original-release-exit))
                           (catch 'selected-owner-exit
-                            (collect (r::rig-configuration rig) :all :explicit record :algorithm :mgc)))
+                            (collect (r::rig-configuration rig) :all :explicit record :algorithm :mgc :checkpoint t)))
                       "Unknown owner THROW changed"))))
           (when (eq site :preempt) (await (actor-saved a)))
           (check (and (eq :uninitialized (cycle-result-status record))

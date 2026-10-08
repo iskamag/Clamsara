@@ -44,15 +44,15 @@ per-object arrays. Capture, selection and collection require serialized control.
     ((plan required-retained-view-plan-mixin)) t)
 (defmethod %plan-publication-obligation
     ((plan required-retained-view-plan-mixin) cycle)
-  (when (eq :mgc (%cycle-algorithm cycle))
+  (when (and (%cycle-checkpoint-request-p cycle) (eq :mgc (%cycle-algorithm cycle)))
     (%required-capture-publication (%plan-retained-capture plan))))
 (defmethod %plan-retained-view ((plan required-retained-view-plan-mixin))
   (let ((owner (%required-capture-publication (%plan-retained-capture plan))))
     (or (slot-value owner 'candidate) (call-next-method))))
 
 (defmethod %collect-plan :around
-    ((plan required-retained-view-plan-mixin) configuration scope cause algorithm)
-  (if (not (eq algorithm :mgc))
+    ((plan required-retained-view-plan-mixin) configuration scope cause algorithm &key checkpoint)
+  (if (not (and checkpoint (eq algorithm :mgc)))
       (call-next-method)
       (let* ((capture (%plan-retained-capture plan))
              (owner (%required-capture-publication capture))
@@ -101,7 +101,7 @@ per-object arrays. Capture, selection and collection require serialized control.
   ;; A later qualified refusal therefore owns every declared ready participant
   ;; and selected space. Cancel those exact owners before making the private
   ;; candidate empty. No payload copy exists before commit; burn its ticket.
-  (when (and (eq :mgc (%cycle-algorithm cycle))
+  (when (and (%cycle-checkpoint-request-p cycle) (eq :mgc (%cycle-algorithm cycle))
              (not (%cycle-commit-started-p cycle)))
     (let* ((owner (%required-capture-publication (%plan-retained-capture plan)))
            (view (slot-value owner 'candidate)))
@@ -141,7 +141,7 @@ by the driver; no consumer/adoption may enter until its final acknowledgement.")
     (capture-retained-nursery-view view (%cycle-coverage cycle))))
 (defmethod %acknowledge-plan-publication
     ((plan required-retained-view-plan-mixin) cycle)
-  (if (not (eq :mgc (%cycle-algorithm cycle)))
+  (if (not (and (%cycle-checkpoint-request-p cycle) (eq :mgc (%cycle-algorithm cycle))))
       (call-next-method)
       (let ((owner (%required-capture-publication (%plan-retained-capture plan))))
         (multiple-value-bind (view ticket status reason exact-p)

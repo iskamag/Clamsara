@@ -72,12 +72,12 @@ already sealed predecessor acknowledges the current obligation."))
       (let ((answer (%plan-collection-space-p (%cycle-plan cycle) scope space)))
         (unless (or (eq answer t) (null answer))
           (fill selected nil)
-          (%runtime-reject :invalid-collection-space-selection))
+          (return-from %select-cycle-spaces :invalid-collection-space-selection))
         (when answer
           (setf (aref selected count) space)
           (incf count))))
     (when (zerop count)
-      (%runtime-reject :invalid-collection-space-selection)))
+      (return-from %select-cycle-spaces :invalid-collection-space-selection)))
   (values))
 
 (defun %plan-raw-allocations-idle-p (plan)
@@ -143,12 +143,13 @@ Unknown callback exits remain nonlocal exits, not refusal receipts."))
   (setf (%finalizer-count cycle) 0)
   (values))
 
-(defun %begin-cycle (cycle configuration scope cause algorithm)
+(defun %begin-cycle (cycle configuration scope cause algorithm &optional checkpoint)
   (%require-cycle-reuse cycle)
   (%begin-reclamation-batch cycle)
-  (setf (%cycle-configuration cycle) configuration
-        (%cycle-scope cycle) scope (%cycle-cause cycle) cause
-        (%cycle-algorithm cycle) algorithm (%cycle-phase cycle) :preparing
+  (setf (slot-value cycle 'configuration) configuration
+        (slot-value cycle 'scope) scope (slot-value cycle 'cause) cause
+        (slot-value cycle 'algorithm) algorithm (%cycle-phase cycle) :preparing
+        (slot-value cycle 'checkpoint-request) checkpoint
         (%cycle-forwarding-published-p cycle) nil
         (%cycle-commit-started-p cycle) nil (%cycle-retained-reason cycle) nil)
   (fill (%cycle-counts cycle) 0)
@@ -848,25 +849,37 @@ Unknown callback exits remain nonlocal exits, not refusal receipts."))
       ;; Known failure and success paths already settle the plan state.
       (when (eq (%plan-state plan) :collecting) (%retain-unknown-cycle cycle)))))
 
-(defun %validate-collection-entry (configuration scope cause record algorithm)
+(defgeneric %plan-checkpoint-request-supported-p (plan algorithm))
+(defmethod %plan-checkpoint-request-supported-p ((plan sequential-runtime-plan) algorithm)
+  (declare (ignore plan algorithm)) nil)
+
+(defun %validate-collection-entry (configuration scope cause record algorithm checkpoint)
   (let* ((plan (%configuration-runtime-plan configuration))
          (selected (or algorithm (%plan-default-algorithm plan))))
+    ;; The cycle owns a public invocation while live publication permits drain.
+    ;; Keep ordinary mutator admission OPEN until those earlier writers finish.
+    (when (eq :entering (slot-value (%plan-cycle plan) 'phase))
+      (%runtime-reject :collection-busy))
     (unless (eq (cycle-result-owner record) plan)
       (%runtime-reject :foreign-result-record))
     (unless (%scope-supported-p plan scope)
       (%runtime-reject :unsupported-scope))
     (unless (member selected (%plan-algorithms plan) :test #'eq)
       (%runtime-reject :unsupported-algorithm))
+    (unless (or (null checkpoint) (eq checkpoint t))
+      (%runtime-reject :invalid-checkpoint-request))
+    (when (and checkpoint (not (eq t (%plan-checkpoint-request-supported-p plan selected))))
+      (%runtime-reject :unsupported-checkpoint-request))
     (unless (cycle-cause-known-p plan cause)
       (%runtime-reject :unsupported-cause))
     (%require-ordinary-runtime-entry plan)
     (values plan selected)))
 
-(defmethod collect (configuration scope cause result-record &key algorithm)
-  (declare (ignore configuration scope cause result-record algorithm))
+(defmethod collect (configuration scope cause result-record &key algorithm checkpoint)
+  (declare (ignore configuration scope cause result-record algorithm checkpoint))
   (%runtime-reject :foreign-result-record))
 
-(defgeneric %collect-plan (plan configuration scope cause algorithm)
+(defgeneric %collect-plan (plan configuration scope cause algorithm &key checkpoint)
   (:documentation "Execute an admitted collection through ordinary plan MOP methods.
 Public argument checks precede this operation. An owner-specific around method
 may acquire publication authority before the common driver reads roots or heap
@@ -875,44 +888,75 @@ and reason only after every surrounding owner settles; the public entry then
 updates the caller's result record once."))
 
 (defmethod collect (configuration scope cause
-                    (record sequential-cycle-result) &key algorithm)
+                    (record sequential-cycle-result) &key algorithm checkpoint)
   (multiple-value-bind (plan selected)
-      (%validate-collection-entry configuration scope cause record algorithm)
-    (multiple-value-bind (status reason)
-        (%collect-plan plan configuration scope cause selected)
-      (when (and (eq status :complete)
-                 (or (%plan-admission-closed-p plan) (not (eq :open (%plan-state plan)))))
-        ;; An ordinary qualified callback may revoke admission and return.
-        ;; Preserve its fence rather than letting a later normal return bless
-        ;; completion. The actual stop may already have been released.
-        (%retain-unknown-cycle (%plan-cycle plan))
-        (setf status :retained reason :fatal-invariant))
-      (if (eq status :rejected)
-          ;; Owner-qualified known no-effect receipts settle all around owners
-          ;; before preserving the public rejection and untouched result.
-          (reject-collection record reason)
-          (%fill-result record (%plan-cycle plan) status reason)))))
+      (%validate-collection-entry configuration scope cause record algorithm checkpoint)
+    (let* ((cycle (%plan-cycle plan))
+           (previous-phase (slot-value cycle 'phase)) (returned-p nil))
+      (%require-cycle-reuse cycle)
+      (%require-next-trace-generation (%cycle-trace cycle))
+      ;; Freeze the invocation before surrounding plan methods, without closing
+      ;; writes already admitted under the publication owner's permits. The
+      ;; existing phase excludes public reentry; it grants no collection ACK.
+      (setf (slot-value cycle 'configuration) configuration
+            (slot-value cycle 'scope) scope (slot-value cycle 'cause) cause
+            (slot-value cycle 'algorithm) selected (slot-value cycle 'checkpoint-request) checkpoint
+            (slot-value cycle 'phase) :entering)
+      (unwind-protect
+           (multiple-value-bind (status reason)
+               (%collect-plan plan configuration scope cause selected :checkpoint checkpoint)
+             (setf returned-p t)
+             (when (and (eq status :rejected)
+                        (eq :entering (slot-value cycle 'phase)))
+               (setf (slot-value cycle 'phase) previous-phase))
+             (when (eq :entering (slot-value cycle 'phase))
+               ;; A qualified normal return without entering the driver is not
+               ;; completion. Preserve every owner acquired by its methods.
+               (%retain-unknown-cycle cycle)
+               (setf status :retained reason :fatal-invariant))
+             (when (and (eq status :complete)
+                        (or (%plan-admission-closed-p plan) (not (eq :open (%plan-state plan)))))
+               ;; A normal qualified return cannot bless revoked admission.
+               (%retain-unknown-cycle cycle)
+               (setf status :retained reason :fatal-invariant))
+             (if (eq status :rejected)
+                 (reject-collection record reason)
+                 (%fill-result record cycle status reason)))
+        ;; Includes unknown exits before the inner driver began. Never reset
+        ;; an entered owner to OPEN merely because it returned no stop token.
+        (when (or (not returned-p) (eq :admitting (%plan-state plan)))
+          (%retain-unknown-cycle cycle))))))
 
 (defmethod %collect-plan ((plan sequential-runtime-plan) configuration scope cause
-                         selected)
+                         selected &key checkpoint)
   ;; Admission changes private owner state only after every public rejection
   ;; above.  The caller record remains untouched until a terminal boundary.
   (let ((cycle (%plan-cycle plan)))
       (%require-cycle-reuse cycle)
       (%require-next-trace-generation (%cycle-trace cycle))
-      ;; The owner query is a callback too. Guard reentry before invoking it.
-      (setf (%plan-state plan) :admitting)
+      (unless (and (eq :open (slot-value plan 'state))
+                   (eq :entering (slot-value cycle 'phase))
+                   (eq configuration (slot-value cycle 'configuration))
+                   (eq scope (slot-value cycle 'scope)) (eq cause (slot-value cycle 'cause))
+                   (eq selected (slot-value cycle 'algorithm))
+                   (eq checkpoint (slot-value cycle 'checkpoint-request)))
+        (%runtime-reject :collection-request-changed))
+      ;; The outer owner has now acknowledged its earlier permit drain.
+      (setf (slot-value plan 'state) :admitting)
       (let ((begun-p nil))
         (unwind-protect
              (progn
-               (%select-cycle-spaces cycle scope)
+               (let ((refusal (%select-cycle-spaces cycle scope)))
+                 (when refusal (return-from %collect-plan (values :rejected refusal))))
                ;; The callback may revoke admission. The existing guard checks
                ;; the state still owned here, coordinator admission and pins.
-               (%require-ordinary-runtime-entry plan :admitting)
+               (let ((refusal (%ordinary-runtime-entry-refusal plan :admitting)))
+                 (when refusal (return-from %collect-plan (values :rejected refusal))))
                (let ((refusal (%plan-allocation-admission-refusal plan cycle scope)))
                  (when refusal (return-from %collect-plan (values :rejected refusal))))
-               (%require-ordinary-runtime-entry plan :admitting)
-               (%begin-cycle cycle configuration scope cause selected)
+               (let ((refusal (%ordinary-runtime-entry-refusal plan :admitting)))
+                 (when refusal (return-from %collect-plan (values :rejected refusal))))
+               (%begin-cycle cycle configuration scope cause selected checkpoint)
                (setf (%plan-state plan) :collecting begun-p t)
                (%execute-cycle cycle))
           (when (and (not begun-p) (eq (%plan-state plan) :admitting))

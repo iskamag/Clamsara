@@ -243,8 +243,8 @@ plan roles must implement their own ordinary composed method; none is flattened.
                   :publication publication :retained-capture capture)))
 (defmethod %plan-stop-scope ((plan selected-owner-plan-mixin) cycle)
   (declare (ignore cycle)) (%oc-selector (%plan-coordinator plan)))
-(defmethod %collect-plan :around ((plan selected-owner-plan-mixin) configuration scope cause algorithm)
-  (declare (ignore configuration scope cause algorithm))
+(defmethod %collect-plan :around ((plan selected-owner-plan-mixin) configuration scope cause algorithm &key checkpoint)
+  (declare (ignore configuration scope cause algorithm checkpoint))
   (let ((binding (%plan-coordinator plan)) (settled nil))
     (unwind-protect
          (progn

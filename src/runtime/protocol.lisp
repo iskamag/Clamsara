@@ -17,7 +17,10 @@ This is data ownership, not permission to infer clean failure from a condition."
 (defgeneric reject-collection (result-record reason)
   (:documentation "Signal the owned collection refusal after every surrounding owner settles.
 Bounded owners reuse immutable cold conditions; unsupported reasons retain legacy signaling."))
-(defgeneric collect (configuration scope cause result-record &key algorithm))
+(defgeneric collect (configuration scope cause result-record &key algorithm checkpoint)
+  (:documentation "Collect the admitted scope. CHECKPOINT T explicitly requests
+the plan's bound retained nursery cut; NIL performs collection only. Provisioning
+a checkpoint owner never makes every collection a checkpoint request."))
 (defgeneric automatic-collect (configuration scope cause))
 (defgeneric cycle-result-status (result-record))
 (defgeneric cycle-result-phase (result-record))

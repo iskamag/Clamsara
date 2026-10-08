@@ -243,6 +243,14 @@
                                      :run-required-publication-tests)
                (error "Required MGC publication histories failed"))))
 
+(asdf:defsystem :clamsara/claimore/checkpoint-request/test
+  :depends-on (:clamsara/claimore/required-publication/test)
+  :components ((:file "test/claimore/checkpoint-request"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (unless (uiop:symbol-call :clamsara.claimore.checkpoint-request.test :run-checkpoint-request-tests)
+               (error "Explicit checkpoint request histories failed"))))
+
 (asdf:defsystem :clamsara
   :version "0.1.0"
   :description "Clamsara: sequential hosted v16 collector framework."
@@ -436,6 +444,7 @@
                              (asdf:test-op :clamsara/claimore/publication-cycle/test)
                              (asdf:test-op :clamsara/claimore/retained-view/test)
                              (asdf:test-op :clamsara/claimore/required-publication/test)
+                             (asdf:test-op :clamsara/claimore/checkpoint-request/test)
                              (asdf:test-op :clamsara/claimore/publication-views/test)
                              (asdf:test-op :clamsara/runtime/collection-refusals/test)
                              (asdf:test-op :clamsara/construction/test)

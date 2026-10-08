@@ -49,9 +49,9 @@
   (r::fixture abi starts 256 16
     (lambda (space) (make-nursery-incoming-directory :space space :capacity 32 :movement-capacity 32))
     nil 128 #'plan-factory 32 nil (lambda () (model-offer abi))))
-(defun collect-complete (rig algorithm)
+(defun collect-complete (rig algorithm &optional checkpoint)
   (let ((result (collect (r::rig-configuration rig) :all :explicit
-                  (make-cycle-result-record (r::rig-plan rig)) :algorithm algorithm)))
+                  (make-cycle-result-record (r::rig-plan rig)) :algorithm algorithm :checkpoint checkpoint)))
     (unless (eq :complete (cycle-result-status result))
       (error "Collection ~S failed ~S/~S, view state ~S" algorithm
              (cycle-result-status result) (cycle-result-reason result)
@@ -92,7 +92,7 @@
     (r::write-field rig a :strong b)
     (r::write-field rig b :weak a) (r::write-field rig b :key a) (r::write-field rig b :value a)
     (set-byte abi model a 15 77) (r::root rig 0 a)
-    (collect-complete rig :mgc)
+    (collect-complete rig :mgc t)
     (multiple-value-bind (old old-ticket state) (retained-nursery-capture-view capture 0)
       (check (eq state :sealed) "MGC did not seal view after committed deaths")
       (check (eq :adopted (adopt-retained-nursery-view old old-ticket nil nil)) "First cut adoption failed")
@@ -126,7 +126,7 @@
           (check (not (eq :released (release-retained-nursery-view old old-ticket))) "Consumer/view dropped before successor adoption")
           ;; Two cold-provisioned slots alternate without allocating new handles.
           (check (eq :selected (select-retained-nursery-capture capture 1)) "Next slot was not selectable")
-          (collect-complete rig :mgc)
+          (collect-complete rig :mgc t)
           (multiple-value-bind (next next-ticket next-state) (retained-nursery-capture-view capture 1)
             (check (eq next-state :sealed) "Successor capture failed")
             (check (eq :adopted (adopt-retained-nursery-view next next-ticket old old-ticket)) "Successor adoption failed")
@@ -142,7 +142,7 @@
               (dotimes (round 32)
                 (let ((index (mod round 2)))
                   (check (eq :selected (select-retained-nursery-capture capture index)) "View pool could not progress")
-                  (collect-complete rig :mgc)
+                  (collect-complete rig :mgc t)
                   (multiple-value-bind (candidate candidate-ticket ready) (retained-nursery-capture-view capture index)
                     (check (eq ready :sealed) "Reusable cut was not sealed")
                     (check (eq :adopted (adopt-retained-nursery-view candidate candidate-ticket previous previous-ticket)) "Reusable adoption failed")
@@ -196,7 +196,7 @@
     (r::write-field rig a :strong b) (r::root rig 0 a) (values a b)))
 (defun capture-current (rig capture index)
   (unless (zerop index) (check (eq :selected (select-retained-nursery-capture capture index)) "Candidate select failed"))
-  (collect-complete rig :mgc)
+  (collect-complete rig :mgc t)
   (multiple-value-bind (view ticket state) (retained-nursery-capture-view capture index)
     (check (eq state :sealed) "Candidate not sealed") (values view ticket)))
 
@@ -205,7 +205,7 @@
          (capture *capture*) (a (r::allocate rig)))
     (r::root rig 0 a)
     (let ((result (collect (r::rig-configuration rig) :all :explicit
-                    (make-cycle-result-record (r::rig-plan rig)) :algorithm :mgc)))
+                    (make-cycle-result-record (r::rig-plan rig)) :algorithm :mgc :checkpoint t)))
       (check (and (eq :retained (cycle-result-status result))
                   (eq :capacity-exhausted (cycle-result-reason result))
                   (eq :open (clamsara::%plan-state (r::rig-plan rig)))
@@ -227,7 +227,7 @@
       (check (eq :selected (select-retained-nursery-capture capture 1)) "Next select failed")
       (let ((*fault-operation* :copy-refuse) (*fault-at* 2) (*fault-count* 0))
         ;; GC commits; only its private unadopted view copy is cancelled.
-        (collect-complete rig :mgc)
+        (collect-complete rig :mgc t)
         (check (= 2 *fault-count*) "Known copy refusal did not execute"))
       (check (eq :cancelled (nth-value 2 (retained-nursery-capture-view capture 1))) "Known refusal published a view")
       (check (and (= 2 (held-stage-count model))
@@ -235,7 +235,7 @@
                   (null (clamsara::%cycle-stop-token (clamsara::%plan-cycle (r::rig-plan rig)))))
              "Private cancellation changed predecessor adoption or retained a committed-GC stop")
       (check (eq :selected (select-retained-nursery-capture capture 1)) "Cancelled view slot could not retry")
-      (collect-complete rig :mgc)
+      (collect-complete rig :mgc t)
       (multiple-value-bind (next next-ticket ready) (retained-nursery-capture-view capture 1)
         (check (eq ready :sealed) "Cancelled view retry failed")
         (check (not (adopt-retained-nursery-view next next-ticket old (1+ ticket))) "Stale predecessor ticket adopted")
@@ -251,7 +251,7 @@
     (rooted-pair rig)
     (let ((result (multiple-value-list (catch 'retained-view-exit
                     (collect (r::rig-configuration rig) :all :explicit
-                      (make-cycle-result-record (r::rig-plan rig)) :algorithm :mgc)))))
+                      (make-cycle-result-record (r::rig-plan rig)) :algorithm :mgc :checkpoint t)))))
       (if (eq kind :throw)
           (check (equal result (list *fault-marker* :original)) "Capture THROW changed its values")
           (check (eq :retained (cycle-result-status (first result))) "Capture ERROR released stop")))
@@ -453,7 +453,7 @@
         ;; Discharge the actual live heap normally; the old retained bundle
         ;; remains a separate storage consumer through that reclamation.
         (dotimes (i 4) (r::root rig i nil))
-        (collect-complete rig :mgc)
+        (collect-complete rig :mgc t)
         (check (eq :unbound (unbind-mutator configuration (r::rig-ca rig))) "Unbind A failed")
         (check (eq :unbound (unbind-mutator configuration (r::rig-cb rig))) "Unbind B failed")
         (check (equal '(:retained :retained-view-still-owned)
@@ -580,7 +580,7 @@
             (aref (clamsara::%retained-stages payload) tail) nil
             (aref (clamsara::%retained-root-values roots) 1023) nil))
     (dotimes (i 4) (r::root rig i nil))
-    (collect-complete rig :mgc)
+    (collect-complete rig :mgc t)
     (r::close-rig rig))
   1)
 
@@ -589,7 +589,7 @@
          (*fault-operation* :copy-tuple) (*tuple-count* tuple-count))
     (rooted-pair rig)
     (let* ((result (collect (r::rig-configuration rig) :all :explicit
-                           (make-cycle-result-record (r::rig-plan rig)) :algorithm :mgc))
+                           (make-cycle-result-record (r::rig-plan rig)) :algorithm :mgc :checkpoint t))
            (cycle (clamsara::%plan-cycle (r::rig-plan rig)))
            (view (retained-nursery-capture-view capture 0))
            (payload (clamsara::%retained-payload view)))
@@ -675,7 +675,7 @@
                         (dotimes (i 256)
                           (let ((index (if (zerop (clamsara::%retained-capture-selected capture)) 1 0)))
                             (check (select-retained-nursery-capture capture index) "Cut pool full")
-                            (let ((answer (collect (r::rig-configuration rig) :all :explicit result :algorithm :mgc)))
+                            (let ((answer (collect (r::rig-configuration rig) :all :explicit result :algorithm :mgc :checkpoint t)))
                               (check (eq :complete (cycle-result-status answer)) "Measured MGC failed"))
                             (multiple-value-bind (next next-cut) (retained-nursery-capture-view capture index)
                               (check (adopt-retained-nursery-view next next-cut view cut) "Measured adoption failed")

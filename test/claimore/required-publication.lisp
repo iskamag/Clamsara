@@ -83,7 +83,7 @@
     (v::fixture abi starts)))
 (defun run-collect (rig)
   (collect (r::rig-configuration rig) :all :explicit
-           (make-cycle-result-record (r::rig-plan rig)) :algorithm :mgc))
+           (make-cycle-result-record (r::rig-plan rig)) :algorithm :mgc :checkpoint t))
 (defun assert-held (rig capture)
   (let* ((plan (r::rig-plan rig)) (cycle (clamsara::%plan-cycle plan))
          (owner (clamsara::%required-capture-publication capture)))

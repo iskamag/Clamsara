@@ -162,7 +162,8 @@ save a historical interpretation, or replace private-actor stop/root coverage."
   (values))
 
 (defmethod %collect-plan :around ((plan claimore-publication-plan-mixin)
-                                 configuration scope cause algorithm)
+                                 configuration scope cause algorithm &key checkpoint)
+  (declare (ignore checkpoint))
   (let* ((binding (%plan-publication plan)) (owner (%cp-owner binding))
          (cycle (%plan-cycle plan)) (settled nil))
     ;; Reject stale held cycles and exhaustion before acquiring a new seal.
@@ -178,20 +179,23 @@ save a historical interpretation, or replace private-actor stop/root coverage."
              (when (>= (%po-epoch owner head) (%po-epoch-limit owner))
                ;; Last-generation exhaustion is a no-effect admission refusal,
                ;; rather than a new seal that cannot subsequently reopen.
-               (setf settled t) (error (%cp-exhausted binding))))
+               (setf settled t)
+               (return-from %collect-plan (values :rejected :generation-exhausted))))
            (multiple-value-bind (epoch status) (seal-publication-owner owner)
              (case status
                ((:ready :draining)
                 (setf (%cp-epoch binding) epoch (%cp-phase binding) :sealed))
                ((:foreign-controller :contention)
-                (setf settled t) (error (%cp-busy binding)))
+                (setf settled t)
+                (return-from %collect-plan (values :rejected :collection-busy)))
                (otherwise
                 (%retain-publication-collection binding) (setf settled t)
                 (error (%cp-busy binding)))))
            (unless (publication-owner-ready-p owner (%cp-epoch binding))
              ;; The real earlier permits remain owned. No roots, mark epoch,
              ;; stop, representation or caller result has been touched.
-             (setf settled t) (error (%cp-busy binding)))
+             (setf settled t)
+             (return-from %collect-plan (values :rejected :collection-busy)))
            (setf (%cp-phase binding) :running)
            (multiple-value-bind (result reason) (call-next-method)
              (if (and (eq :open (%plan-state plan))

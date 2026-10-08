@@ -147,7 +147,7 @@
         (setf (s::actor-delay-save a) t)
         (let ((record (make-cycle-result-record (r::rig-plan rig))))
           (check (eq :collection-busy (handler-case
-                   (progn (collect (r::rig-configuration rig) :all :explicit record :algorithm :mgc) nil)
+                   (progn (collect (r::rig-configuration rig) :all :explicit record :algorithm :mgc :checkpoint t) nil)
                    (runtime-rejection (condition) (runtime-rejection-reason condition))))
                  "Actual pending context did not retain its stop")
           (let ((token (clamsara::%oc-current-token binding)))
@@ -160,7 +160,7 @@
             (s::await (s::actor-saved a))
             (setf (s::actor-delay-save a) nil)
             (check (eq :complete (cycle-result-status
-                     (collect (r::rig-configuration rig) :all :explicit record :algorithm :mgc)))
+                     (collect (r::rig-configuration rig) :all :explicit record :algorithm :mgc :checkpoint t)))
                    "Actual context could not settle its original stop")
             (check (eq :released (threst:stop-status token)) "Settlement lost exact logical release"))
           (multiple-value-bind (view ticket state) (retained-nursery-capture-view capture 0)

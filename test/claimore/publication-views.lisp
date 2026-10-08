@@ -29,7 +29,8 @@
     (lambda (space) (make-nursery-incoming-directory :space space :capacity 32 :movement-capacity 32))
     nil 128 #'plan-factory 32 nil (lambda () (v::model-offer abi))))
 (defun complete (rig algorithm record)
-  (let ((result (collect (r::rig-configuration rig) :all :explicit record :algorithm algorithm)))
+  (let ((result (collect (r::rig-configuration rig) :all :explicit record :algorithm algorithm
+                         :checkpoint (eq algorithm :mgc))))
     (check (eq :complete (cycle-result-status result)) "Joint MGC/OVC did not complete") result))
 #+sbcl
 (defun await (semaphore)

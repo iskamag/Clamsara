@@ -149,6 +149,8 @@
    (configuration :initform nil :accessor %cycle-configuration)
    (scope :initform nil :accessor %cycle-scope)
    (algorithm :initform nil :accessor %cycle-algorithm)
+   ;; Explicit caller intent, not proof of capture/whole publication ACK.
+   (checkpoint-request :initform nil :type boolean :accessor %cycle-checkpoint-request-p)
    (cause :initform nil :accessor %cycle-cause)
    (phase :initform nil :accessor %cycle-phase)
    (trace :initarg :trace :accessor %cycle-trace)
@@ -725,18 +727,22 @@ to the first space under a full (:ALL) scope."
       (%runtime-reject :unsupported-algorithm))
     plan))
 
+(defun %ordinary-runtime-entry-refusal (plan owned-state)
+  ;; Return an actual admission judgment. Unknown qualified getter exits still
+  ;; escape; callers cannot derive this no-effect refusal from their condition.
+  (cond
+    ((eq (%plan-state plan) :fatal) :fatal-invariant)
+    ((or (%plan-admission-closed-p plan)
+         (not (eq (%plan-state plan) owned-state))) :collection-busy)
+    ((and (%plan-coordinator plan)
+          (not (collector-execution-admitted-p (%plan-coordinator plan) plan)))
+     :collection-busy)
+    ((plusp (%plan-barrier-pin-count plan)) :barrier-busy)))
+
 (defun %require-ordinary-runtime-entry (plan &optional (owned-state :open))
-  ;; Guard every ordinary route, not just subsequent barrier operations.
-  (when (eq (%plan-state plan) :fatal)
-    (%runtime-reject :fatal-invariant))
-  (unless (and (not (%plan-admission-closed-p plan))
-               (eq (%plan-state plan) owned-state))
-    (%runtime-reject :collection-busy))
-  (when (and (%plan-coordinator plan)
-             (not (collector-execution-admitted-p (%plan-coordinator plan) plan)))
-    (%runtime-reject :collection-busy))
-  (when (plusp (%plan-barrier-pin-count plan))
-    (%runtime-reject :barrier-busy))
+  ;; Every ordinary route uses the same admission judgment.
+  (let ((reason (%ordinary-runtime-entry-refusal plan owned-state)))
+    (when reason (%runtime-reject reason)))
   (values))
 
 (defmethod close-collector-admission ((plan sequential-runtime-plan) reason)

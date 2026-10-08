@@ -88,6 +88,13 @@ created by this function."
   (let ((cells (make-array capacity)))
     (dotimes (i capacity cells) (setf (aref cells i) (cons nil nil)))))
 
+(defclass workload-provider-retirement ()
+  ;; Cold invocation custody, not a dispatch table. The fixed list holds the
+  ;; actual three services and six pool owners until the complete GF returns.
+  ((runtime :initform nil :accessor provider-retirement-runtime)
+   (active-p :initform nil :accessor provider-retirement-active-p)
+   (backing :initform (make-list 9) :reader provider-retirement-backing)))
+
 (defclass workload-root-provider ()
   ((locations :initarg :locations :reader workload-provider-locations)
    (capacity :initarg :capacity :reader workload-provider-capacity)
@@ -101,7 +108,9 @@ created by this function."
    (control-walk :initarg :control-walk :reader workload-provider-control-walk)
    (census-walk :initarg :census-walk :reader workload-provider-census-walk)
    (native-cells :initarg :native-cells :reader workload-provider-native-cells)
-   (native-cell-count :initform 0 :accessor workload-provider-native-cell-count)))
+   (native-cell-count :initform 0 :accessor workload-provider-native-cell-count)
+   (retirement :initform (make-instance 'workload-provider-retirement)
+               :reader workload-provider-retirement)))
 
 (defun make-workload-root-provider (capacity &key (temporary-capacity 16))
   "Provision CAPACITY immutable location tokens for a Maclina provider.
@@ -130,22 +139,40 @@ arguments; collector refresh never retargets or clears those tokens."
 
 (defun workload-provider-temporary-locations (provider)
   "Return the setup-time vector of reserved temporary root tokens."
+  (unless (workload-provider-locations provider)
+    (error 'workload-error :operation 'workload-provider-temporary-locations
+           :reason :retired-root-provider))
   (subseq (workload-provider-locations provider) 0
           (workload-provider-temporary-capacity provider)))
 
 (defun workload-provider-location (provider index)
+  (unless (workload-provider-locations provider)
+    (error 'workload-error :operation 'workload-provider-location
+           :reason :retired-root-provider))
   (unless (< -1 index (workload-provider-capacity provider))
     (error 'workload-capability-error :operation 'workload-provider-location
            :reason (list :index-out-of-range index)))
   (aref (workload-provider-locations provider) index))
 
+(defun %require-workload-provider-binding (provider operation)
+  (unless (workload-provider-locations provider)
+    (error 'workload-error :operation operation
+           :reason :retired-root-provider))
+  (let ((receipt (workload-provider-retirement provider)))
+    (when (provider-retirement-active-p receipt)
+      (error 'workload-error :operation operation :reason :workload-close-busy))
+    (when (some #'identity (provider-retirement-backing receipt))
+      (error 'workload-error :operation operation :reason :workload-close-pending))))
+
 (defun workload-provider-bind-maclina (provider client runtime)
   "Attach the provider before registering it with ROOT-CLIENT."
+  (%require-workload-provider-binding provider 'workload-provider-bind-maclina)
   (setf (workload-provider-client provider) client
         (workload-provider-environment provider) runtime)
   provider)
 
 (defun workload-provider-bind-vm (provider vm)
+  (%require-workload-provider-binding provider 'workload-provider-bind-vm)
   (setf (workload-provider-vm provider) vm)
   provider)
 
@@ -416,6 +443,9 @@ census uses separate bounded control scratch and never changes descriptors."
 
 (defmethod map-provider-roots
     ((provider workload-root-provider) function)
+  (unless (workload-provider-locations provider)
+    (error 'workload-error :operation 'map-provider-roots
+           :reason :retired-root-provider))
   (%provider-refresh provider)
   (dotimes (index (workload-provider-capacity provider))
     (funcall function (workload-provider-location provider index)))

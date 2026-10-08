@@ -70,7 +70,7 @@
   :version "0.1.0"
   :depends-on (:clamsara/metadata/protocol)
   :serial t
-  :components ((:file "src/metadata/metadata") (:file "src/metadata/checkpoint")))
+  :components ((:file "src/metadata/metadata") (:file "src/metadata/bulk-starts") (:file "src/metadata/checkpoint")))
 
 (asdf:defsystem :clamsara/host-base
   :version "0.1.0"
@@ -471,6 +471,7 @@
                              (asdf:test-op :clamsara/metadata/protocol/test)
                              (asdf:test-op :clamsara/metadata/protocol/construction/test)
                              (asdf:test-op :clamsara/metadata/storage/test)
+                             (asdf:test-op :clamsara/metadata/bulk-starts/test)
                              (asdf:test-op :clamsara/metadata/offered-enumeration/test)
                              (asdf:test-op :clamsara/runtime/participants/test)
                              (asdf:test-op :clamsara/runtime/owner-visitors/test)
@@ -806,6 +807,14 @@
              (unless (uiop:symbol-call :clamsara.metadata.storage.test
                                       :run-metadata-storage-tests)
                (error "Metadata storage tests failed"))))
+
+(asdf:defsystem :clamsara/metadata/bulk-starts/test
+  :depends-on (:clamsara/metadata)
+  :components ((:file "test/metadata/bulk-starts"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (unless (uiop:symbol-call :clamsara.metadata.bulk-starts.test :run-bulk-start-tests)
+               (error "Bulk object-start range tests failed"))))
 
 (asdf:defsystem :clamsara/metadata/offered-enumeration/test
   :version "0.1.0"

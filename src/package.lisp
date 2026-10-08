@@ -408,6 +408,8 @@
    #:metadata-project
    #:metadata-ref
    #:metadata-reset
+   #:count-object-starts
+   #:revoke-object-starts
    #:metadata-reset-range
    #:metadata-set
    #:metadata-set-bit

@@ -305,21 +305,20 @@ write the offered fields. No method or closure is retained in a storage slot."))
 (defun %canonical-key (storage index)
   (+ (storage-base storage) (* index (storage-granularity storage))))
 
-(defun %check-range (storage range)
-  (unless (and (consp range) (integerp (car range))
-               (integerp (cdr range)))
-    (error 'metadata-key-error :metadata storage :key range
-           :fact :invalid-range))
-  (let ((start (car range)) (end (cdr range))
-        (base (storage-base storage)) (limit (storage-limit storage))
+(defun %check-range-boundaries (storage start end &optional range)
+  (let ((base (storage-base storage)) (limit (storage-limit storage))
         (g (storage-granularity storage)))
-    (unless (and (<= base start end limit)
+    (unless (and (integerp start) (integerp end) (<= base start end limit)
                  (or (= start limit) (= (mod (- start base) g) 0))
                  (or (= end limit) (= (mod (- end base) g) 0)))
-      (error 'metadata-key-error :metadata storage :key range
-             :fact (list :range-boundary base limit g)))
-    (values start end (if (= start end) 0
-                          (ceiling (- end start) g)))))
+      (error 'metadata-key-error :metadata storage
+             :key range :fact (list :range-boundary base limit g)))
+    (values start end (if (= start end) 0 (ceiling (- end start) g)))))
+
+(defun %check-range (storage range)
+  (unless (and (consp range) (integerp (car range)) (integerp (cdr range)))
+    (error 'metadata-key-error :metadata storage :key range :fact :invalid-range))
+  (%check-range-boundaries storage (car range) (cdr range) range))
 
 (defmacro %do-range-cells ((index-var key-var storage range) &body body)
   "Execute BODY once per cell in RANGE, ascending.  INDEX-VAR receives the cell

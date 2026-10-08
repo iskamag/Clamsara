@@ -26,6 +26,15 @@
 (defgeneric metadata-set-bit (metadata key))
 (defgeneric metadata-clear-bit (metadata key))
 (defgeneric metadata-reset-range (metadata range))
+(defgeneric count-object-starts (object-start-map start end)
+  (:documentation "Return the exact population of authoritative starts in the
+half-open canonical range. No object, reference or per-start visitor is invoked.
+This read grants no interpretation or movement authority."))
+(defgeneric revoke-object-starts (object-start-map start end)
+  (:documentation "Clear a completely admitted half-open start range and return
+its original population. The caller owns representation retirement and prevents
+reuse until the whole generic invocation acknowledges. Unknown qualifiers retain
+that ownership. No object or per-start visitor is invoked."))
 (defgeneric metadata-fold (metadata range function initial-value))
 (defgeneric metadata-map-present (metadata range function))
 (defgeneric metadata-project (source destination reducer))

@@ -131,16 +131,17 @@
       (refused :capacity-mismatch :a (bits 4 5)))))
 
 (defun prefix-storage-histories ()
-  ;; Actual general-vector shape supplied by :RUNTIME-INDEX-VECTOR. Tails are
-  ;; neither valid representatives nor graph inputs; only the admitted prefix
-  ;; belongs to this query. The specialized counterpart remains supported.
-  (dolist (boxed '(nil t))
+  ;; Real provider shapes. Tails are invalid representatives and graph inputs;
+  ;; only the admitted prefix belongs to the query, including UB32 backing.
+  (dolist (element-type '(t fixnum (unsigned-byte 32)))
     (dolist (n '(1 3 4))
       (let* ((matrix (bits (+ (* n n) 7) 0)) (roots (bits (+ n 3) 0))
              (unknown (bits (+ n 5) 0)) (active (bits (+ n 4) 0))
              (next (bits (+ n 6) 0))
-             (reps (make-array (+ n 2) :element-type (if boxed t 'fixnum)
-                               :initial-element (if boxed :ignored-tail -99))))
+             (reps (make-array (+ n 2) :element-type element-type
+                               :initial-element (cond ((eq element-type t) :ignored-tail)
+                                                      ((eq element-type 'fixnum) -99)
+                                                      (t #xffffffff)))))
         (dotimes (i n) (setf (aref reps i) i))
         ;; Pin every unused root/unknown tail and add unused relation bits.
         ;; They must not make the empty, rootless prefix retain anything.
@@ -169,7 +170,7 @@
           (check (and (eq result active) (null reason) converged
                       (= (1- (ash 1 n)) (logand (mask active) (1- (ash 1 n)))))
                  "Boxed or specialized prefix lost a rooted chain"))))
-    (check (= 7 (compare-query 0 2 (if boxed #(2 2 2) (representatives 2 2 2)) 0 5))
+    (check (= 7 (compare-query 0 2 (make-array 3 :element-type element-type :initial-element 2) 0 5))
            "General canonical representative changed component expansion")))
 
 (defun exhaustive-histories ()

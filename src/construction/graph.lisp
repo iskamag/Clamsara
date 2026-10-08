@@ -105,7 +105,7 @@
                    (list (append description-path (list (cdr pair)))))))
       (%make-resource-description
        :actual actual :owner owner :path description-path :position position
-       :identity identity :representation representation
+       :identity identity :representation (%finite-tree-copy representation description-path)
        :placement-identity placement :minimum-physical-bytes minimum
        :logical-entry-bound logical :auxiliary-bytes auxiliary
        :allocation-context allocation-context
@@ -209,7 +209,8 @@
         (%reject :invalid-claim-maximum (list path)))
       (%make-claim-description
        :actual actual :path path :resource-designator (copy-list resource)
-       :entry-representation representation :maximum-live-entries maximum))))
+       :entry-representation (%finite-tree-copy representation path)
+       :maximum-live-entries maximum))))
 
 (defun %snapshot-barrier (actual owner path position)
   (let* ((description-path (append path (list :barrier position :description)))

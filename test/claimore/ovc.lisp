@@ -194,9 +194,10 @@
     (push rig *retained-rigs*)))
 (defun scratch-arithmetic-admission ()
   ;; Cold public construction proves the complete counter bound without
-  ;; requesting huge backing. One granule/quantum makes the bank itself fit
-  ;; while adding its separately owned payload crosses the fixnum boundary.
-  (let* ((extent (ash 1 (1- (integer-length most-positive-fixnum))))
+  ;; requesting huge backing. A valid one-granule 2 MiB nursery leaves the
+  ;; root-directory bank itself representable; adding its separately owned
+  ;; payload still crosses the fixnum boundary at the next root capacity.
+  (let* ((extent (* 2 1024 1024))
          (domain (make-metadata-domain :base 0 :limit extent :granularity extent))
          (facts (make-nursery-relations :extent extent :granule-size extent
                                         :packing-quantum extent))

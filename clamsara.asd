@@ -427,6 +427,7 @@
                              (asdf:test-op :clamsara/construction/acquisition/test)
                              (asdf:test-op :clamsara/construction/host-acquisition/test)
                              (asdf:test-op :clamsara/construction/final-constraints/test)
+                             (asdf:test-op :clamsara/construction/typed-storage/test)
                              (asdf:test-op :clamsara/construction/model-binding/test)
                              (asdf:test-op :clamsara/runtime/completed-backing/test)
                              (asdf:test-op :clamsara/host/test)
@@ -1137,6 +1138,13 @@
              (declare (ignore operation component))
              (uiop:symbol-call :clamsara.construction.final-constraints.test
                               :run-final-constraint-tests)))
+
+(asdf:defsystem :clamsara/construction/typed-storage/test
+  :depends-on (:clamsara/construction/host-acquisition/test :clamsara/claimore/relations/test)
+  :components ((:file "test/construction/typed-storage"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (uiop:symbol-call :clamsara.construction.typed-storage.test :run-typed-storage-tests)))
 
 (asdf:defsystem :clamsara/construction/model-binding/test
   :depends-on (:clamsara/quality/support :clamsara/word-model)

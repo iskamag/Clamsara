@@ -596,7 +596,8 @@ backing it.  Component/client/host objects are registered by their owners."
                       (walk (%component-node-barriers object))
                       (walk (%component-node-results object)))
                      (%resource-description
-                      (walk (%resource-description-path object)))
+                      (walk (%resource-description-path object))
+                      (walk (%resource-description-representation object)))
                      (%placement-description
                       (walk (%placement-description-path object))
                       (walk (%placement-description-access object))
@@ -608,7 +609,8 @@ backing it.  Component/client/host objects are registered by their owners."
                       (walk (%constraint-description-description object)))
                      (%claim-description
                       (walk (%claim-description-path object))
-                      (walk (%claim-description-resource-designator object)))
+                      (walk (%claim-description-resource-designator object))
+                      (walk (%claim-description-entry-representation object)))
                      (%barrier-description
                       (walk (%barrier-description-actual object))
                       (walk (%barrier-description-path object))

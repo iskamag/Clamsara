@@ -14,6 +14,11 @@ There is a paper documenting the specification, but it's not yet public.
 
 Load it via asdf
 
+Cold construction uses Closer MOP. The protocols and relation kernels are
+portable Common Lisp; the supplied host memory accounting and concurrent atomics
+currently require SBCL. Other targets supply those client capabilities. Mezzano
+supervisor execution additionally requires Snowgrave closure and target admission.
+
 ```sh
 (asdf:load-system :clamsara)
 (asdf:test-system :clamsara)

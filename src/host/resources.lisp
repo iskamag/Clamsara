@@ -24,6 +24,7 @@
 
 (defgeneric %host-object-storage (object))
 (defmethod %host-object-storage ((object t))
+  #-sbcl (declare (ignore object))
   ;; Construction-only explicit primitive ownership, not arbitrary graph walk.
   #+sbcl
   (cond
@@ -40,8 +41,7 @@
           (if hashes (sb-ext:primitive-object-size hashes) 0))))
     (t (sb-ext:primitive-object-size object)))
   #-sbcl
-  (progn (declare (ignore object))
-         (error 'construction-rejected :reason :unsupported-host-accounting)))
+  (error 'construction-rejected :reason :unsupported-host-accounting))
 (defun %host-checked-size (n)
   (unless (typep n '(integer 0 #.most-positive-fixnum))
     (error 'construction-rejected :reason :host-capacity-overflow))

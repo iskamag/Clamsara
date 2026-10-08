@@ -48,6 +48,15 @@
   :depends-on (:clamsara/host)
   :components ((:file "src/models/relocation-format")))
 
+(asdf:defsystem :clamsara/portability/test
+  :description "Cold MOP admission and explicit hosted capability boundaries."
+  :depends-on (:clamsara/claimore/no-scan-mgc :clamsara/word-model)
+  :components ((:file "test/runtime/portability"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (unless (uiop:symbol-call :clamsara.runtime.portability.test :run-portability-tests)
+               (error "Portable cold boundaries failed"))))
+
 (asdf:defsystem :clamsara/protocol/test
   :version "0.1.0"
   :depends-on (:clamsara/protocol)
@@ -90,7 +99,7 @@
 (asdf:defsystem :clamsara/runtime
   :version "0.1.0"
   :description "Clean sequential collector runtime under validation."
-  :depends-on (:clamsara/host-base)
+  :depends-on (:clamsara/host-base :closer-mop)
   :serial t
   :components ((:module "src/runtime" :serial t
                 :components ((:file "protocol") (:file "space-storage") (:file "records") (:file "checkpoint-primitives") (:file "barrier") (:file "finalizers") (:file "trace") (:file "participants") (:file "spaces") (:file "nogc") (:file "immix") (:file "cycle") (:file "allocation")

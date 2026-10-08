@@ -38,34 +38,53 @@
                       (eq actual (aref owners index))))))
         (not (%barrier-busy-p barrier)) (not (%barrier-failed-p barrier)))))
 
+(defun %same-cold-method-combination-p (actual expected)
+  ;; FIND-METHOD-COMBINATION may return a fresh definition object (ECL does).
+  ;; Pointer identity is sufficient, not necessary. Compare the complete cold
+  ;; definition through the MOP, without depending on private slot names. Do
+  ;; not mistake two opaque, slotless objects of one class for equal definitions.
+  (or (eq actual expected)
+      (and (typep actual 'standard-object)
+           (eq (class-of actual) (class-of expected))
+           (let ((slots (closer-mop:class-slots (class-of actual))))
+             (and (some (lambda (slot)
+                          (slot-boundp actual (closer-mop:slot-definition-name slot)))
+                        slots)
+                  (every (lambda (slot)
+                           (let* ((name (closer-mop:slot-definition-name slot))
+                                  (bound-p (slot-boundp actual name)))
+                             (and (eq bound-p (slot-boundp expected name))
+                                  (or (not bound-p)
+                                      (eql (slot-value actual name)
+                                           (slot-value expected name))))))
+                         slots))))))
+
 (defun %barrier-primary-candidate-p (generic actual event-position event)
-  #-sbcl (declare (ignore generic actual event-position event))
   ;; Ordinary construction only. There is no portable wildcard-valued CLOS
   ;; applicability query. Inspect known inputs without fabricating values for
   ;; the reservation, context, location or payload positions. Nothing here
   ;; executes an author method or retains a method registry in the barrier.
-  #+sbcl
-  (progn
-    ;; The protocol declares STANDARD combination. Do not silently interpret
-    ;; qualifiers from a different combination using its primary-method rule.
-    (unless (eq (sb-mop:generic-function-method-combination generic)
-                (sb-mop:find-method-combination generic 'standard nil))
-      (%runtime-reject :unsupported-barrier-method-combination))
-    (flet ((matches (specializer value)
+  ;; Cold MOP access uses the implementation's compatibility layer. These
+  ;; metaobjects do not survive in the constructed execution driver.
+  ;; The protocol declares STANDARD combination; other combinations refuse.
+  (unless (%same-cold-method-combination-p
+           (closer-mop:generic-function-method-combination generic)
+           (closer-mop:find-method-combination generic 'standard nil))
+    (%runtime-reject :unsupported-barrier-method-combination))
+  (flet ((matches (specializer value)
              (typecase specializer
-               (sb-mop:eql-specializer
-                (eql value (sb-mop:eql-specializer-object specializer)))
+               (closer-mop:eql-specializer
+                (eql value (closer-mop:eql-specializer-object specializer)))
                (class (typep value specializer))
                (t (%runtime-reject :unsupported-barrier-method-specializer)))))
       (some (lambda (method)
               (and (null (method-qualifiers method))
-                   (let ((specializers (sb-mop:method-specializers method)))
+                   (let ((specializers (closer-mop:method-specializers method)))
                      (and (matches (first specializers) actual)
                           (or (null event-position)
                               (matches (nth event-position specializers)
                                        event))))))
-            (sb-mop:generic-function-methods generic))))
-  #-sbcl (%runtime-reject :unsupported-barrier-method-admission))
+          (closer-mop:generic-function-methods generic))))
 
 (defun %barrier-event-driver-supported-p (event)
   "Which admitted barrier events this required sequential profile drives.

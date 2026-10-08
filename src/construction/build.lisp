@@ -950,6 +950,12 @@ A failed cleanup retains its exact entry and all older owners."
                                  resources construction
                                  (%configuration-capacity-account configuration)
                                  target-maximum)
+                                ;; Initialization and manifest closure can raise
+                                ;; actual auxiliary capacity. The earlier acquired
+                                ;; receipts cannot certify these final values.
+                                (%validate-complete-constraints
+                                 constraints construction address-client resource-table
+                                 placement-table target-maximum)
                                 ;; Validation cannot repair; activation remains private.
                                 (dolist (group groups)
                                   (dolist (node (%initialization-group-nodes group))

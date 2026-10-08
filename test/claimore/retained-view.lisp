@@ -179,8 +179,11 @@
              (0 (values)) (1 (values stage)) (2 (values stage used)) (3 (values stage used status))
              (5 (values stage used status reason :excess)))))
         (t (call-next-method))))
-(defmethod copy-object-to-staging :after ((model t) source address capacity)
-  (declare (ignore model source address capacity))
+(defclass retained-view-staging-observer (clamsara.test.staging:staging-observer) ())
+(clamsara.test.staging:register-observer (make-instance 'retained-view-staging-observer))
+(defmethod clamsara.test.staging:observe-copy-completed
+    ((observer retained-view-staging-observer) model source address capacity)
+  (declare (ignore observer model source address capacity))
   (when (and (eq *fault-operation* :copy) (= (incf *fault-count*) *fault-at*)) (fault-exit)))
 (defmethod release-staged-object :after ((model t) stage)
   (declare (ignore model stage))

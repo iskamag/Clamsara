@@ -176,8 +176,11 @@
   (unless *fault-fired*
     (setf *fault-fired* t)
     (ecase *fault-kind* (:error (error "Original OVC client failure")) (:throw (throw 'ovc-fault :original-ovc-exit)))))
-(defmethod copy-object-to-staging :after ((model t) source address capacity)
-  (declare (ignore model source address capacity)) (when (eq *fault* :copy) (fault-exit)))
+(defclass ovc-staging-observer (clamsara.test.staging:staging-observer) ())
+(clamsara.test.staging:register-observer (make-instance 'ovc-staging-observer))
+(defmethod clamsara.test.staging:observe-copy-completed
+    ((observer ovc-staging-observer) model source address capacity)
+  (declare (ignore observer model source address capacity)) (when (eq *fault* :copy) (fault-exit)))
 (defmethod install-staged-object :after ((model t) stage destination)
   (declare (ignore model stage destination)) (when (eq *fault* :install) (fault-exit)))
 (defun unknown-history (abi starts fault kind)

@@ -63,8 +63,11 @@
 (defvar *after-copy-exit* nil)
 (defvar *unknown-condition* (make-condition 'simple-error :format-control "Original post-claim copy exit"))
 (defvar *retained-worlds* nil)
-(defmethod copy-object-to-staging :after ((model t) source address capacity)
-  (declare (ignore source address capacity))
+(defclass admission-staging-observer (clamsara.test.staging:staging-observer) ())
+(clamsara.test.staging:register-observer (make-instance 'admission-staging-observer))
+(defmethod clamsara.test.staging:observe-copy-completed
+    ((observer admission-staging-observer) model source address capacity)
+  (declare (ignore observer source address capacity))
   (when (eq model *after-copy-model*)
     (ecase *after-copy-exit* (:error (error *unknown-condition*))
                             (:throw (throw 'staging-admission-exit :original-copy-exit)))))

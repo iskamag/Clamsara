@@ -200,7 +200,8 @@
   :components ((:file "src/claimore/ovc")))
 
 (asdf:defsystem :clamsara/claimore/ovc/test
-  :depends-on (:clamsara/claimore/ovc :clamsara/claimore/rebuild/test)
+  :depends-on (:clamsara/claimore/ovc :clamsara/claimore/rebuild/test
+               :clamsara/test/staging-observers)
   :components ((:file "test/claimore/ovc"))
   :perform (asdf:test-op (operation component)
              (declare (ignore operation component))
@@ -222,7 +223,8 @@
   :components ((:file "src/claimore/retained-view")))
 
 (asdf:defsystem :clamsara/claimore/retained-view/test
-  :depends-on (:clamsara/claimore/retained-view :clamsara/claimore/relations/test)
+  :depends-on (:clamsara/claimore/retained-view :clamsara/claimore/relations/test
+               :clamsara/test/staging-observers)
   :components ((:file "test/claimore/retained-view"))
   :perform (asdf:test-op (operation component)
              (declare (ignore operation component))
@@ -276,9 +278,13 @@
              (unless (uiop:symbol-call :clamsara.runtime.staging-ownership.test :run-staging-ownership-tests)
                (error "Staged ownership failed"))))
 
+(asdf:defsystem :clamsara/test/staging-observers
+  :depends-on (:clamsara/protocol)
+  :components ((:file "test/staging-observers")))
+
 (asdf:defsystem :clamsara/runtime/staging-admission/test
   :version "0.1.0"
-  :depends-on (:clamsara/runtime/staging-buffer/test)
+  :depends-on (:clamsara/runtime/staging-buffer/test :clamsara/test/staging-observers)
   :components ((:file "test/runtime/staging-admission"))
   :perform (asdf:test-op (operation component)
              (declare (ignore operation component))

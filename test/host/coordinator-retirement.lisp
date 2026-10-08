@@ -4,11 +4,13 @@
   (:export #:run-coordinator-retirement-tests))
 (in-package #:clamsara.host.coordinator-retirement.test)
 
-(defstruct owner configuration coordinator historical token weak raw marker outcome)
+(defstruct owner configuration coordinator historical token weak raw marker outcome replacement-weak)
 (defvar *kept* nil)
 (defvar *hook-owner* nil)
 (defvar *hook-mode* nil)
 (defvar *initialization-owner* nil)
+(defvar *late-query-owner* nil)
+(defvar *late-query-count* 0)
 
 (defun produced (function)
   (sb-thread:join-thread (sb-thread:make-thread function)))
@@ -276,6 +278,67 @@
           (assert (eq :released (release-safepoint other foreign))))))
     (assert-history owner)))
 
+(defun late-query-history ()
+  (let ((owner
+          (produced
+           (lambda ()
+             (let* ((world (make-quality-world :stop-capacity 32 :root-count 1))
+                    (owner (watch-world world))
+                    (coordinator (owner-coordinator owner))
+                    (*late-query-owner* owner) (*late-query-count* 0)
+                    (generic #'clamsara::simulator-joined-providers)
+                    (method
+                      (eval `(defmethod clamsara::simulator-joined-providers :around
+                                 ((coordinator (eql ',coordinator)))
+                               (multiple-value-prog1 (call-next-method)
+                                 (when (eq :closing (clamsara::%configuration-state
+                                                    (owner-configuration *late-query-owner*)))
+                                   (incf *late-query-count*)
+                                   (when (= 2 *late-query-count*)
+                                     ;; Created by this actual full getter, with
+                                     ;; no independent manifest or raw owner.
+                                     (let ((replacement (copy-seq (slot-value coordinator 'clamsara::coverage))))
+                                       (setf (owner-replacement-weak *late-query-owner*)
+                                             (sb-ext:make-weak-pointer replacement)
+                                             (slot-value coordinator 'clamsara::coverage) replacement)))))))))
+               (history-stop owner)
+               (unwind-protect (capture-close owner world)
+                 (remove-method generic method))
+               (assert (= 2 *late-query-count*))
+               owner)))))
+    (push owner *kept*)
+    (sb-ext:gc :full t)
+    (format t "~&COORDINATOR-LATE-QUERY state=~S outcome=~S replacement-live=~S originals=~S~%"
+            (clamsara::%configuration-state (owner-configuration owner))
+            (first (owner-outcome owner))
+            (nth-value 1 (sb-ext:weak-pointer-value (owner-replacement-weak owner)))
+            (live-roles owner))
+    (assert (eq :error (first (owner-outcome owner))))
+    (assert (typep (second (owner-outcome owner)) 'clamsara::host-protocol-error))
+    (assert (eq :coordinator-retirement-state-changed
+                (clamsara::host-error-reason (second (owner-outcome owner)))))
+    (assert (eq :closing (clamsara::%configuration-state (owner-configuration owner))))
+    (assert (not (clamsara::simulator-coordinator-retired-p (owner-coordinator owner))))
+    (assert (null (owner-raw owner)))
+    (assert (nth-value 1 (sb-ext:weak-pointer-value (owner-replacement-weak owner))))
+    (observe owner '(bank joined unissued-record))
+    ;; The injected owner takes a real raw loan of its replacement before
+    ;; restoring the exact independently manifested original for retry. Both
+    ;; actual owners remain held, no replacement is discarded to pass GC.
+    (produced
+     (lambda ()
+       (let* ((coordinator (owner-coordinator owner))
+              (original (sb-ext:weak-pointer-value (first (owner-weak owner))))
+              (context (clamsara::configuration-construction-context (owner-configuration owner))))
+         (assert (clamsara::%simulator-auxiliary-retains-object-p context original))
+         (setf (owner-raw owner) (slot-value coordinator 'clamsara::coverage)
+               (slot-value coordinator 'clamsara::coverage) original)
+         (assert (equal '(:complete nil)
+                        (multiple-value-list (shutdown-configuration (owner-configuration owner))))))))
+    (observe owner '(unissued-record))
+    (assert (eq (owner-raw owner) (sb-ext:weak-pointer-value (owner-replacement-weak owner))))
+    (assert-history owner)))
+
 (defun run-coordinator-retirement-tests ()
   (closed-history)
   (closed-history t)
@@ -288,5 +351,6 @@
   (corrupted-prefix-history)
   (private-initialization-history)
   (foreign-token-and-root-service-history)
-  (format t "~&COORDINATOR-RETIREMENT 15 actual owner histories PASS~%")
+  (late-query-history)
+  (format t "~&COORDINATOR-RETIREMENT 16 actual owner histories PASS~%")
   t)

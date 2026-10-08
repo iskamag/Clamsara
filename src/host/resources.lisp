@@ -105,7 +105,10 @@
 
 (defun %simulator-auxiliary-retains-object-p (construction object)
   "Cold exact owner proof; lifecycle state alone does not retain an original."
-  (let* ((state (gethash :configuration-auxiliary (%context-resources construction)))
+  ;; This private owner proof can be the last check before primitive detach.
+  ;; It must not invoke ordinary getters that could replace fields afterward.
+  (let* ((configuration (slot-value construction 'configuration))
+         (state (gethash :configuration-auxiliary (slot-value construction 'resources)))
          (resource (and state (%resource-state-release-capability state))))
     (and object state (%resource-state-acquired-p state)
          (not (%resource-state-released-p state))
@@ -113,7 +116,7 @@
          (eq construction (%simulator-resource-construction resource))
          (eq :configuration-auxiliary (%simulator-resource-identity resource))
          (eq (%simulator-resource-clients resource)
-             (configuration-clients (construction-configuration construction)))
+             (slot-value configuration 'clients))
          (%simulator-resource-closed-p resource)
          (not (%simulator-resource-released-p resource))
          (typep (%simulator-resource-manifest resource) 'simple-vector)

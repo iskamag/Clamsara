@@ -176,7 +176,7 @@
 (defun future-code (model stage)
   (if (typep model 'clamsara::host-object-model)
       (if stage (1+ (clamsara::host-staged-object-pool-index stage)) 0)
-      stage))
+      (if stage (1+ (clamsara.word-model::staged-object-index stage)) 0)))
 (defun identity-history (factory starts)
   (let ((clamsara.runtime.location-handle-lifecycle.test::*mutable-id* (list :stable)))
     (with-quality-world (world :algorithm :marksweep :object-starts starts :model-factory factory :configure-model #'configure)

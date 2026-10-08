@@ -355,11 +355,13 @@
 (asdf:defsystem :clamsara/word-model/test
   :version "0.1.0"
   :depends-on (:clamsara/word-model :clamsara/quality/generational/test)
-  :components ((:file "test/runtime/word-model"))
+  :components ((:file "test/runtime/word-model") (:file "test/runtime/word-ordinal-planes"))
   :perform (asdf:test-op (operation component)
              (declare (ignore operation component))
-             (unless (uiop:symbol-call :clamsara.runtime.word-model.test
-                                      :run-word-model-tests)
+             (unless (and (uiop:symbol-call :clamsara.runtime.word-model.test
+                                           :run-word-model-tests)
+                          (uiop:symbol-call :clamsara.runtime.word-ordinals.test
+                                           :run-word-ordinal-tests))
                (error "Independent word model failed"))))
 
 (asdf:defsystem :clamsara/runtime/staging-ownership/test

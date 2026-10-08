@@ -17,7 +17,7 @@
       (unless start (return t))
       (let ((first (/ (- (+ (route-base route) start) (model-base model)) 8))
             (limit (/ (- (+ (route-base route) end) (model-base model)) 8)))
-        (unless (= (- limit first) (count nil (future-stages model) :start first :end limit))
+        (unless (= (- limit first) (count 0 (future-stages model) :start first :end limit))
           (return nil)))
       (setf cursor next))))
 
@@ -51,7 +51,7 @@
                  (byte-end (- (+ (route-base route) end) (model-base model)))
                  (first (/ byte-start 8)) (limit (/ byte-end 8)))
             (fill (sizes model) 0 :start first :end limit)
-            (fill (object-kinds model) nil :start first :end limit)
+            (fill (object-kinds model) 0 :start first :end limit)
             (fill (installed-stage-indices model) -1 :start first :end limit)
             (fill (installed-stage-generations model) 0 :start first :end limit)
             (fill (bytes model) 0 :start byte-start :end byte-end)

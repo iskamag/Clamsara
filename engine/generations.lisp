@@ -159,14 +159,15 @@
 (defun in-used-buffer-p (buffer address)
   (and (<= (allocator-base buffer) address) (< address (bump-cursor buffer))))
 
-(defmethod prepare-collection ((collector copying-generation))
-  (let ((spare (generation-spare collector)) (mature (generation-mature collector))
-        (survivor (generation-survivor collector)))
+(defun prepare-young-evacuation (collector promotion-bound)
+  ;; Only the minor's complete-source bound or the major's just-proved live
+  ;; count may enter here. This is not a public caller-supplied budget API.
+  (let ((spare (generation-spare collector)) (mature (generation-mature collector)))
     ;; These bounds are route-specific. Eden never consumes promotion cells;
     ;; prior survivors never consume survivor-to bytes in this family.
     (unless (and (= (bump-cursor spare) (allocator-base spare)) (zerop (allocated-count spare))
-                 (>= (- (pool-capacity mature) (allocated-count mature)) (allocated-count survivor))
-                 (>= (pending-capacity (generation-pending collector)) (allocated-count survivor))
+                 (>= (- (pool-capacity mature) (allocated-count mature)) promotion-bound)
+                 (>= (pending-capacity (generation-pending collector)) promotion-bound)
                  (card-set-empty-p (slot-value (generation-cards collector) 'incoming)))
       (error "Minor collection lacks empty survivor space or promotion capacity"))
     (rotatef (slot-value (generation-cards collector) 'active)
@@ -174,6 +175,9 @@
     (reset-pending (generation-pending collector))
     (setf (slot-value collector 'scan) (allocator-base spare)
           (slot-value collector 'scanning-mature) nil)))
+
+(defmethod prepare-collection ((collector copying-generation))
+  (prepare-young-evacuation collector (allocated-count (generation-survivor collector))))
 
 (defmethod trace-reference ((collector copying-generation) value)
   (let ((model (collector-model collector)))

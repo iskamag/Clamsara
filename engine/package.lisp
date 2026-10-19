@@ -5,7 +5,8 @@
    #:protection-domain #:make-local-domain #:domain-owner
    #:acquire-protection #:release-protection #:require-protection
    #:collector #:precise-collector #:collector-model #:collector-domain #:collector-phase
-   #:validate-binding #:collect #:collect-body #:trace-reference #:next-pending-object
+   #:validate-binding #:collect #:collect-body #:collect-major #:collect-major-body
+   #:visitor-domain #:trace-reference #:next-pending-object
    ;; Physical representation; locations are borrowed, never retained.
    #:object-model #:model-domain #:allocation-quantum #:model-covers-extent-p
    #:reference-address #:rebuild-reference #:reference-at #:object-span
@@ -30,5 +31,7 @@
    #:remembered-p #:copying-generation #:make-copying-generation
    #:generation-eden #:generation-survivor #:generation-spare #:generation-mature
    #:generation-cards #:generation-pending
+   #:full-copying-generation #:make-full-copying-generation
+   #:generation-major-old-live #:generation-major-survivor-live
    ;; Hosted roots. A native host supplies its own root enumerator.
    #:vector-roots #:make-vector-roots #:root-values))

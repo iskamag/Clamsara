@@ -69,7 +69,10 @@ This provider may use source storage or explicitly provisioned side storage."))
   (:documentation "Visit strong pointer locations, once each, with borrowed
 OWNER and LOCATION arguments. No list, closure, or location object is built."))
 (defgeneric map-root-references (roots visitor)
-  (:documentation "Visit every protected strong root location."))
+  (:documentation "Visit every protected strong external root location.
+Locations and their storage remain valid throughout the family operation;
+repeated enumeration under the same protection covers the same locations.
+Visitors may be borrowed phase visitors rather than lifecycle collectors."))
 (defgeneric load-reference (owner location))
 (defgeneric store-reference (owner location value))
 (defgeneric reference-location-address (model location)
@@ -124,6 +127,11 @@ is permitted. No collector-owned copy of the inventory is required."))
 (defclass precise-collector (collector)
   ((model :initarg :model :reader collector-model)))
 
+(defgeneric visitor-domain (visitor)
+  (:documentation "Protection domain for this root/reference visitor. Borrowed
+phase visitors need not adopt a collector's lifecycle or authority fields."))
+(defmethod visitor-domain ((collector collector)) (collector-domain collector))
+
 (defgeneric validate-binding (collector)
   (:documentation "Cold validation of this family's explicit component roles.
 This is extensible CLOS construction, not a runtime algorithm selector."))
@@ -163,10 +171,8 @@ first discovery; the shared visitor does not impose marks or forwarding."))
       (unless present (return))
       (scan-object collector object))))
 
-(defun collect (collector roots)
-  "Run a precise strong collection while the caller holds protection.
-Success does not release the host. Failure poisons this collector and keeps
-protection held: a partially rewritten heap is not a rollback transaction."
+(defun run-collection (collector roots body)
+  "The common whole-invocation boundary for fixed named family operations."
   (require-protection (collector-domain collector) collector)
   (unless (member (collector-phase collector) '(:idle :complete))
     (error "Collector is active or failed"))
@@ -174,11 +180,24 @@ protection held: a partially rewritten heap is not a rollback transaction."
     (setf (slot-value collector 'phase) :running)
     (unwind-protect
          (progn
-           (collect-body collector roots)
+           (funcall body collector roots)
            (setf (slot-value collector 'phase) :complete
                  complete t)
            (values))
       (unless complete (setf (slot-value collector 'phase) :failed)))))
+
+(defun collect (collector roots)
+  "Run the normal family operation under caller-held protection. Success
+retains protection; failure poisons the collector, with no heap rollback."
+  (run-collection collector roots #'collect-body))
+
+(defun collect-major (collector roots)
+  "Run the family's full/major operation under the same lifecycle and owner."
+  (run-collection collector roots #'collect-major-body))
+
+(defgeneric collect-major-body (collector roots)
+  (:documentation "Full-collection extension point, invoked only by
+COLLECT-MAJOR under held protection and phase :RUNNING."))
 
 (defgeneric collect-body (collector roots)
   (:documentation "Family extension point, called only by COLLECT under held
@@ -205,8 +224,8 @@ families implement this method without adopting precise-tracing state."))
 (defun make-vector-roots (domain values)
   (make-instance 'vector-roots :domain domain :values (coerce values 'vector)))
 
-(defmethod map-root-references ((roots vector-roots) (visitor collector))
-  (unless (eq (slot-value roots 'domain) (collector-domain visitor))
+(defmethod map-root-references ((roots vector-roots) visitor)
+  (unless (eq (slot-value roots 'domain) (visitor-domain visitor))
     (error "Roots are not covered by this protection domain"))
   (dotimes (index (length (root-values roots)))
     (visit-reference visitor roots index)))

@@ -12,10 +12,15 @@
   ((base :initarg :base) (stride :initarg :stride) (bits :initarg :bits)
    (count :initform 0 :reader mark-count)))
 
-(defun make-bit-marks (allocator)
-  "One mark bit per pool cell, not per arbitrary heap granule."
+(defgeneric make-bit-marks (allocator)
+  (:documentation "Marks keyed by the allocator's actual start geometry."))
+(defmethod make-bit-marks ((allocator pool-allocator))
   (make-instance 'bit-marks :base (allocator-base allocator) :stride (pool-stride allocator)
                  :bits (make-array (pool-capacity allocator) :element-type 'bit :initial-element 0)))
+(defmethod make-bit-marks ((allocator bump-allocator))
+  (make-instance 'bit-marks :base (allocator-base allocator)
+                 :stride (allocation-quantum (allocator-model allocator))
+                 :bits (make-array (allocation-capacity allocator) :element-type 'bit :initial-element 0)))
 
 (defun mark-index (storage address)
   (/ (- address (slot-value storage 'base)) (slot-value storage 'stride)))
@@ -35,6 +40,10 @@
   (and (= (slot-value storage 'base) (allocator-base allocator))
        (= (slot-value storage 'stride) (pool-stride allocator))
        (= (length (slot-value storage 'bits)) (pool-capacity allocator))))
+(defmethod marks-cover-p ((storage bit-marks) (allocator bump-allocator))
+  (and (= (slot-value storage 'base) (allocator-base allocator))
+       (= (slot-value storage 'stride) (allocation-quantum (allocator-model allocator)))
+       (= (length (slot-value storage 'bits)) (allocation-capacity allocator))))
 
 (defclass pending-stack ()
   ((domain :initform nil) (values :initarg :values) (count :initform 0)
@@ -104,10 +113,8 @@
 (defmethod next-pending-object ((collector mark-sweep))
   (pop-pending (pending-storage-of collector)))
 
-(defmethod finish-collection ((collector mark-sweep))
-  (let* ((allocator (sweep-allocator collector))
-         (model (collector-model collector))
-         (marks (mark-storage-of collector))
+(defun release-unmarked (allocator marks owner)
+  (let* ((model (allocator-model allocator))
          (cursor (allocator-base allocator)))
     (loop
       (multiple-value-bind (reference next present) (next-allocated allocator cursor)
@@ -115,4 +122,7 @@
         (setf cursor next)
         (multiple-value-bind (address pointer) (reference-address model reference)
           (declare (ignore pointer))
-          (unless (marked-p marks address) (release-object allocator reference collector)))))))
+          (unless (marked-p marks address) (release-object allocator reference owner)))))))
+
+(defmethod finish-collection ((collector mark-sweep))
+  (release-unmarked (sweep-allocator collector) (mark-storage-of collector) collector))

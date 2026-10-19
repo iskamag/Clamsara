@@ -1,0 +1,223 @@
+(in-package #:clamsara)
+
+;;; Construction is ordinary CLOS. A supervisor deployment closes the selected
+;;; classes and methods with Snowgrave; hosted dispatch is not that proof.
+
+(defclass protection-domain ()
+  ((owner :initform nil :reader domain-owner)
+   ;; Cold region owners only. Never queried by allocation or tracing.
+   (allocators :initform nil)))
+
+(defclass local-domain (protection-domain) ())
+
+(defun make-local-domain ()
+  "Single-threaded hosted protection; no native safepoint claim."
+  (require-stock-cell (make-instance 'local-domain) 'owner))
+
+(defgeneric acquire-protection (domain owner)
+  (:documentation "Stop the domain before returning. OWNER is non-NIL.
+Failure must leave the domain protected or restore its previous state."))
+(defgeneric release-protection (domain owner)
+  (:documentation "Resume a successfully collected domain. A failed collector
+must remain protected. Native hosts own their noninterruptible release."))
+
+(defmethod acquire-protection ((domain local-domain) owner)
+  (unless (and owner (null (domain-owner domain)))
+    (error "Protection domain is already held, or owner is NIL"))
+  (setf (slot-value domain 'owner) owner))
+
+(defun require-protection (domain owner)
+  (unless (and owner (eq (domain-owner domain) owner))
+    (error "The caller does not hold this protection domain")))
+
+(defun require-access (domain owner)
+  ;; Mutator allocation is allowed only while the domain is unheld.
+  (unless (eq (domain-owner domain) owner)
+    (error "Allocation lacks authority for this protection domain")))
+
+(defclass object-model ()
+  ((domain :initarg :domain :reader model-domain)))
+
+(defgeneric allocation-quantum (model)
+  (:documentation "Uniform power-of-two alignment and extent quantum.
+This dense allocation protocol does not insert unformatted padding objects."))
+(defgeneric model-covers-extent-p (model base limit)
+  (:documentation "Cold proof of readable/writable physical backing for the
+entire interval. A protection domain is one physical address namespace."))
+(defgeneric reference-address (model value)
+  (:documentation "Return canonical address, pointer-p. Valid heap references
+denote current object starts; immediates are not conservative candidates."))
+(defgeneric rebuild-reference (model original address)
+  (:documentation "Rebuild ORIGINAL at ADDRESS, preserving its alias flavor."))
+(defgeneric reference-at (model address)
+  (:documentation "Decode the model's scan reference at a KNOWN object start.
+The physical layout must supply its type: a header or a segregated format.
+An arbitrary address does not recover a headerless mixed object's type."))
+(defgeneric object-span (model reference)
+  (:documentation "Positive allocation extent, a multiple of the quantum.
+Called before installing forwarding; forwarded source payload need not retain
+the old object's layout."))
+(defgeneric copy-object (model reference destination)
+  (:documentation "Copy exactly the object's physical extent; do not forward it."))
+(defgeneric forwarded-address (model reference)
+  (:documentation "Return target address, present-p. Address zero is valid."))
+(defgeneric install-forwarding (model reference destination)
+  (:documentation "Install the first forwarding address in the source format.
+This provider may use source storage or explicitly provisioned side storage."))
+
+(defgeneric map-object-references (model reference visitor)
+  (:documentation "Visit strong pointer locations, once each, with borrowed
+OWNER and LOCATION arguments. No list, closure, or location object is built."))
+(defgeneric map-root-references (roots visitor)
+  (:documentation "Visit every protected strong root location."))
+(defgeneric load-reference (owner location))
+(defgeneric store-reference (owner location value))
+(defgeneric visit-reference (visitor owner location))
+
+(defclass allocator ()
+  ((model :initarg :model :reader allocator-model)
+   (base :initarg :base :reader allocator-base)
+   (limit :initarg :limit :reader allocator-limit)
+   (count :initform 0 :reader allocated-count)))
+
+(defun allocator-domain (allocator) (model-domain (allocator-model allocator)))
+
+(defgeneric allocation-capacity (allocator)
+  (:documentation "Upper bound on simultaneous allocations; used only to
+provision pending storage. It is not a second allocation inventory."))
+(defgeneric reserve (allocator bytes &optional owner)
+  (:documentation "Reserve an extent, returning address, present-p. OOM returns
+NIL,NIL before changing allocator state. Initialization is the client's job;
+no collection or allocation may intervene before initialization is complete."))
+(defgeneric next-allocated (allocator cursor)
+  (:documentation "Enumerate the allocator's current allocations, returning
+reference,next-cursor,present-p. Start at its base; removing the current object
+is permitted. No collector-owned copy of the inventory is required."))
+(defgeneric release-object (allocator reference owner)
+  (:documentation "Return an unmarked current allocation to this allocator."))
+
+(defgeneric free-cell-minimum-span (model)
+  (:documentation "Minimum bytes touched by the free-cell representation."))
+(defgeneric initialize-free-cell (model address next)
+  (:documentation "Format an allocator-owned free cell, including its link."))
+(defgeneric free-cell-p (model address))
+(defgeneric free-cell-next (model address))
+
+(defclass collector ()
+  ((domain :initarg :domain :reader collector-domain)
+   (phase :initform :idle :reader collector-phase)))
+
+(defclass precise-collector (collector)
+  ((model :initarg :model :reader collector-model)))
+
+(defgeneric validate-binding (collector)
+  (:documentation "Cold validation of this family's explicit component roles.
+This is extensible CLOS construction, not a runtime algorithm selector."))
+(defmethod validate-binding ((collector collector))
+  (unless (typep (collector-domain collector) 'protection-domain)
+    (error "A collector requires a protection domain"))
+  (require-stock-cell collector 'phase)
+  (require-stock-cell (collector-domain collector) 'owner))
+(defmethod validate-binding :after ((collector precise-collector))
+  (unless (eq (collector-domain collector)
+              (model-domain (collector-model collector)))
+    (error "Collector and object model belong to different domains")))
+
+(defgeneric prepare-collection (collector))
+(defgeneric finish-collection (collector))
+(defgeneric trace-reference (collector value)
+  (:documentation "Return the retained reference. Immediates and references
+outside the selected collection domain pass through. Family state proves
+first discovery; the shared visitor does not impose marks or forwarding."))
+(defgeneric next-pending-object (collector)
+  (:documentation "Return a current retained object, present-p, or NIL,NIL."))
+
+(defmethod visit-reference ((collector precise-collector) owner location)
+  (let* ((old (load-reference owner location))
+         (new (trace-reference collector old)))
+    (unless (eql old new) (store-reference owner location new))))
+
+(defun collect (collector roots)
+  "Run a precise strong collection while the caller holds protection.
+Success does not release the host. Failure poisons this collector and keeps
+protection held: a partially rewritten heap is not a rollback transaction."
+  (require-protection (collector-domain collector) collector)
+  (unless (member (collector-phase collector) '(:idle :complete))
+    (error "Collector is active or failed"))
+  (let ((complete nil))
+    (setf (slot-value collector 'phase) :running)
+    (unwind-protect
+         (progn
+           (collect-body collector roots)
+           (setf (slot-value collector 'phase) :complete
+                 complete t)
+           (values))
+      (unless complete (setf (slot-value collector 'phase) :failed)))))
+
+(defgeneric collect-body (collector roots)
+  (:documentation "Family extension point, called only by COLLECT under held
+protection with phase :RUNNING. The complete effective invocation, including
+outer qualifiers, must return before COLLECT publishes :COMPLETE. Nontracing
+families implement this method without adopting precise-tracing state."))
+
+(defmethod collect-body ((collector precise-collector) roots)
+  (prepare-collection collector)
+  (map-root-references roots collector)
+  (loop
+    (multiple-value-bind (object present) (next-pending-object collector)
+      (unless present (return))
+      (map-object-references (collector-model collector) object collector)))
+  (finish-collection collector))
+
+(defmethod release-protection ((domain local-domain) (owner collector))
+  (require-protection domain owner)
+  (unless (eq (collector-phase owner) :complete)
+    (error "Only a successful collection may release its protection"))
+  (setf (slot-value domain 'owner) nil))
+
+(defclass vector-roots ()
+  ((values :initarg :values :reader root-values)
+   (domain :initarg :domain)))
+
+(defun make-vector-roots (domain values)
+  (make-instance 'vector-roots :domain domain :values (coerce values 'vector)))
+
+(defmethod map-root-references ((roots vector-roots) (visitor collector))
+  (unless (eq (slot-value roots 'domain) (collector-domain visitor))
+    (error "Roots are not covered by this protection domain"))
+  (dotimes (index (length (root-values roots)))
+    (visit-reference visitor roots index)))
+(defmethod load-reference ((roots vector-roots) location)
+  (aref (root-values roots) location))
+(defmethod store-reference ((roots vector-roots) location value)
+  (setf (aref (root-values roots) location) value))
+
+(defun align-up (value quantum) (* quantum (ceiling value quantum)))
+(defun power-of-two-p (n)
+  (and (integerp n) (plusp n) (zerop (logand n (1- n)))))
+
+(defun validate-extent (model base limit)
+  (let ((quantum (allocation-quantum model)))
+    (unless (and (power-of-two-p quantum)
+                 (typep base 'fixnum) (typep limit 'fixnum)
+                 (<= 0 base) (< base limit)
+                 (zerop (mod base quantum)) (zerop (mod limit quantum))
+                 (model-covers-extent-p model base limit))
+      (error "Invalid allocator extent or model quantum"))))
+
+(defun admit-allocator (allocator)
+  "Cold authoritative extent admission; the allocator itself is the owner.
+Claims last for the domain's lifetime. A failed formatter retains its claim."
+  (validate-extent (allocator-model allocator) (allocator-base allocator) (allocator-limit allocator))
+  (let ((domain (allocator-domain allocator)))
+    (require-access domain nil)
+    (dolist (other (slot-value domain 'allocators))
+      (when (and (< (allocator-base allocator) (allocator-limit other))
+                 (< (allocator-base other) (allocator-limit allocator)))
+        (error "Allocator regions overlap in one protection domain")))
+    (push allocator (slot-value domain 'allocators)))
+  allocator)
+
+(defun valid-request-p (allocator bytes)
+  (and (typep bytes 'fixnum) (plusp bytes)
+       (zerop (mod bytes (allocation-quantum (allocator-model allocator))))))

@@ -224,7 +224,8 @@ retains protection; failure poisons the collector, with no heap rollback."
 
 (defgeneric collect-major-body (collector roots)
   (:documentation "Full-collection extension point, invoked only by
-COLLECT-MAJOR under held protection and phase :RUNNING."))
+the family operation under held protection and phase :RUNNING. COLLECT-MAJOR
+selects it explicitly; a full-capable family may select it before minor work."))
 
 (defgeneric collect-body (collector roots)
   (:documentation "Family extension point, called only by COLLECT under held

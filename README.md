@@ -1,11 +1,12 @@
 Clamsara is a composable garbage collection framework for Common Lisp.
 
 This branch contains the engine rewrite: direct Cheney copying and nonmoving
-mark/sweep, region-age nursery minors and full collections, and sticky
+mark/sweep, region-age nursery minors with full collection when promotion
+capacity requires it, and sticky
 generations that retain survivors in place, authored as CLOS components.
 The current contracts and remaining
 requirements are in [the paper source](paper-rewrite/clamsara-rewrite.tex).
-Automatic escalation, Mezzano execution and the other collector families
+Refill-driven collection, Mezzano execution and the other collector families
 remain unfinished.
 
 Register this checkout with ASDF, then load or test normally:

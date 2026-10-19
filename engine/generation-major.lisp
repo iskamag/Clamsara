@@ -128,3 +128,13 @@
     (scan-remembered-objects family)
     (drain-pending family)
     (finish-collection family)))
+
+(defmethod collect-body ((family full-copying-generation) roots)
+  ;; Choose before the minor rotates cards or changes any heap/root location.
+  ;; A major proves the live promotion bound and reclaims dead mature cells;
+  ;; it cannot recover from a partially executed minor.
+  (let ((mature (generation-mature family)))
+    (if (>= (- (pool-capacity mature) (allocated-count mature))
+            (allocated-count (generation-survivor family)))
+        (call-next-method)
+        (collect-major-body family roots))))

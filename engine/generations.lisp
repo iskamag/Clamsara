@@ -76,13 +76,17 @@
   ;; Seed at attachment, not card allocation: old objects may have been
   ;; allocated or initialized in between. Cold binding excludes mutators.
   (unless (slot-value model 'cards)
-    (let* ((allocator (slot-value cards 'allocator)) (cursor (allocator-base allocator)))
-      (loop
-        (multiple-value-bind (reference next present) (next-allocated allocator cursor)
-          (unless present (return))
-          (setf cursor next)
-          (set-remembered cards (reference-address model reference) 1)))))
+    (seed-current-cards cards))
   (setf (slot-value model 'cards) cards))
+
+(defun seed-current-cards (cards)
+  (let* ((allocator (slot-value cards 'allocator)) (model (allocator-model allocator))
+         (cursor (allocator-base allocator)))
+    (loop
+      (multiple-value-bind (reference next present) (next-allocated allocator cursor)
+        (unless present (return))
+        (setf cursor next)
+        (set-remembered cards (reference-address model reference) 1)))))
 
 (defun card-index (cards address)
   (/ (- address (allocator-base (slot-value cards 'allocator)))
@@ -154,6 +158,10 @@
                  (member mature (slot-value domain 'allocators))
                  (or (null (slot-value pending 'domain)) (eq (slot-value pending 'domain) domain)))
       (error "Invalid survivor geometry or pending protection domain"))
+    (dolist (allocator (list eden survivor spare mature))
+      (check-collection-user allocator collector))
+    (dolist (allocator (list eden survivor spare mature))
+      (bind-collection-user allocator collector))
     (setf (slot-value pending 'domain) domain (slot-value cards 'collector) collector)))
 
 (defun in-used-buffer-p (buffer address)

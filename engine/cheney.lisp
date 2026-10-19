@@ -22,7 +22,11 @@
                  ;; Both directions must work after swapping roles.
                  (= (- (allocator-limit source) (allocator-base source))
                     (- (allocator-limit destination) (allocator-base destination))))
-      (error "Cheney requires disjoint equal-size dense semispaces of one model"))))
+      (error "Cheney requires disjoint equal-size dense semispaces of one model"))
+    (check-collection-user source collector)
+    (check-collection-user destination collector)
+    (bind-collection-user source collector)
+    (bind-collection-user destination collector)))
 
 (defmethod prepare-collection ((collector cheney))
   (let ((destination (cheney-destination collector)))

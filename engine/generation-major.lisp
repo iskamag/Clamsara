@@ -33,7 +33,7 @@
 (defun generation-major-old-live (family) (slot-value (slot-value family 'marking) 'old-live))
 (defun generation-major-survivor-live (family) (slot-value (slot-value family 'marking) 'survivor-live))
 
-(defmethod validate-binding :after ((family full-copying-generation))
+(defmethod validate-binding :before ((family full-copying-generation))
   (let* ((marking (slot-value family 'marking)) (domain (collector-domain family))
          (a (slot-value marking 'survivor-a)) (b (slot-value marking 'survivor-b)))
     (unless (and (eq (slot-value marking 'family) family)
@@ -50,6 +50,13 @@
       (check-marks (slot-value marking 'mature-marks) (generation-mature family)))
     (dolist (marks (list (slot-value marking 'eden-marks) (slot-value marking 'survivor-a-marks)
                         (slot-value marking 'survivor-b-marks) (slot-value marking 'mature-marks)))
+      (check-collection-user marks family))))
+
+(defmethod validate-binding :after ((family full-copying-generation))
+  (let ((marking (slot-value family 'marking)) (domain (collector-domain family)))
+    (dolist (marks (list (slot-value marking 'eden-marks) (slot-value marking 'survivor-a-marks)
+                        (slot-value marking 'survivor-b-marks) (slot-value marking 'mature-marks)))
+      (bind-collection-user marks family)
       (setf (slot-value marks 'domain) domain))))
 
 (defmethod visitor-domain ((marking generation-marking))

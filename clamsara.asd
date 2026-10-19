@@ -11,7 +11,8 @@
                (:file "engine/cheney")
                (:file "engine/mark-sweep")
                (:file "engine/generations")
-               (:file "engine/generation-major"))
+               (:file "engine/generation-major")
+               (:file "engine/sticky"))
   :in-order-to ((asdf:test-op (asdf:test-op #:clamsara/tests))))
 
 (asdf:defsystem #:clamsara/word-memory
@@ -23,9 +24,11 @@
 (asdf:defsystem #:clamsara/tests
   :depends-on (#:clamsara/word-memory)
   :serial t
-  :components ((:file "test/engine") (:file "test/generations") (:file "test/generation-major"))
+  :components ((:file "test/engine") (:file "test/generations") (:file "test/generation-major")
+               (:file "test/sticky"))
   :perform (asdf:test-op (op system)
              (declare (ignore op system))
              (uiop:symbol-call '#:clamsara.engine-tests '#:run)
              (uiop:symbol-call '#:clamsara.engine-tests '#:run-generations)
-             (uiop:symbol-call '#:clamsara.engine-tests '#:run-major)))
+             (uiop:symbol-call '#:clamsara.engine-tests '#:run-major)
+             (uiop:symbol-call '#:clamsara.engine-tests '#:run-sticky)))

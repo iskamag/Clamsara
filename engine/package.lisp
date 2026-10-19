@@ -16,15 +16,16 @@
    ;; An allocator owns its inventory and free storage.
    #:allocator #:allocator-model #:allocator-domain #:allocator-base
    #:allocator-limit #:allocated-count #:admit-allocator #:allocation-capacity #:reserve #:next-allocated
-   #:release-object #:free-cell-minimum-span #:initialize-free-cell #:free-cell-p #:free-cell-next
+   #:release-object #:prepare-pool-reservation
+   #:free-cell-minimum-span #:initialize-free-cell #:free-cell-p #:free-cell-next
    #:bump-allocator #:make-bump-allocator #:bump-cursor #:reset-bump
    #:bounded-bump-allocator #:make-bounded-bump-allocator #:buffer-object-limit
    #:pool-allocator #:make-pool-allocator #:pool-stride #:pool-capacity
    ;; Exact family state, rather than a universal context or object index.
    #:cheney #:make-cheney #:cheney-source #:cheney-destination #:cheney-scan
    #:mark-sweep #:make-mark-sweep #:sweep-allocator
-   #:mark-storage #:marked-p #:first-mark-p #:clear-marks #:bit-marks
-   #:make-bit-marks #:marks-cover-p #:mark-count
+   #:mark-storage #:marked-p #:first-mark-p #:clear-marks #:clear-object-mark #:bit-marks
+   #:make-bit-marks #:marks-cover-p #:birth-marks-cover-p #:mark-count
    #:pending-stack #:make-pending-stack #:pending-capacity #:pending-peak
    #:mark-storage-of #:pending-storage-of
    #:remembering-model #:object-cards #:make-object-cards #:bind-object-cards
@@ -33,5 +34,6 @@
    #:generation-cards #:generation-pending
    #:full-copying-generation #:make-full-copying-generation
    #:generation-major-old-live #:generation-major-survivor-live
+   #:sticky-pool-allocator #:sticky-mark-sweep #:make-sticky-mark-sweep #:sticky-cards
    ;; Hosted roots. A native host supplies its own root enumerator.
    #:vector-roots #:make-vector-roots #:root-values))

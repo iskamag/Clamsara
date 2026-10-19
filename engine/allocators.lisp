@@ -67,7 +67,7 @@
 
 (defmethod allocation-capacity ((allocator pool-allocator)) (pool-capacity allocator))
 
-(defun make-pool-allocator (model base limit stride)
+(defun make-pool-allocator (model base limit stride &key (class 'pool-allocator))
   (validate-extent model base limit)
   (unless (and (typep stride 'fixnum) (plusp stride)
                (<= (free-cell-minimum-span model) stride)
@@ -75,13 +75,17 @@
                (zerop (mod (- limit base) stride)))
     (error "Invalid pool cell geometry"))
   (let ((allocator
-          (admit-allocator
-           (make-instance 'pool-allocator :model model :base base :limit limit
-                          :stride stride :capacity (/ (- limit base) stride) :free-head base))))
+          (make-instance class :model model :base base :limit limit
+                         :stride stride :capacity (/ (- limit base) stride) :free-head base)))
+    (unless (typep allocator 'pool-allocator) (error "Pool construction requires a pool allocator class"))
+    (admit-allocator allocator)
     (loop for address from base below limit by stride
           for next = (+ address stride)
           do (initialize-free-cell model address (if (< next limit) next nil)))
     allocator))
+
+(defmethod prepare-pool-reservation ((allocator pool-allocator) address owner)
+  (declare (ignore address owner)))
 
 (defmethod reserve ((allocator pool-allocator) bytes &optional owner)
   (require-access (allocator-domain allocator) owner)
@@ -89,9 +93,9 @@
     (error "Object does not fit this segregated pool"))
   (let ((address (slot-value allocator 'free-head)))
     (if address
-        (progn
-          (setf (slot-value allocator 'free-head)
-                (free-cell-next (allocator-model allocator) address))
+        (let ((next (free-cell-next (allocator-model allocator) address)))
+          (prepare-pool-reservation allocator address owner)
+          (setf (slot-value allocator 'free-head) next)
           (incf (slot-value allocator 'count))
           (values address t))
         (values nil nil))))

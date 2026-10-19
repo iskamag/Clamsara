@@ -1,12 +1,20 @@
 (in-package #:clamsara)
 
-(defclass mark-storage ()
+(defclass mark-storage (collection-binding)
   ((domain :initform nil)))
 (defgeneric marked-p (storage address))
 (defgeneric first-mark-p (storage address)
   (:documentation "Mark ADDRESS and return true only on first discovery."))
 (defgeneric clear-marks (storage))
+(defgeneric clear-object-mark (storage address)
+  (:documentation "Clear one newborn fact before its free cell is reserved.
+Handle the free/uninitialized representation without altering its free link;
+subsequent client formatting must preserve the cleared fact."))
 (defgeneric marks-cover-p (storage allocator))
+(defgeneric birth-marks-cover-p (storage allocator)
+  (:documentation "Cold proof of per-cell newborn reset and compatible client
+formatting, including the free/uninitialized representation."))
+(defmethod birth-marks-cover-p ((storage mark-storage) (allocator allocator)) nil)
 
 (defclass bit-marks (mark-storage)
   ((base :initarg :base) (stride :initarg :stride) (bits :initarg :bits)
@@ -36,6 +44,11 @@
   (dotimes (index (length (slot-value storage 'bits)))
     (setf (sbit (slot-value storage 'bits) index) 0))
   (setf (slot-value storage 'count) 0))
+(defmethod clear-object-mark ((storage bit-marks) address)
+  (let ((index (mark-index storage address)))
+    (when (= 1 (sbit (slot-value storage 'bits) index))
+      (setf (sbit (slot-value storage 'bits) index) 0)
+      (decf (slot-value storage 'count)))))
 (defmethod marks-cover-p ((storage bit-marks) (allocator pool-allocator))
   (and (= (slot-value storage 'base) (allocator-base allocator))
        (= (slot-value storage 'stride) (pool-stride allocator))
@@ -44,6 +57,8 @@
   (and (= (slot-value storage 'base) (allocator-base allocator))
        (= (slot-value storage 'stride) (allocation-quantum (allocator-model allocator)))
        (= (length (slot-value storage 'bits)) (allocation-capacity allocator))))
+(defmethod birth-marks-cover-p ((storage bit-marks) (allocator pool-allocator))
+  (marks-cover-p storage allocator))
 
 (defclass pending-stack ()
   ((domain :initform nil) (values :initarg :values) (count :initform 0)
@@ -92,15 +107,22 @@
       (error "Mark or pending storage lacks coverage or shares another protection domain"))
     ;; These two explicit mutable owners require protection. No reflected
     ;; inventory of the collector's reachable CLOS objects is involved.
+    (check-collection-user (sweep-allocator collector) collector)
+    (check-collection-user marks collector)
+    (bind-collection-user (sweep-allocator collector) collector)
+    (bind-collection-user marks collector)
     (setf (slot-value marks 'domain) domain (slot-value pending 'domain) domain)))
 
-(defmethod prepare-collection ((collector mark-sweep))
+(defun prepare-marking (collector clear)
   ;; Allocation since cold construction can increase the live bound.
   (unless (>= (pending-capacity (pending-storage-of collector))
               (allocated-count (sweep-allocator collector)))
     (error "Pending storage cannot cover the current allocation count"))
-  (clear-marks (mark-storage-of collector))
+  (when clear (clear-marks (mark-storage-of collector)))
   (reset-pending (pending-storage-of collector)))
+
+(defmethod prepare-collection ((collector mark-sweep))
+  (prepare-marking collector t))
 
 (defmethod trace-reference ((collector mark-sweep) value)
   (let ((allocator (sweep-allocator collector)) (model (collector-model collector)))

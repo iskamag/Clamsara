@@ -91,7 +91,26 @@ directly. Raw stores by mutators require their own admitted barrier protocol."))
 region before allocator reuse. No per-object retirement walk is prescribed."))
 (defgeneric visit-reference (visitor owner location))
 
-(defclass allocator ()
+;;; These are cold bindings, not a runtime resource graph. Transient facts
+;;; can be shared by serialized collectors; persistent facts require one user.
+(defclass collection-binding ()
+  ((first-user :initform nil) (shared :initform nil) (exclusive :initform nil)))
+
+(defun check-collection-user (component collector &optional exclusive)
+  (let ((first (slot-value component 'first-user)) (key (slot-value collector 'binding-key)))
+    (unless (and (or (not (slot-value component 'exclusive)) (eq first key))
+                 (or (not exclusive)
+                     (and (not (slot-value component 'shared)) (or (null first) (eq first key)))))
+      (error "Persistent collection state belongs to another family"))))
+
+(defun bind-collection-user (component collector &optional exclusive)
+  (check-collection-user component collector exclusive)
+  (let ((first (slot-value component 'first-user)) (key (slot-value collector 'binding-key)))
+    (cond ((null first) (setf (slot-value component 'first-user) key))
+          ((not (eq first key)) (setf (slot-value component 'shared) t)))
+    (when exclusive (setf (slot-value component 'exclusive) t))))
+
+(defclass allocator (collection-binding)
   ((model :initarg :model :reader allocator-model)
    (base :initarg :base :reader allocator-base)
    (limit :initarg :limit :reader allocator-limit)
@@ -112,6 +131,11 @@ reference,next-cursor,present-p. Start at its base; removing the current object
 is permitted. No collector-owned copy of the inventory is required."))
 (defgeneric release-object (allocator reference owner)
   (:documentation "Return an unmarked current allocation to this allocator."))
+(defgeneric prepare-pool-reservation (allocator address owner)
+  (:documentation "Prepare a known free cell before unlinking/count publication.
+Do not allocate, reenter allocation, change head/count/links or the free-cell representation.
+Failure leaves it free; partial side metadata must be safe for a free cell.
+Successful initialization must preserve any newborn-state facts established here."))
 
 (defgeneric free-cell-minimum-span (model)
   (:documentation "Minimum bytes touched by the free-cell representation."))
@@ -122,6 +146,9 @@ is permitted. No collector-owned copy of the inventory is required."))
 
 (defclass collector ()
   ((domain :initarg :domain :reader collector-domain)
+   ;; Immutable cold identity, without a backpointer retaining this collector
+   ;; and its pending arrays through every allocator it has ever used.
+   (binding-key :initform (cons nil nil))
    (phase :initform :idle :reader collector-phase)))
 
 (defclass precise-collector (collector)

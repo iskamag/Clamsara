@@ -35,8 +35,25 @@
 (defun reset-bump (allocator owner)
   "Bulk retirement after the last source reference has been repaired."
   (require-access (allocator-domain allocator) owner)
+  (retire-region (allocator-model allocator) (allocator-base allocator) (bump-cursor allocator))
   (setf (slot-value allocator 'cursor) (allocator-base allocator)
         (slot-value allocator 'count) 0))
+
+(defclass bounded-bump-allocator (bump-allocator)
+  ((object-limit :initarg :object-limit :reader buffer-object-limit)))
+
+(defun make-bounded-bump-allocator (model base limit object-limit)
+  (unless (and (typep object-limit 'fixnum) (plusp object-limit)
+               (zerop (mod object-limit (allocation-quantum model))))
+    (error "Invalid young-buffer object limit"))
+  (admit-allocator
+   (make-instance 'bounded-bump-allocator :model model :base base :limit limit
+                  :cursor base :object-limit object-limit)))
+
+(defmethod reserve :before ((allocator bounded-bump-allocator) bytes &optional owner)
+  (declare (ignore owner))
+  (when (> bytes (buffer-object-limit allocator))
+    (error "Object exceeds the admitted promotion size class")))
 
 ;;; The first concrete nonmoving allocator is a segregated fixed-cell pool.
 ;;; Its free chain lives in its free cells. Sweep uses this same physical

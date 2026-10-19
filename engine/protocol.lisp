@@ -72,6 +72,20 @@ OWNER and LOCATION arguments. No list, closure, or location object is built."))
   (:documentation "Visit every protected strong root location."))
 (defgeneric load-reference (owner location))
 (defgeneric store-reference (owner location value))
+(defgeneric reference-location-address (model location)
+  (:documentation "Translate an opaque client pointer location to its physical
+byte address in the model's protection domain, for address-based barriers.
+Changing a client's location encoding requires this translation to change too."))
+(defgeneric mutator-store-reference (model location value)
+  (:documentation "The client pointer-write entry. Barriers specialize this
+operation; collector repairs and representation formatting use STORE-REFERENCE
+directly. Raw stores by mutators require their own admitted barrier protocol."))
+(defmethod mutator-store-reference ((model object-model) location value)
+  (require-access (model-domain model) nil)
+  (store-reference model location value))
+(defgeneric retire-region (model base limit)
+  (:documentation "Retire representation-owned auxiliary state for a dead
+region before allocator reuse. No per-object retirement walk is prescribed."))
 (defgeneric visit-reference (visitor owner location))
 
 (defclass allocator ()
@@ -135,7 +149,19 @@ first discovery; the shared visitor does not impose marks or forwarding."))
 (defmethod visit-reference ((collector precise-collector) owner location)
   (let* ((old (load-reference owner location))
          (new (trace-reference collector old)))
-    (unless (eql old new) (store-reference owner location new))))
+    (unless (eql old new) (store-reference owner location new))
+    new))
+
+(defgeneric scan-object (collector reference)
+  (:documentation "Scan one retained object using the family's location visitor."))
+(defmethod scan-object ((collector precise-collector) reference)
+  (map-object-references (collector-model collector) reference collector))
+
+(defun drain-pending (collector)
+  (loop
+    (multiple-value-bind (object present) (next-pending-object collector)
+      (unless present (return))
+      (scan-object collector object))))
 
 (defun collect (collector roots)
   "Run a precise strong collection while the caller holds protection.
@@ -163,10 +189,7 @@ families implement this method without adopting precise-tracing state."))
 (defmethod collect-body ((collector precise-collector) roots)
   (prepare-collection collector)
   (map-root-references roots collector)
-  (loop
-    (multiple-value-bind (object present) (next-pending-object collector)
-      (unless present (return))
-      (map-object-references (collector-model collector) object collector)))
+  (drain-pending collector)
   (finish-collection collector))
 
 (defmethod release-protection ((domain local-domain) (owner collector))

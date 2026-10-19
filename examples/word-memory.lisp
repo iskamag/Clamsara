@@ -1,8 +1,10 @@
 (defpackage #:clamsara.word-memory
   (:use #:cl #:clamsara)
   (:export #:headered-memory #:pair-memory #:make-headered-memory #:make-pair-memory
+           #:remembered-headered-memory #:remembered-pair-memory
+           #:make-remembered-headered-memory #:make-remembered-pair-memory
            #:allocate-node #:allocate-pair #:word-at #:payload-word #:reference-field
-           #:memory-copy-count #:memory-scan-count))
+           #:memory-copy-count #:memory-scan-count #:word-reference-location))
 (in-package #:clamsara.word-memory)
 
 ;;; Two physical formats, neither using a per-object host object or start map.
@@ -18,6 +20,8 @@
    (scans :initform 0 :reader memory-scan-count)))
 (defclass headered-memory (word-memory) ())
 (defclass pair-memory (word-memory) ())
+(defclass remembered-headered-memory (remembering-model headered-memory) ())
+(defclass remembered-pair-memory (remembering-model pair-memory) ())
 
 (defun make-memory (class domain bytes)
   (unless (and (typep bytes 'fixnum) (plusp bytes) (zerop (mod bytes 16)))
@@ -25,10 +29,16 @@
   (make-instance class :domain domain :words (make-array (/ bytes 8) :initial-element nil)))
 (defun make-headered-memory (domain bytes) (make-memory 'headered-memory domain bytes))
 (defun make-pair-memory (domain bytes) (make-memory 'pair-memory domain bytes))
+(defun make-remembered-headered-memory (domain bytes) (make-memory 'remembered-headered-memory domain bytes))
+(defun make-remembered-pair-memory (domain bytes) (make-memory 'remembered-pair-memory domain bytes))
 
 (defun word-at (memory address) (aref (slot-value memory 'words) (ash address -3)))
 (defun (setf word-at) (value memory address)
   (setf (aref (slot-value memory 'words) (ash address -3)) value))
+
+(defgeneric word-reference-location (memory address)
+  (:documentation "This word client's address-to-borrowed-location encoding."))
+(defmethod word-reference-location ((memory word-memory) address) address)
 
 (defmethod reference-address ((memory word-memory) value)
   (declare (ignore memory))
@@ -68,20 +78,24 @@
   (setf (word-at memory address) +free+ (word-at memory (+ address 8)) next))
 (defmethod free-cell-p ((memory word-memory) address) (eq (word-at memory address) +free+))
 (defmethod free-cell-next ((memory word-memory) address) (word-at memory (+ address 8)))
+(defmethod retire-region ((memory word-memory) base limit)
+  ;; This format has no auxiliary per-allocation layout or forwarding state.
+  (declare (ignore memory base limit)) (values))
 
 (defmethod load-reference ((memory word-memory) location) (word-at memory location))
+(defmethod reference-location-address ((memory word-memory) location) location)
 (defmethod store-reference ((memory word-memory) location value)
   (setf (word-at memory location) value))
 (defmethod map-object-references ((memory headered-memory) reference visitor)
   (incf (slot-value memory 'scans))
   (let ((address (logand reference -8)))
     (dotimes (index (word-at memory (+ address 8)))
-      (visit-reference visitor memory (+ address 16 (* index 8))))))
+      (visit-reference visitor memory (word-reference-location memory (+ address 16 (* index 8)))))))
 (defmethod map-object-references ((memory pair-memory) reference visitor)
   (incf (slot-value memory 'scans))
   (let ((address (logand reference -8)))
-    (visit-reference visitor memory address)
-    (visit-reference visitor memory (+ address 8))))
+    (visit-reference visitor memory (word-reference-location memory address))
+    (visit-reference visitor memory (word-reference-location memory (+ address 8)))))
 
 (defun allocate-node (allocator references &optional (payload #()))
   "Mutator example: REFERENCES/PAYLOAD are supplied sequences, not built here."
@@ -92,7 +106,8 @@
       (unless present (return-from allocate-node (values nil nil)))
       (setf (word-at memory address) span (word-at memory (+ address 8)) (length references))
       (dotimes (index (length references))
-        (setf (word-at memory (+ address 16 (* index 8))) (elt references index)))
+        (mutator-store-reference memory (word-reference-location memory (+ address 16 (* index 8)))
+                                 (elt references index)))
       (dotimes (index (length payload))
         (setf (word-at memory (+ address 16 (* (+ index (length references)) 8))) (elt payload index)))
       (values (reference-at memory address) t))))
@@ -102,13 +117,17 @@
     (unless (typep memory 'pair-memory) (error "Pairs require the segregated pair format"))
     (multiple-value-bind (address present) (reserve allocator 16)
       (unless present (return-from allocate-pair (values nil nil)))
-      (setf (word-at memory address) car-value (word-at memory (+ address 8)) cdr-value)
+      (mutator-store-reference memory (word-reference-location memory address) car-value)
+      (mutator-store-reference memory (word-reference-location memory (+ address 8)) cdr-value)
       (values address t))))
 
 (defun reference-field (memory reference index)
   (word-at memory (+ (logand reference -8) (if (typep memory 'pair-memory) 0 16) (* index 8))))
 (defun (setf reference-field) (value memory reference index)
-  (setf (word-at memory (+ (logand reference -8) (if (typep memory 'pair-memory) 0 16) (* index 8))) value))
+  (mutator-store-reference memory
+                           (word-reference-location memory (+ (logand reference -8)
+                                                             (if (typep memory 'pair-memory) 0 16) (* index 8)))
+                           value))
 (defun payload-word (memory reference index)
   (let ((address (logand reference -8)))
     (word-at memory (+ address 16 (* 8 (+ index (word-at memory (+ address 8))))))))

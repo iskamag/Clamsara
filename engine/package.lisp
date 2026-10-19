@@ -10,13 +10,14 @@
    #:object-model #:model-domain #:allocation-quantum #:model-covers-extent-p
    #:reference-address #:rebuild-reference #:reference-at #:object-span
    #:copy-object #:forwarded-address #:install-forwarding
-   #:map-object-references #:map-root-references #:visit-reference
-   #:load-reference #:store-reference
+   #:map-object-references #:map-root-references #:visit-reference #:scan-object
+   #:load-reference #:store-reference #:reference-location-address #:mutator-store-reference #:retire-region
    ;; An allocator owns its inventory and free storage.
    #:allocator #:allocator-model #:allocator-domain #:allocator-base
    #:allocator-limit #:allocated-count #:admit-allocator #:allocation-capacity #:reserve #:next-allocated
    #:release-object #:free-cell-minimum-span #:initialize-free-cell #:free-cell-p #:free-cell-next
    #:bump-allocator #:make-bump-allocator #:bump-cursor #:reset-bump
+   #:bounded-bump-allocator #:make-bounded-bump-allocator #:buffer-object-limit
    #:pool-allocator #:make-pool-allocator #:pool-stride #:pool-capacity
    ;; Exact family state, rather than a universal context or object index.
    #:cheney #:make-cheney #:cheney-source #:cheney-destination #:cheney-scan
@@ -25,5 +26,9 @@
    #:make-bit-marks #:marks-cover-p #:mark-count
    #:pending-stack #:make-pending-stack #:pending-capacity #:pending-peak
    #:mark-storage-of #:pending-storage-of
+   #:remembering-model #:object-cards #:make-object-cards #:bind-object-cards
+   #:remembered-p #:copying-generation #:make-copying-generation
+   #:generation-eden #:generation-survivor #:generation-spare #:generation-mature
+   #:generation-cards #:generation-pending
    ;; Hosted roots. A native host supplies its own root enumerator.
    #:vector-roots #:make-vector-roots #:root-values))

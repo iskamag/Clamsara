@@ -73,14 +73,16 @@
       (check (= 1 (allocated-count (cheney-source collector))))
       (check (= -41 (reference-field memory (aref (root-values new-roots) 0) 0))))))
 
-(defun sweep-cycles (format)
+(defun sweep-cycles (format &optional pending-maker)
   (let* ((domain (make-local-domain)) (memory (make-format format domain 1024))
          (stride (if (eq format :pair) 16 64))
          (allocator (make-pool-allocator memory 0 (* stride 8) stride))
          (a (allocate-two format allocator nil nil #(44)))
          (b (allocate-two format allocator nil nil))
          (dead (allocate-two format allocator -1 -2))
-         (collector (make-mark-sweep allocator))
+         (collector (if pending-maker
+                        (make-mark-sweep allocator :pending (funcall pending-maker allocator))
+                        (make-mark-sweep allocator)))
          (roots (make-vector-roots domain (vector a (logior (address-of memory a) 5)))))
     (setf (reference-field memory a 0) b (reference-field memory a 1) a
           (reference-field memory b 0) a)
@@ -174,7 +176,7 @@
 
 ;;; Independent graph oracle: stable node IDs are scalar payload words. Random
 ;;; edges include cycles, sharing, varying arity, dead islands and alias tags.
-(defun graph-oracle (seed family)
+(defun graph-oracle (seed family &optional pending-maker)
   (let* ((count 83) (state seed) (domain (make-local-domain))
          (memory (make-headered-memory domain 32768))
          (allocator (ecase family
@@ -202,7 +204,9 @@
              (roots (make-vector-roots domain (map 'vector (lambda (id) (aref references id)) ids)))
              (collector (ecase family
                           (:cheney (make-cheney allocator (make-bump-allocator memory 16384 24576)))
-                          (:sweep (make-mark-sweep allocator)))))
+                          (:sweep (if pending-maker
+                                      (make-mark-sweep allocator :pending (funcall pending-maker allocator))
+                                      (make-mark-sweep allocator))))))
         (map nil #'walk ids)
         (dotimes (cycle 3)
           (let ((copies (memory-copy-count memory)) (scans (memory-scan-count memory))

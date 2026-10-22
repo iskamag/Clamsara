@@ -14,7 +14,7 @@
     (dolist (set (list (slot-value cards 'clamsara::active) (slot-value cards 'clamsara::incoming)))
       (loop for level = (slot-value set 'clamsara::leaf) then (slot-value level 'clamsara::parent)
             while level do (incf words (length (slot-value level 'clamsara::words)))))
-    (* words (/ clamsara::+card-word-bits+ 8))))
+    (* words (/ clamsara::+index-word-bits+ 8))))
 
 (defun bench (cells dirty-p rounds)
   (let* ((domain (make-local-domain))

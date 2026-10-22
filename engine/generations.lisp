@@ -6,57 +6,6 @@
 (defclass remembering-model (object-model)
   ((cards :initform nil)))
 
-;;; A sparse hierarchy has one summary bit per nonempty child word. Both the
-;;; leaves and summaries use fixnum-width words: no bignum allocation is needed
-;;; to update or find a bit. Empty traversal reads only the root word.
-(defconstant +card-word-bits+ (min 32 (integer-length most-positive-fixnum)))
-(defclass card-level ()
-  ((words :initarg :words) (parent :initform nil) (child :initarg :child)))
-(defclass card-set ()
-  ((capacity :initarg :capacity) (leaf :initarg :leaf) (root :initarg :root)))
-
-(defun make-card-set (capacity)
-  (let* ((leaf (make-instance 'card-level :child nil
-                              :words (make-array (ceiling capacity +card-word-bits+)
-                                                 :element-type `(unsigned-byte ,+card-word-bits+)
-                                                 :initial-element 0)))
-         (root leaf))
-    (loop while (> (length (slot-value root 'words)) 1)
-          do (let ((parent (make-instance 'card-level :child root
-                                         :words (make-array (ceiling (length (slot-value root 'words))
-                                                                    +card-word-bits+)
-                                                            :element-type `(unsigned-byte ,+card-word-bits+)
-                                                            :initial-element 0))))
-               (setf (slot-value root 'parent) parent root parent)))
-    (make-instance 'card-set :capacity capacity :leaf leaf :root root)))
-
-(defun card-level-set (level index value)
-  (multiple-value-bind (word-index bit-index) (floor index +card-word-bits+)
-    (let* ((words (slot-value level 'words)) (old (aref words word-index))
-           (mask (ash 1 bit-index))
-           (new (if (= value 1) (logior old mask) (logand old (lognot mask)))))
-      (setf (aref words word-index) new)
-      (when (and (slot-value level 'parent) (not (eq (zerop old) (zerop new))))
-        (card-level-set (slot-value level 'parent) word-index (if (zerop new) 0 1))))))
-
-(defun card-set-p (set index)
-  (multiple-value-bind (word bit) (floor index +card-word-bits+)
-    (logbitp bit (aref (slot-value (slot-value set 'leaf) 'words) word))))
-(defun card-set-empty-p (set)
-  (zerop (aref (slot-value (slot-value set 'root) 'words) 0)))
-(defun card-set-write (set index value) (card-level-set (slot-value set 'leaf) index value))
-
-(defun pop-first-card (set)
-  (let ((level (slot-value set 'root)) (word-index 0))
-    (when (card-set-empty-p set) (return-from pop-first-card (values nil nil)))
-    (loop
-      (let* ((word (aref (slot-value level 'words) word-index))
-             (bit (1- (integer-length (logand word (- word)))))
-             (index (+ (* word-index +card-word-bits+) bit)))
-        (if (slot-value level 'child)
-            (setf level (slot-value level 'child) word-index index)
-            (progn (card-set-write set index 0) (return (values index t))))))))
-
 (defclass object-cards ()
   ((allocator :initarg :allocator) (active :initarg :active) (incoming :initarg :incoming)
    (collector :initform nil)))
@@ -64,8 +13,8 @@
 (defun make-object-cards (allocator)
   (require-access (allocator-domain allocator) nil)
   (make-instance 'object-cards :allocator allocator
-                 :active (make-card-set (pool-capacity allocator))
-                 :incoming (make-card-set (pool-capacity allocator))))
+                 :active (make-index-set (pool-capacity allocator))
+                 :incoming (make-index-set (pool-capacity allocator))))
 
 (defun bind-object-cards (model cards)
   (require-access (model-domain model) nil)
@@ -92,13 +41,13 @@
   (/ (- address (allocator-base (slot-value cards 'allocator)))
      (pool-stride (slot-value cards 'allocator))))
 (defun remembered-p (cards object-address)
-  (card-set-p (slot-value cards 'active) (card-index cards object-address)))
+  (index-present-p (slot-value cards 'active) (card-index cards object-address)))
 (defun set-remembered (cards object-address value)
-  (card-set-write (slot-value cards 'active) (card-index cards object-address) value))
+  (write-index (slot-value cards 'active) (card-index cards object-address) value))
 (defun forget-reused-card (cards object-address)
   (let ((index (card-index cards object-address)))
-    (card-set-write (slot-value cards 'active) index 0)
-    (card-set-write (slot-value cards 'incoming) index 0)))
+    (write-index (slot-value cards 'active) index 0)
+    (write-index (slot-value cards 'incoming) index 0)))
 
 (defmethod mutator-store-reference :before ((model remembering-model) location value)
   (declare (ignore value))
@@ -110,7 +59,7 @@
         (when (and (<= (allocator-base allocator) address) (< address (allocator-limit allocator)))
           ;; Record before writing: a failed/partly visible store cannot lose
           ;; incoming evidence. Conservative recording needs no young decode.
-          (card-set-write (slot-value cards 'active)
+          (write-index (slot-value cards 'active)
                           (floor (- address (allocator-base allocator)) (pool-stride allocator)) 1))))))
 
 (defclass copying-generation (precise-collector)
@@ -156,6 +105,8 @@
                  (>= (- (allocator-limit spare) (allocator-base spare))
                      (- (allocator-limit eden) (allocator-base eden)))
                  (member mature (slot-value domain 'allocators))
+                 (typep pending 'pending-storage)
+                 (eq t (pending-covers-p pending mature))
                  (or (null (slot-value pending 'domain)) (eq (slot-value pending 'domain) domain)))
       (error "Invalid survivor geometry or pending protection domain"))
     (dolist (allocator (list eden survivor spare mature))
@@ -176,7 +127,7 @@
     (unless (and (= (bump-cursor spare) (allocator-base spare)) (zerop (allocated-count spare))
                  (>= (- (pool-capacity mature) (allocated-count mature)) promotion-bound)
                  (>= (pending-capacity (generation-pending collector)) promotion-bound)
-                 (card-set-empty-p (slot-value (generation-cards collector) 'incoming)))
+                 (index-set-empty-p (slot-value (generation-cards collector) 'incoming)))
       (error "Minor collection lacks empty survivor space or promotion capacity"))
     (rotatef (slot-value (generation-cards collector) 'active)
              (slot-value (generation-cards collector) 'incoming))
@@ -203,7 +154,7 @@
                     (copy-object model value new)
                     (install-forwarding model value new)
                     (when survivor-p
-                      (push-pending (generation-pending collector) (reference-at model new)))
+                      (push-pending (generation-pending collector) (reference-at model new) new))
                     (rebuild-reference model value new))))
             value)))))
 
@@ -238,7 +189,7 @@
   (let* ((cards (generation-cards collector)) (mature (generation-mature collector))
          (model (collector-model collector)))
     (loop
-      (multiple-value-bind (index present) (pop-first-card (slot-value cards 'incoming))
+      (multiple-value-bind (index present) (pop-first-index (slot-value cards 'incoming))
         (unless present (return))
         (let ((address (+ (allocator-base mature) (* index (pool-stride mature)))))
           (unless (free-cell-p model address)

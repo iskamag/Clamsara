@@ -1,0 +1,53 @@
+(in-package #:clamsara)
+
+(defclass pending-storage ()
+  ((domain :initform nil)))
+(defgeneric pending-capacity (storage)
+  (:documentation "Maximum admitted number of simultaneously pending objects."))
+(defgeneric pending-covers-p (storage allocator)
+  (:documentation "Return exactly T as a cold proof that STORAGE represents every current object start
+of ALLOCATOR, with a scan reference valid for its model. Capacity is checked
+separately against the family's complete frontier bound. Coverage and capacity
+are pure, stable properties of this admitted binding."))
+(defmethod pending-covers-p ((storage pending-storage) (allocator allocator)) nil)
+(defgeneric reset-pending (storage)
+  (:documentation "Discard all work before a new protected marking phase."))
+(defgeneric push-pending (storage reference address)
+  (:documentation "Enqueue REFERENCE at its known current canonical ADDRESS in
+the bound namespace. The caller keeps that same object valid, unretired and
+unreused until popped or reset, and proves the maximum stored-work count.
+Repeated pushes of a still-pending address may coalesce; a push after POP must
+schedule it again. Capacity proofs cannot assume coalescing. Order is unspecified."))
+(defgeneric pop-pending (storage)
+  (:documentation "Return a pending scan reference and present-p, or NIL/NIL.
+A provider may reconstruct a scan-equivalent reference with REFERENCE-AT;
+this work reference never replaces a client reference or its alias flavor."))
+
+(defclass pending-stack (pending-storage)
+  ((values :initarg :values) (count :initform 0)
+   (peak :initform 0 :reader pending-peak)))
+(defun make-pending-stack (capacity)
+  (unless (and (typep capacity 'fixnum) (<= 0 capacity)) (error "Invalid pending capacity"))
+  (make-instance 'pending-stack :values (make-array capacity :initial-element nil)))
+(defmethod pending-capacity ((stack pending-stack)) (length (slot-value stack 'values)))
+(defmethod pending-covers-p ((stack pending-stack) (allocator allocator)) t)
+(defmethod reset-pending ((stack pending-stack))
+  ;; Discarded native scan references must stop being roots too. A normally
+  ;; drained stack has count zero, so this does no capacity-wide clearing.
+  (dotimes (index (slot-value stack 'count))
+    (setf (aref (slot-value stack 'values) index) nil))
+  (setf (slot-value stack 'count) 0 (slot-value stack 'peak) 0))
+(defmethod push-pending ((stack pending-stack) reference address)
+  (declare (ignore address))
+  (let ((count (slot-value stack 'count)))
+    (when (= count (pending-capacity stack)) (error "Admitted pending capacity exhausted"))
+    (setf (aref (slot-value stack 'values) count) reference)
+    (incf (slot-value stack 'count))
+    (setf (slot-value stack 'peak) (max (pending-peak stack) (1+ count)))))
+(defmethod pop-pending ((stack pending-stack))
+  (if (zerop (slot-value stack 'count))
+      (values nil nil)
+      (let* ((index (decf (slot-value stack 'count)))
+             (reference (aref (slot-value stack 'values) index)))
+        (setf (aref (slot-value stack 'values) index) nil)
+        (values reference t))))

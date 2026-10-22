@@ -21,6 +21,21 @@
   :serial t
   :components ((:file "examples/word-memory")))
 
+(asdf:defsystem #:clamsara/threst-hosted
+  :description "Serialized Threst hosted-model protection and mutable roots"
+  :depends-on (#:clamsara #:threst/hosted)
+  :serial t
+  :components ((:file "adapters/threst-hosted"))
+  :in-order-to ((asdf:test-op (asdf:test-op #:clamsara/threst-hosted/tests))))
+
+(asdf:defsystem #:clamsara/threst-hosted/tests
+  :depends-on (#:clamsara/threst-hosted #:clamsara/word-memory)
+  :serial t
+  :components ((:file "test/threst-hosted"))
+  :perform (asdf:test-op (op system)
+             (declare (ignore op system))
+             (uiop:symbol-call '#:clamsara.threst-hosted-tests '#:run)))
+
 (asdf:defsystem #:clamsara/tests
   :depends-on (#:clamsara/word-memory)
   :serial t

@@ -6,7 +6,7 @@
   (release-protection (collector-domain collector) collector))
 
 (defun major-cross-generation (format &optional (memory-maker #'generation-memory)
-                                               (marks-maker #'make-bit-marks))
+                                               (marks-maker #'make-bit-marks) pending-maker)
   (multiple-value-bind (domain model eden survivor spare mature)
       (generation-fixture format :mature-cells 4 :memory-maker memory-maker)
     (let* ((a (allocate-two format mature nil -11))
@@ -21,6 +21,8 @@
       (setf (reference-field model s 1) e (reference-field model dead-young 0) dead-old)
       (bind-object-cards model cards)
       (let* ((family (make-full-copying-generation eden survivor spare mature cards
+                                                   :pending (when pending-maker
+                                                              (funcall pending-maker eden survivor spare mature))
                                                    :mature-marks (funcall marks-maker mature)))
              (roots (make-vector-roots domain (vector e)))
              (copies (memory-copy-count model)))
@@ -68,7 +70,7 @@
               (check (= (reference-field model moved 0) (reference-at model (address-of model moved))))
               (check (= (reference-field model moved 1) -44)))))))))
 
-(defun major-exact-route-bound (format &optional (operation #'run-major-protected))
+(defun major-exact-route-bound (format &optional (operation #'run-major-protected) pending-maker)
   (multiple-value-bind (domain model eden survivor spare mature)
       (generation-fixture format :mature-cells 3)
     (let* ((live-s (allocate-two format survivor -11 -12))
@@ -80,7 +82,9 @@
            (cards (make-object-cards mature)))
       (declare (ignore dead-s1 dead-s2 dead-old1 dead-old2))
       (bind-object-cards model cards)
-      (let ((family (make-full-copying-generation eden survivor spare mature cards))
+      (let ((family (make-full-copying-generation eden survivor spare mature cards
+                                                  :pending (when pending-maker
+                                                             (funcall pending-maker eden survivor spare mature))))
             (roots (make-vector-roots domain (vector old))))
         ;; After old sweeping there are two free cells, but gross S is three.
         ;; Only the exact live-S proof permits the one required promotion.
@@ -94,7 +98,7 @@
           (check (= (reference-field model new-s 0) -11))
           (check (= (reference-field model new-s 1) -12)))))))
 
-(defun major-capacity-refusal (&optional (operation #'collect-major))
+(defun major-capacity-refusal (&optional (operation #'collect-major) pending-maker)
   (multiple-value-bind (domain model eden survivor spare mature)
       (generation-fixture :headered :mature-cells 3)
     (let* ((s1 (allocate-two :headered survivor nil nil))
@@ -104,7 +108,9 @@
            (dead (allocate-two :headered mature nil nil))
            (cards (make-object-cards mature)))
       (bind-object-cards model cards)
-      (let ((family (make-full-copying-generation eden survivor spare mature cards))
+      (let ((family (make-full-copying-generation eden survivor spare mature cards
+                                                  :pending (when pending-maker
+                                                             (funcall pending-maker eden survivor spare mature))))
             (roots (make-vector-roots domain (vector a b))))
         (acquire-protection domain family)
         (rejects (funcall operation family roots))
@@ -152,7 +158,7 @@
   (check (eq :running (collector-phase family)))
   (push :major-return *escalation-events*))
 
-(defun generation-escalation (format)
+(defun generation-escalation (format &optional pending-maker)
   ;; Enough promotion capacity keeps ordinary COLLECT a sparse minor: dead
   ;; mature objects are not swept merely because a major method is available.
   (multiple-value-bind (domain model eden survivor spare mature)
@@ -161,7 +167,9 @@
            (dead-old (allocate-two format mature -21 -22))
            (cards (make-object-cards mature)))
       (bind-object-cards model cards)
-      (let ((family (make-full-copying-generation eden survivor spare mature cards))
+      (let ((family (make-full-copying-generation eden survivor spare mature cards
+                                                  :pending (when pending-maker
+                                                             (funcall pending-maker eden survivor spare mature))))
             (roots (make-vector-roots domain (vector s))))
         (run-protected family roots)
         (check (= (allocated-count mature) 2))
@@ -180,7 +188,9 @@
            (cards (make-object-cards mature)))
       (declare (ignore dead-old))
       (bind-object-cards model cards)
-      (let ((family (make-full-copying-generation eden survivor spare mature cards))
+      (let ((family (make-full-copying-generation eden survivor spare mature cards
+                                                  :pending (when pending-maker
+                                                             (funcall pending-maker eden survivor spare mature))))
             (roots (make-vector-roots domain (vector (logior (address-of model s) 5))))
             (*escalation-events* nil))
         (change-class family 'escalation-observer)
@@ -198,7 +208,7 @@
         (check (= (memory-copy-count model) 1))
         (release-protection domain family)))))
 
-(defun generation-escalation-failure ()
+(defun generation-escalation-failure (&optional pending-maker)
   (multiple-value-bind (domain model eden survivor spare mature)
       (generation-fixture :headered :mature-cells 1)
     (let* ((s (allocate-two :headered survivor -11 -12))
@@ -206,7 +216,9 @@
            (cards (make-object-cards mature)))
       (declare (ignore dead-old))
       (bind-object-cards model cards)
-      (let ((family (make-full-copying-generation eden survivor spare mature cards))
+      (let ((family (make-full-copying-generation eden survivor spare mature cards
+                                                  :pending (when pending-maker
+                                                             (funcall pending-maker eden survivor spare mature))))
             (roots (make-vector-roots domain (vector s))))
         (change-class family 'major-outer-failure)
         (validate-binding family)
@@ -220,7 +232,7 @@
         (rejects (release-protection domain family))
         (rejects (collect family roots))))))
 
-(defun major-failure-custody ()
+(defun major-failure-custody (&optional pending-maker)
   (dolist (failure '(:copy :root :outer))
     (multiple-value-bind (domain model eden survivor spare mature)
         (generation-fixture :headered
@@ -234,7 +246,9 @@
              (cards (make-object-cards mature)))
         (declare (ignore dead-old))
         (bind-object-cards model cards)
-        (let* ((family (make-full-copying-generation eden survivor spare mature cards))
+        (let* ((family (make-full-copying-generation eden survivor spare mature cards
+                                                    :pending (when pending-maker
+                                                               (funcall pending-maker eden survivor spare mature))))
                (roots (make-instance (if (eq failure :root) 'failing-store-root 'one-root) :value young)))
           (when (eq failure :outer) (change-class family 'major-outer-failure) (validate-binding family))
           (acquire-protection domain family)
@@ -285,7 +299,7 @@
             (let ((address (address-of model reference)))
               (setf (word-at model address) (logand -2 (word-at model address))))))))))
 
-(defun major-shared-mark-provider ()
+(defun major-shared-mark-provider (&optional pending-maker)
   (multiple-value-bind (domain model eden survivor spare mature)
       (generation-fixture :headered :mature-cells 2
                           :memory-maker (lambda (format domain bytes)
@@ -300,7 +314,9 @@
             (shared-model-marks model) marks)
       (dolist (allocator (list eden survivor spare)) (change-class allocator 'shared-mark-bump))
       (bind-object-cards model cards)
-      (let ((family (make-full-copying-generation eden survivor spare mature cards :mature-marks marks))
+      (let ((family (make-full-copying-generation eden survivor spare mature cards :mature-marks marks
+                                                  :pending (when pending-maker
+                                                             (funcall pending-maker eden survivor spare mature))))
             (roots (make-vector-roots domain (vector e))))
         (run-major-protected family roots)
         (check (= (generation-major-old-live family) 1))
@@ -328,13 +344,15 @@
 
 ;;; The oracle has its own logical nodes and edges. It derives identities by
 ;;; graph traversal, so the headerless format needs no test ID in its payload.
-(defun major-graph-epochs (format seed)
+(defun major-graph-epochs (format seed &optional pending-maker)
   (multiple-value-bind (domain model eden survivor spare mature)
       (generation-fixture format :mature-cells 32)
     (let ((cards (make-object-cards mature)) (state seed) (serial 0)
           (edges (make-hash-table)) (references (make-hash-table)) (live nil))
       (bind-object-cards model cards)
-      (let ((family (make-full-copying-generation eden survivor spare mature cards))
+      (let ((family (make-full-copying-generation eden survivor spare mature cards
+                                                  :pending (when pending-maker
+                                                             (funcall pending-maker eden survivor spare mature))))
             (roots (make-vector-roots domain (vector nil nil nil))))
         (labels
             ((rand (n)

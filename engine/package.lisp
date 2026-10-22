@@ -31,6 +31,7 @@
    #:reset-pending #:push-pending #:pop-pending
    #:pending-stack #:make-pending-stack #:pending-peak
    #:pool-pending #:make-pool-pending
+   #:generation-pending-storage #:make-generation-pending
    #:mark-storage-of #:pending-storage-of
    #:remembering-model #:object-cards #:make-object-cards #:bind-object-cards
    #:remembered-p #:copying-generation #:make-copying-generation

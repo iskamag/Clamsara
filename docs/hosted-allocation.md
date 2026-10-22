@@ -67,8 +67,9 @@ unknown receipt or provider exit under the interval quarantines it.
 
 After these finite actions, NIL,NIL means live-capacity OOM. The domain remains
 idle, the caller bank and input vector retain all repairs, and the output slot
-has not been replaced. A provider error, unknown collection receipt or nonlocal
-exit instead quarantines the domain, retaining input custody and published
+still holds its previous object with any root repair applied. A provider error,
+unknown collection receipt or nonlocal exit instead quarantines the domain,
+retaining input custody and published
 inventory. An output store that writes and then fails can leave the output slot
 changed. There is no rollback or administrative recovery. An already released
 Threst generation remains released after an outer failure. Serialized exclusion

@@ -58,9 +58,55 @@
           (check (null (pending-covers-p storage unadmitted)))
           (rejects (make-generation-pending eden a unadmitted mature)))))))
 
+(defun generation-mark-start-geometry (provider)
+  (multiple-value-bind (domain model eden survivor spare mature)
+      (generation-fixture :headered)
+    (dolist (buffer (list eden survivor spare)) (change-class buffer 'minimum-span-buffer))
+    (let* ((head nil) (cards (make-object-cards mature))
+           (too-short (make-instance 'bit-marks :base (allocator-base eden)
+                                      :stride (allocation-quantum model)
+                                      :bits (make-array (allocation-capacity eden)
+                                                        :element-type 'bit :initial-element 0))))
+      (dotimes (index 8)
+        (setf head (allocate-node eden (vector head) (vector (- -1 index)))))
+      (check (= (address-of model head) 224))
+      (check (= (allocation-capacity eden) 16))
+      (check (null (marks-cover-p too-short eden)))
+      (check (eq t (marks-cover-p (make-bit-marks eden) eden)))
+      (bind-object-cards model cards)
+      (let* ((family (make-full-copying-generation
+                      eden survivor spare mature cards
+                      :pending (ecase provider
+                                 (:stack nil)
+                                 (:gray (make-generation-pending eden survivor spare mature)))))
+             (roots (make-vector-roots domain
+                                       (map 'vector (lambda (tag) (logior (address-of model head) tag))
+                                            #(0 1 2 3 4 5 6 7)))))
+        ;; Trace a high start, move into the other physical survivor map,
+        ;; promote, then retain in place. Both young mark maps must be sized
+        ;; by their start grid rather than the tighter allocation-count bound.
+        (dotimes (cycle 3)
+          (let ((copies (memory-copy-count model)))
+            (run-major-protected family roots)
+            (check (= (- (memory-copy-count model) copies) (if (< cycle 2) 8 0))))
+          (dotimes (tag 8)
+            (check (= (logand (aref (root-values roots) tag) 7) tag))
+            (check (= (address-of model (aref (root-values roots) tag))
+                      (address-of model (aref (root-values roots) 0)))))
+          (let ((reference (aref (root-values roots) 0)))
+            (loop for id from 8 downto 1 do
+              (check (= (payload-word model reference 0) (- id)))
+              (setf reference (reference-field model reference 0)))
+            (check (null reference))))
+        (check (= (allocated-count mature) 8))
+        (fill (root-values roots) nil)
+        (run-major-protected family roots)
+        (check (zerop (allocated-count mature)))))))
+
 (defun run-generation-pending ()
   (let ((*checks* 0))
     (generation-pending-geometry)
+    (dolist (provider '(:stack :gray)) (generation-mark-start-geometry provider))
     (dolist (format '(:headered :pair))
       (major-cross-generation format #'generation-memory #'make-bit-marks #'make-generation-pending)
       (major-exact-route-bound format #'run-major-protected #'make-generation-pending)

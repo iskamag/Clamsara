@@ -36,6 +36,10 @@
 (defmethod validate-binding :before ((family full-copying-generation))
   (let* ((marking (slot-value family 'marking)) (domain (collector-domain family))
          (a (slot-value marking 'survivor-a)) (b (slot-value marking 'survivor-b)))
+    (unless (and (typep (generation-pending family) 'pending-storage)
+                 (every (lambda (allocator) (eq t (pending-covers-p (generation-pending family) allocator)))
+                        (list (generation-eden family) a b (generation-mature family))))
+      (error "Major pending storage must cover every region across survivor role swaps"))
     (unless (and (eq (slot-value marking 'family) family)
                  (or (and (eq a (generation-survivor family)) (eq b (generation-spare family)))
                      (and (eq b (generation-survivor family)) (eq a (generation-spare family)))))
@@ -82,7 +86,7 @@
             ;; model-owned header plane). Its identity does not name a route.
             (cond (mature-p (incf (slot-value marking 'old-live)))
                   (survivor-p (incf (slot-value marking 'survivor-live))))
-            (push-pending (generation-pending family) value))))))
+            (push-pending (generation-pending family) value address))))))
   value)
 
 (defmethod visit-reference ((marking generation-marking) owner location)
@@ -101,7 +105,7 @@
                     (allocated-count (generation-mature family)))))
     (unless (and (>= (pending-capacity (generation-pending family)) needed)
                  (= (bump-cursor spare) (allocator-base spare)) (zerop (allocated-count spare))
-                 (card-set-empty-p (slot-value (generation-cards family) 'incoming)))
+                 (index-set-empty-p (slot-value (generation-cards family) 'incoming)))
       (error "Major collection lacks work capacity or a settled young epoch"))
     (clear-marks (slot-value marking 'eden-marks))
     (clear-marks (slot-value marking 'survivor-a-marks))

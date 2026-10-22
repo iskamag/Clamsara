@@ -27,7 +27,10 @@
    #:mark-sweep #:make-mark-sweep #:sweep-allocator
    #:mark-storage #:marked-p #:first-mark-p #:clear-marks #:clear-object-mark #:bit-marks
    #:make-bit-marks #:marks-cover-p #:birth-marks-cover-p #:mark-count
-   #:pending-stack #:make-pending-stack #:pending-capacity #:pending-peak
+   #:pending-storage #:pending-capacity #:pending-covers-p
+   #:reset-pending #:push-pending #:pop-pending
+   #:pending-stack #:make-pending-stack #:pending-peak
+   #:pool-pending #:make-pool-pending
    #:mark-storage-of #:pending-storage-of
    #:remembering-model #:object-cards #:make-object-cards #:bind-object-cards
    #:remembered-p #:copying-generation #:make-copying-generation

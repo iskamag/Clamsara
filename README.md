@@ -6,8 +6,7 @@ capacity requires it, and sticky
 generations that retain survivors in place, authored as CLOS components.
 The current contracts and remaining
 requirements are in [the paper source](paper-rewrite/clamsara-rewrite.tex).
-Refill-driven collection, Mezzano execution and the other collector families
-remain unfinished.
+Native refill, Mezzano execution and the other collector families remain unfinished.
 
 Register this checkout with ASDF, then load or test normally:
 
@@ -25,3 +24,8 @@ exclusive event-driving caller across the whole invocation, including release
 qualifiers, and 16-bit model root values; it does not supply
 native safepoints or refill-driven allocation. Register Threst with ASDF, then
 run `(asdf:test-system :clamsara/threst-hosted)`.
+
+The optional `clamsara/threst-hosted-allocation` system adds serialized hosted
+refill with repaired input vectors and explicit publication into caller root
+cells. See [its contract and example](docs/hosted-allocation.md), then run
+`(asdf:test-system :clamsara/threst-hosted-allocation)`.

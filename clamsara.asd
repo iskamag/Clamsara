@@ -36,6 +36,21 @@
              (declare (ignore op system))
              (uiop:symbol-call '#:clamsara.threst-hosted-tests '#:run)))
 
+(asdf:defsystem #:clamsara/threst-hosted-allocation
+  :description "Serialized hosted refill and explicit caller-root publication"
+  :depends-on (#:clamsara/word-memory #:clamsara/threst-hosted)
+  :serial t
+  :components ((:file "adapters/threst-hosted-allocation"))
+  :in-order-to ((asdf:test-op (asdf:test-op #:clamsara/threst-hosted-allocation/tests))))
+
+(asdf:defsystem #:clamsara/threst-hosted-allocation/tests
+  :depends-on (#:clamsara/threst-hosted-allocation)
+  :serial t
+  :components ((:file "test/threst-hosted-allocation"))
+  :perform (asdf:test-op (op system)
+             (declare (ignore op system))
+             (uiop:symbol-call '#:clamsara.threst-hosted-allocation-tests '#:run)))
+
 (asdf:defsystem #:clamsara/tests
   :depends-on (#:clamsara/word-memory)
   :serial t

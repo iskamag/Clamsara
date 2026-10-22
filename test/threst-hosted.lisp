@@ -238,6 +238,56 @@
     (check-released domain family)
     (check (= (root-maps domain) 1))))
 
+(defclass substituted-coverage-domain (observed-domain)
+  ((foreign-coverage :initform nil :accessor foreign-coverage)))
+(defmethod threst:visit-stop-root-snapshot :around ((domain substituted-coverage-domain) coverage)
+  (declare (ignore coverage))
+  (call-next-method domain (foreign-coverage domain)))
+
+(defclass foreign-loan-runner ()
+  ((domain :initarg :domain) (family :initarg :family) (source :initarg :source)
+   (memory :initarg :memory) (handle :initarg :handle)))
+(defmethod threst:visit-stop-root-snapshot ((runner foreign-loan-runner) coverage)
+  (let* ((domain (slot-value runner 'domain)) (family (slot-value runner 'family))
+         (source (slot-value runner 'source)) (memory (slot-value runner 'memory))
+         (root (aref (root-tokens domain) 0)) (original (threst:model-root-value root))
+         (failed nil))
+    ;; Both selections are actively borrowed during the substituted call;
+    ;; no coverage pointer is retained outside its actual loan.
+    (check (threst:stop-root-snapshot-valid-p (slot-value runner 'handle) coverage))
+    (setf (foreign-coverage domain) coverage)
+    (unwind-protect
+         (handler-case (collect-hosted family) (error () (setf failed t)))
+      (setf (foreign-coverage domain) nil))
+    (unless failed
+      (format t "~&FOREIGN-COVERAGE-ACCEPTED root=~S allocated=~D phase=~S~%"
+              (threst:model-root-value root) (allocated-count source) (collector-phase family)))
+    (check failed)
+    (check (eq :idle (collector-phase family)))
+    (check (= (allocated-count source) 1))
+    (check (zerop (memory-copy-count memory)))
+    (check (= original (threst:model-root-value root)))
+    (check (eq :failed (threst:stop-status (hosted-stop-handle domain))))
+    (check-quarantined domain family source)
+    (check (threst:stop-root-snapshot-valid-p (slot-value runner 'handle) coverage))
+    :ok))
+
+(defun foreign-coverage-refusal ()
+  (multiple-value-bind (domain memory source family) (copying-fixture 'substituted-coverage-domain)
+    (multiple-value-bind (scheduler host) (threst:make-model-scheduler)
+      (declare (ignore host))
+      ;; The foreign selection is legitimately empty, so accepting it would
+      ;; silently reclaim the actual family's live node rather than scan it.
+      (let* ((handle (threst:request-stop scheduler '(:all)))
+             (runner (make-instance 'foreign-loan-runner :domain domain :family family
+                                    :source source :memory memory :handle handle)))
+        (check (eql handle (threst:await-stop handle)))
+        (unwind-protect
+             (progn
+               (check (eq :ok (threst:with-root-snapshot handle runner)))
+               (check (eq :released (threst:release-stop handle))))
+          (when (eq :complete (threst:stop-status handle)) (threst:release-stop handle)))))))
+
 (defclass pending-domain (observed-domain) ())
 (defmethod settle-hosted-stop ((domain pending-domain)) :pending)
 (defclass throwing-settle-domain (observed-domain) ())
@@ -393,6 +443,7 @@
   (family-and-visitor-failures)
   (visitor-primary-once)
   (release-postconditions)
+  (foreign-coverage-refusal)
   (borrowed-receipt-failures)
   (acquisition-failures)
   (provider-refusal)

@@ -122,7 +122,7 @@ This is not a spin/wait implementation for asynchronous native execution."))
            ;; The exclusive model owner cannot dispatch an entity between
            ;; these publications. A native host needs its actual interval.
            (setf (domain-owner domain) nil
-                 (slot-value domain 'state) :idle
+                 (slot-value domain 'state) :released
                  complete t)
            :released)
       (unless complete (quarantine domain)))))
@@ -146,15 +146,23 @@ fence or administrative recovery is supplied by this profile."
            (setf (slot-value domain 'operation) (if major :major :normal)
                  (slot-value domain 'family-returned) nil
                  (slot-value domain 'state) :collecting)
-           (let ((receipt (threst:with-root-snapshot (hosted-stop-handle domain) domain)))
+           (let* ((handle (hosted-stop-handle domain))
+                  (receipt (threst:with-root-snapshot handle domain)))
              (unless (and (eq receipt :ok) (slot-value domain 'family-returned)
                           (eq (collector-phase collector) :complete)
                           (not (slot-value domain 'coverage)))
-               (error "Hosted collection lacks a complete borrow receipt: ~S" receipt)))
-           (setf (slot-value domain 'state) :ready)
-           (unless (eq (release-protection domain collector) :released)
-             (error "Hosted release returned an unknown receipt"))
-           (setf complete t)
+               (error "Hosted collection lacks a complete borrow receipt: ~S" receipt))
+             (setf (slot-value domain 'state) :ready)
+             (unless (and (eq (release-protection domain collector) :released)
+                          (eq (hosted-state domain) :released)
+                          (null (domain-owner domain))
+                          (eql handle (hosted-stop-handle domain))
+                          (eq (threst:stop-status handle) :released)
+                          (eq (collector-phase collector) :complete)
+                          (not (slot-value domain 'coverage)))
+               (error "Hosted release lacks established release postconditions")))
+           ;; Keep this invocation fenced until the whole release CEM returns.
+           (setf (slot-value domain 'state) :idle complete t)
            (values))
       ;; Includes outer acquisition, root-visitor and release qualifiers, not
       ;; merely the primary family invocation or a successful core phase.

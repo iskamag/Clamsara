@@ -4,7 +4,7 @@
 ;;; classes and methods with Snowgrave; hosted dispatch is not that proof.
 
 (defclass protection-domain ()
-  ((owner :initform nil :reader domain-owner)
+  ((owner :initform nil :accessor domain-owner)
    ;; Cold region owners only. Never queried by allocation or tracing.
    (allocators :initform nil)))
 
@@ -24,7 +24,7 @@ must remain protected. Native hosts own their noninterruptible release."))
 (defmethod acquire-protection ((domain local-domain) owner)
   (unless (and owner (null (domain-owner domain)))
     (error "Protection domain is already held, or owner is NIL"))
-  (setf (slot-value domain 'owner) owner))
+  (setf (domain-owner domain) owner))
 
 (defun require-protection (domain owner)
   (unless (and owner (eq (domain-owner domain) owner))
@@ -243,7 +243,7 @@ families implement this method without adopting precise-tracing state."))
   (require-protection domain owner)
   (unless (eq (collector-phase owner) :complete)
     (error "Only a successful collection may release its protection"))
-  (setf (slot-value domain 'owner) nil))
+  (setf (domain-owner domain) nil))
 
 (defclass vector-roots ()
   ((values :initarg :values :reader root-values)

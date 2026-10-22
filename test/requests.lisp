@@ -34,6 +34,18 @@
   (and (= (request-maximum source) 16) (= (request-maximum destination) 16)))
 
 (defun request-provider-boundaries ()
+  (dolist (shape '((8 0 64) (8 -8 64) (0 8 64) (3 3 63) (8 12 64)
+                   (8 16 15) (8 8 63) (8 8 :unknown)))
+    (let* ((domain (make-local-domain)) (model (make-headered-memory domain 256))
+           (language (make-instance 'quantized-requests :quantum (first shape)
+                                     :minimum (second shape) :maximum (third shape)))
+           (valid (make-quantized-requests 8 8 64)))
+      (check (null (requests-aligned-p language 8)))
+      (check (null (requests-cover-p valid language 64)))
+      (check (null (requests-cover-p language valid 64)))
+      (rejects (make-bump-allocator model 0 64 :requests language))
+      (check (null (domain-owner domain)))
+      (check (typep (make-bump-allocator model 0 64) 'bump-allocator))))
   (let* ((domain (make-local-domain)) (model (make-headered-memory domain 2048))
          (narrow (make-instance 'narrowed-requests :quantum 8 :minimum 8 :maximum 64))
          (a (make-bounded-bump-allocator model 0 256 64 :requests narrow))
@@ -54,6 +66,18 @@
     (rejects (make-pool-allocator model 1536 1792 32
                :requests (make-quantized-requests 8 8 64)))
     (check (typep (make-pool-allocator model 1536 1792 32) 'pool-allocator)))
+  ;; Alignment is about actual members, including a singleton whose nominal
+  ;; step is smaller than the physical quantum. It must not be over-refused.
+  (let* ((domain (make-local-domain)) (model (make-pair-memory domain 512))
+         (source (make-bump-allocator model 0 128
+                   :requests (make-quantized-requests 8 16 16)))
+         (destination (make-bump-allocator model 256 384
+                        :requests (make-quantized-requests 8 16 16)))
+         (object (allocate-pair source nil -7)) (family (make-cheney source destination))
+         (roots (make-vector-roots domain (vector object))))
+    (dotimes (cycle 3)
+      (run-protected family roots)
+      (check (= (reference-field model (aref (root-values roots) 0) 1) -7))))
   ;; A separately authored language can prove its own supported composition.
   (let* ((domain (make-local-domain)) (model (make-headered-memory domain 1024))
          (source (make-bounded-bump-allocator model 0 256 16

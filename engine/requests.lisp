@@ -25,12 +25,15 @@ request geometry, independently of free bytes/cells or pending capacity."))
 (defmethod requests-cover-p ((destination request-language) (source request-language) span-bound)
   (declare (ignore span-bound)) nil)
 
+(defun quantized-request-geometry-p (quantum minimum maximum)
+  (and (typep quantum 'fixnum) (plusp quantum)
+       (zerop (logand quantum (1- quantum)))
+       (typep minimum 'fixnum) (plusp minimum)
+       (typep maximum 'fixnum) (<= minimum maximum)
+       (zerop (mod minimum quantum)) (zerop (mod maximum quantum))))
+
 (defun make-quantized-requests (quantum minimum maximum)
-  (unless (and (typep quantum 'fixnum) (plusp quantum)
-               (zerop (logand quantum (1- quantum)))
-               (typep minimum 'fixnum) (plusp minimum)
-               (typep maximum 'fixnum) (<= minimum maximum)
-               (zerop (mod minimum quantum)) (zerop (mod maximum quantum)))
+  (unless (quantized-request-geometry-p quantum minimum maximum)
     (error "Invalid quantized request language"))
   (make-instance 'quantized-requests :quantum quantum :minimum minimum :maximum maximum))
 
@@ -42,11 +45,16 @@ request geometry, independently of free bytes/cells or pending capacity."))
 (defun stock-quantized-requests-p (language)
   ;; An arbitrary subtype can override membership. It must supply its own
   ;; inclusion/alignment proof rather than inherit a positive stock proof.
-  (eq (class-of language) (find-class 'quantized-requests)))
+  (and (eq (class-of language) (find-class 'quantized-requests))
+       ;; Direct CLOS construction must establish the same shape as the maker.
+       (quantized-request-geometry-p (request-quantum language)
+                                     (request-minimum language) (request-maximum language))))
 
 (defmethod requests-aligned-p ((language quantized-requests) quantum)
   (and (stock-quantized-requests-p language)
-       (zerop (mod (request-quantum language) quantum))))
+       (zerop (mod (request-minimum language) quantum))
+       (or (= (request-minimum language) (request-maximum language))
+           (zerop (mod (request-quantum language) quantum)))))
 
 (defmethod requests-cover-p ((destination quantized-requests) (source quantized-requests) span-bound)
   (and (stock-quantized-requests-p destination) (stock-quantized-requests-p source)

@@ -51,7 +51,8 @@
                   :cursor base :object-limit object-limit)))
 
 (defmethod allocation-request-valid-p ((allocator bounded-bump-allocator) bytes)
-  (and (call-next-method) (<= bytes (buffer-object-limit allocator))))
+  (let ((valid (call-next-method)))
+    (if (eq valid t) (<= bytes (buffer-object-limit allocator)) valid)))
 
 ;;; The first concrete nonmoving allocator is a segregated fixed-cell pool.
 ;;; Its free chain lives in its free cells. Sweep uses this same physical
@@ -86,7 +87,8 @@
   (declare (ignore address owner)))
 
 (defmethod allocation-request-valid-p ((allocator pool-allocator) bytes)
-  (and (call-next-method) (<= bytes (pool-stride allocator))))
+  (let ((valid (call-next-method)))
+    (if (eq valid t) (<= bytes (pool-stride allocator)) valid)))
 
 (defmethod reserve ((allocator pool-allocator) bytes &optional owner)
   (require-access (allocator-domain allocator) owner)

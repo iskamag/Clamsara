@@ -477,6 +477,36 @@
       (check present) (check (= address 256)))
     (check (= 1 (allocated-count bump)))))
 
+(defclass request-receipt-allocator (allocator)
+  ((receipt :initform :unknown)))
+(defclass receipt-pool (pool-allocator request-receipt-allocator) ())
+(defclass receipt-buffer (bounded-bump-allocator request-receipt-allocator) ())
+(defmethod allocation-request-valid-p ((allocator request-receipt-allocator) bytes)
+  (declare (ignore bytes))
+  (slot-value allocator 'receipt))
+
+(defun request-receipt-composition ()
+  (let* ((domain (make-local-domain))
+         (model (make-headered-memory domain 256))
+         (pool (make-pool-allocator model 0 64 32 :class 'receipt-pool))
+         (buffer (admit-allocator
+                  (make-instance 'receipt-buffer :model model :base 128 :limit 192
+                                 :cursor 128 :object-limit 32))))
+    (dolist (allocator (list pool buffer))
+      ;; The stock size-class method calls this more-general primary through
+      ;; its actual CEM. Neither a passing nor failing local bound may launder
+      ;; the unknown receipt into an ordinary boolean.
+      (dolist (bytes '(16 40))
+        (check (eq :unknown (allocation-request-valid-p allocator bytes)))
+        (rejects (reserve allocator bytes))
+        (check (zerop (allocated-count allocator))))
+      (setf (slot-value allocator 'receipt) nil)
+      (check (null (allocation-request-valid-p allocator 16)))
+      (rejects (reserve allocator 16))
+      (setf (slot-value allocator 'receipt) t)
+      (check (eq t (allocation-request-valid-p allocator 16)))
+      (check (null (allocation-request-valid-p allocator 40))))))
+
 (defun run ()
   (setf *checks* 0)
   (dolist (format '(:headered :pair))
@@ -493,5 +523,6 @@
   (explicit-bindings)
   (external-protection)
   (allocation-request-geometry)
+  (request-receipt-composition)
   (format t "~&Clamsara engine: ~D checks passed.~%" *checks*)
   t)

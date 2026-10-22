@@ -17,6 +17,8 @@
     (unless (and (typep source 'bump-allocator) (typep destination 'bump-allocator)
                  (eq (collector-model collector) (allocator-model source))
                  (eq (allocator-model source) (allocator-model destination))
+                 (member source (slot-value (collector-domain collector) 'allocators))
+                 (member destination (slot-value (collector-domain collector) 'allocators))
                  (or (<= (allocator-limit source) (allocator-base destination))
                      (<= (allocator-limit destination) (allocator-base source)))
                  ;; Both directions must work after swapping roles.

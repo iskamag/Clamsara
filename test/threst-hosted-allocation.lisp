@@ -228,7 +228,7 @@
 (defmethod reserve :around ((allocator bump-allocator) bytes &optional owner)
   (multiple-value-prog1 (call-next-method)
     (when (and (eq *fault* :after-reserve) (null owner)) (fail-now))))
-(defmethod allocation-request-valid-p :around ((allocator bump-allocator) bytes)
+(defmethod valid-request-p :around ((language quantized-requests) bytes)
   (case *fault*
     (:geometry-exit (fail-now))
     (:unknown-geometry :unknown)
@@ -341,11 +341,11 @@
     (check (zerop (stops domain)))
     (check (zerop (allocated-count pool)))))
 
-(defclass unknown-request-allocator (allocator) ())
-(defclass unknown-pool (pool-allocator unknown-request-allocator) ())
-(defclass unknown-buffer (bounded-bump-allocator unknown-request-allocator) ())
-(defmethod allocation-request-valid-p ((allocator unknown-request-allocator) bytes)
-  (declare (ignore allocator bytes))
+(defclass unknown-requests (request-language) ())
+(defmethod requests-aligned-p ((language unknown-requests) quantum)
+  (= quantum 16))
+(defmethod valid-request-p ((language unknown-requests) bytes)
+  (declare (ignore language bytes))
   :unknown)
 
 (defun composed-geometry-receipt ()
@@ -353,23 +353,33 @@
     (let* ((domain (make-hosted-domain :class 'observed-domain))
            (memory (make-pair-memory domain 512))
            (allocator (if (eq kind :pool)
-                          (make-pool-allocator memory 0 64 16 :class 'unknown-pool)
-                          (admit-allocator
-                           (make-instance 'unknown-buffer :model memory :base 0 :limit 64
-                                          :cursor 0 :object-limit 16))))
+                          (make-pool-allocator memory 0 64 16
+                            :requests (make-instance 'unknown-requests :maximum 16))
+                          (make-bounded-bump-allocator memory 0 64 16
+                            :requests (make-instance 'unknown-requests :maximum 16))))
            (family (if (eq kind :pool)
                        (make-mark-sweep allocator)
-                       (make-cheney allocator (make-bump-allocator memory 256 320))))
-           (context (make-hosted-allocation-context family (vector nil)))
+                       (progn
+                         ;; No inclusion proof may be inferred from an unknown
+                         ;; membership owner. Refuse before a family activates.
+                         (rejects (make-cheney allocator (make-bump-allocator memory 256 320)))
+                         nil)))
+           (context (when family (make-hosted-allocation-context family (vector nil))))
            (refs (vector nil nil)))
-      (rejects (allocate-hosted-pair context 0 refs))
-      (check (eq :failed (hosted-state domain)))
-      (check (eq domain (domain-owner domain)))
-      (check (eq refs (inputs context)))
-      (check (zerop (allocated-count allocator)))
-      (check (zerop (stops domain)))
-      (rejects (reserve allocator 16))
-      (rejects (collect-hosted family)))))
+      (when family
+        (rejects (allocate-hosted-pair context 0 refs))
+        (check (eq :failed (hosted-state domain)))
+        (check (eq domain (domain-owner domain)))
+        (check (eq refs (inputs context)))
+        (check (zerop (allocated-count allocator)))
+        (check (zerop (stops domain)))
+        (rejects (reserve allocator 16))
+        (rejects (collect-hosted family)))
+      (unless family
+        (check (null (domain-owner domain)))
+        (check (zerop (allocated-count allocator)))
+        (check (zerop (stops domain)))
+        (rejects (reserve allocator 16))))))
 
 (defun run ()
   ;; Quarantined fixtures belong only to this test invocation. Do not replace

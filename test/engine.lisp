@@ -486,33 +486,35 @@
       (check present) (check (= address 256)))
     (check (= 1 (allocated-count bump)))))
 
-(defclass request-receipt-allocator (allocator)
+(defclass receipt-requests (request-language)
   ((receipt :initform :unknown)))
-(defclass receipt-pool (pool-allocator request-receipt-allocator) ())
-(defclass receipt-buffer (bounded-bump-allocator request-receipt-allocator) ())
-(defmethod allocation-request-valid-p ((allocator request-receipt-allocator) bytes)
-  (declare (ignore bytes))
-  (slot-value allocator 'receipt))
+(defmethod requests-aligned-p ((language receipt-requests) quantum)
+  (= quantum 8))
+(defmethod valid-request-p ((language receipt-requests) bytes)
+  (let ((receipt (slot-value language 'receipt)))
+    (if (eq receipt t)
+        (and (typep bytes 'fixnum) (<= 8 bytes (request-maximum language))
+             (zerop (mod bytes 8)))
+        receipt)))
 
 (defun request-receipt-composition ()
   (let* ((domain (make-local-domain))
          (model (make-headered-memory domain 256))
-         (pool (make-pool-allocator model 0 64 32 :class 'receipt-pool))
-         (buffer (admit-allocator
-                  (make-instance 'receipt-buffer :model model :base 128 :limit 192
-                                 :cursor 128 :object-limit 32))))
+         (pool (make-pool-allocator model 0 64 32
+                 :requests (make-instance 'receipt-requests :maximum 32)))
+         (buffer (make-bounded-bump-allocator model 128 192 32
+                   :requests (make-instance 'receipt-requests :maximum 32))))
     (dolist (allocator (list pool buffer))
-      ;; The stock size-class method calls this more-general primary through
-      ;; its actual CEM. Neither a passing nor failing local bound may launder
-      ;; the unknown receipt into an ordinary boolean.
+      ;; The one membership owner passes its receipt unchanged. Unknown is
+      ;; never laundered into a boolean by a separate size-class predicate.
       (dolist (bytes '(16 40))
         (check (eq :unknown (allocation-request-valid-p allocator bytes)))
         (rejects (reserve allocator bytes))
         (check (zerop (allocated-count allocator))))
-      (setf (slot-value allocator 'receipt) nil)
+      (setf (slot-value (allocator-requests allocator) 'receipt) nil)
       (check (null (allocation-request-valid-p allocator 16)))
       (rejects (reserve allocator 16))
-      (setf (slot-value allocator 'receipt) t)
+      (setf (slot-value (allocator-requests allocator) 'receipt) t)
       (check (eq t (allocation-request-valid-p allocator 16)))
       (check (null (allocation-request-valid-p allocator 40))))))
 

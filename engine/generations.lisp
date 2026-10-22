@@ -73,7 +73,9 @@
    (scanning-mature :initform nil)))
 
 (defun make-copying-generation (eden survivor spare mature cards
-                               &key (pending (make-pending-stack (allocation-capacity survivor))))
+                               &key (pending (make-pending-stack
+                                              (max (allocation-capacity survivor)
+                                                   (allocation-capacity spare)))))
   (let ((collector (make-instance 'copying-generation :domain (allocator-domain eden)
                                   :model (allocator-model eden) :eden eden :survivor survivor
                                   :spare spare :mature mature :cards cards :pending pending)))
@@ -95,13 +97,14 @@
       (error "Incompatible copying-generation roles or uninstalled write barrier"))
     (dolist (buffer (list eden survivor spare))
       (unless (and (typep buffer 'bounded-bump-allocator) (eq (allocator-model buffer) model)
-                   (member buffer (slot-value domain 'allocators))
-                   (<= (buffer-object-limit buffer) (pool-stride mature)))
+                   (member buffer (slot-value domain 'allocators)))
         (error "Young regions must be admitted and fit the mature promotion size class")))
     (unless (and (= (- (allocator-limit survivor) (allocator-base survivor))
                     (- (allocator-limit spare) (allocator-base spare)))
-                 (<= (buffer-object-limit eden) (buffer-object-limit survivor))
-                 (<= (buffer-object-limit eden) (buffer-object-limit spare))
+                 (eq t (allocation-route-covers-p eden survivor))
+                 (eq t (allocation-route-covers-p eden spare))
+                 (eq t (allocation-route-covers-p survivor mature))
+                 (eq t (allocation-route-covers-p spare mature))
                  (>= (- (allocator-limit spare) (allocator-base spare))
                      (- (allocator-limit eden) (allocator-base eden)))
                  (member mature (slot-value domain 'allocators))

@@ -17,7 +17,7 @@
                                     &key pending (mature-marks (make-bit-marks mature)))
   (let* ((work (or pending
                    (make-pending-stack (+ (allocation-capacity eden)
-                                          (allocation-capacity survivor)
+                                          (max (allocation-capacity survivor) (allocation-capacity spare))
                                           (allocation-capacity mature)))))
          (family (make-instance 'full-copying-generation :domain (allocator-domain eden)
                                  :model (allocator-model eden) :eden eden :survivor survivor

@@ -1,0 +1,60 @@
+(in-package #:clamsara)
+
+;;; One immutable cold owner supplies both request membership and inclusion.
+;;; MAXIMUM is a finite upper bound, not a current-capacity reservation.
+(defclass request-language ()
+  ((maximum :initarg :maximum :reader request-maximum)))
+(defclass quantized-requests (request-language)
+  ((quantum :initarg :quantum :reader request-quantum)
+   (minimum :initarg :minimum :reader request-minimum)))
+
+(defgeneric valid-request-p (language bytes)
+  (:documentation "Pure membership in the immutable request language. Return
+exactly T or NIL. Members are positive fixnum extents no greater than MAXIMUM.
+QUANTIZED-REQUESTS denotes exactly its Q multiples in [MINIMUM,MAXIMUM];
+an independently narrowed language must supply its own representation/proofs."))
+(defgeneric requests-aligned-p (language quantum)
+  (:documentation "Exact-T cold proof that every member is a multiple of the
+physical model's QUANTUM. Unknown representations refuse by default."))
+(defgeneric requests-cover-p (destination source span-bound)
+  (:documentation "Exact-T cold proof that DESTINATION accepts every SOURCE
+member no greater than the source region's physical SPAN-BOUND. This proves
+request geometry, independently of free bytes/cells or pending capacity."))
+(defmethod requests-aligned-p ((language request-language) quantum)
+  (declare (ignore quantum)) nil)
+(defmethod requests-cover-p ((destination request-language) (source request-language) span-bound)
+  (declare (ignore span-bound)) nil)
+
+(defun make-quantized-requests (quantum minimum maximum)
+  (unless (and (typep quantum 'fixnum) (plusp quantum)
+               (zerop (logand quantum (1- quantum)))
+               (typep minimum 'fixnum) (plusp minimum)
+               (typep maximum 'fixnum) (<= minimum maximum)
+               (zerop (mod minimum quantum)) (zerop (mod maximum quantum)))
+    (error "Invalid quantized request language"))
+  (make-instance 'quantized-requests :quantum quantum :minimum minimum :maximum maximum))
+
+(defmethod valid-request-p ((language quantized-requests) bytes)
+  (and (typep bytes 'fixnum)
+       (<= (request-minimum language) bytes (request-maximum language))
+       (zerop (mod bytes (request-quantum language)))))
+
+(defun stock-quantized-requests-p (language)
+  ;; An arbitrary subtype can override membership. It must supply its own
+  ;; inclusion/alignment proof rather than inherit a positive stock proof.
+  (eq (class-of language) (find-class 'quantized-requests)))
+
+(defmethod requests-aligned-p ((language quantized-requests) quantum)
+  (and (stock-quantized-requests-p language)
+       (zerop (mod (request-quantum language) quantum))))
+
+(defmethod requests-cover-p ((destination quantized-requests) (source quantized-requests) span-bound)
+  (and (stock-quantized-requests-p destination) (stock-quantized-requests-p source)
+       (let* ((step (request-quantum source)) (first (request-minimum source))
+              (last (* step (floor (min span-bound (request-maximum source)) step)))
+              (destination-step (request-quantum destination)))
+         (or (< last first)
+             (and (<= (request-minimum destination) first last (request-maximum destination))
+                  (zerop (mod first destination-step))
+                  ;; A singleton language needs only its actual member aligned.
+                  (or (= first last) (zerop (mod step destination-step))))))))

@@ -6,6 +6,7 @@
   :serial t
   :components ((:file "engine/package")
                (:file "engine/admission")
+               (:file "engine/requests")
                (:file "engine/protocol")
                (:file "engine/allocators")
                (:file "engine/cheney")
@@ -59,7 +60,8 @@
   :depends-on (#:clamsara/word-memory)
   :serial t
   :components ((:file "test/engine") (:file "test/generations") (:file "test/generation-major")
-               (:file "test/sticky") (:file "test/pending") (:file "test/generation-pending"))
+               (:file "test/sticky") (:file "test/pending") (:file "test/generation-pending")
+               (:file "test/requests"))
   :perform (asdf:test-op (op system)
              (declare (ignore op system))
              (uiop:symbol-call '#:clamsara.engine-tests '#:run)
@@ -67,4 +69,5 @@
              (uiop:symbol-call '#:clamsara.engine-tests '#:run-major)
              (uiop:symbol-call '#:clamsara.engine-tests '#:run-sticky)
              (uiop:symbol-call '#:clamsara.engine-tests '#:run-pending)
-             (uiop:symbol-call '#:clamsara.engine-tests '#:run-generation-pending)))
+             (uiop:symbol-call '#:clamsara.engine-tests '#:run-generation-pending)
+             (uiop:symbol-call '#:clamsara.engine-tests '#:run-requests)))

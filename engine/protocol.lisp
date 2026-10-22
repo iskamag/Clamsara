@@ -114,6 +114,7 @@ region before allocator reuse. No per-object retirement walk is prescribed."))
   ((model :initarg :model :reader allocator-model)
    (base :initarg :base :reader allocator-base)
    (limit :initarg :limit :reader allocator-limit)
+   (requests :initarg :requests :reader allocator-requests)
    (count :initform 0 :reader allocated-count)))
 
 (defun allocator-domain (allocator) (model-domain (allocator-model allocator)))
@@ -121,15 +122,23 @@ region before allocator reuse. No per-object retirement walk is prescribed."))
 (defgeneric allocation-capacity (allocator)
   (:documentation "Upper bound on simultaneous allocations; used only to
 provision pending storage. It is not a second allocation inventory."))
-(defgeneric allocation-request-valid-p (allocator bytes)
-  (:documentation "Pure request-geometry check, shared with RESERVE. This does
-not test current free capacity or reserve storage. Return exactly T or NIL;
-NIL means invalid extent/size-class geometry. Do not allocate, collect or drive
-host events, including through object-model geometry queries."))
+(defun allocation-request-valid-p (allocator bytes)
+  "Fixed request facade, shared by RESERVE and copy-route admission.
+The language's complete membership method must be pure and return T or NIL."
+  (valid-request-p (allocator-requests allocator) bytes))
+
+(defun allocation-route-covers-p (source destination)
+  "Cold request inclusion; physical/current capacity is proved separately."
+  (requests-cover-p (allocator-requests destination) (allocator-requests source)
+                    (- (allocator-limit source) (allocator-base source))))
 (defgeneric reserve (allocator bytes &optional owner)
   (:documentation "Reserve an extent, returning address, present-p. OOM returns
 NIL,NIL before changing allocator state. Initialization is the client's job;
-no collection or allocation may intervene before initialization is complete."))
+no collection or allocation may intervene before initialization is complete.
+A bump allocator succeeds exactly at its cursor when a valid request fits its
+remaining bytes, advancing by BYTES. A pool with a free head accepts every
+valid request into that one cell. Subtypes must preserve these capacity laws;
+hidden count quotas or other OOM policies need a different allocator contract."))
 (defgeneric next-allocated (allocator cursor)
   (:documentation "Enumerate the allocator's current allocations, returning
 reference,next-cursor,present-p. Start at its base; removing the current object
@@ -280,19 +289,24 @@ families implement this method without adopting precise-tracing state."))
                  (model-covers-extent-p model base limit))
       (error "Invalid allocator extent or model quantum"))))
 
-(defun admit-allocator (allocator)
-  "Cold authoritative extent admission; the allocator itself is the owner.
-Claims last for the domain's lifetime. A failed formatter retains its claim."
+(defgeneric admit-allocator (allocator)
+  (:documentation "Cold authoritative extent/request admission. The allocator
+is the owner. Claims last for the domain lifetime; failed formatting retains
+its claim. Representation specializations validate before publishing claims."))
+(defmethod admit-allocator ((allocator allocator))
   (validate-extent (allocator-model allocator) (allocator-base allocator) (allocator-limit allocator))
   (let ((domain (allocator-domain allocator)))
     (require-access domain nil)
+    (unless (and (slot-boundp allocator 'requests)
+                 (typep (allocator-requests allocator) 'request-language)
+                 (typep (request-maximum (allocator-requests allocator)) 'fixnum)
+                 (plusp (request-maximum (allocator-requests allocator)))
+                 (eq t (requests-aligned-p (allocator-requests allocator)
+                                           (allocation-quantum (allocator-model allocator)))))
+      (error "Allocator request language lacks an aligned cold proof"))
     (dolist (other (slot-value domain 'allocators))
       (when (and (< (allocator-base allocator) (allocator-limit other))
                  (< (allocator-base other) (allocator-limit allocator)))
         (error "Allocator regions overlap in one protection domain")))
     (push allocator (slot-value domain 'allocators)))
   allocator)
-
-(defmethod allocation-request-valid-p ((allocator allocator) bytes)
-  (and (typep bytes 'fixnum) (plusp bytes)
-       (zerop (mod bytes (allocation-quantum (allocator-model allocator))))))

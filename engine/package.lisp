@@ -16,6 +16,10 @@
    ;; An allocator owns its inventory and free storage.
    #:allocator #:allocator-model #:allocator-domain #:allocator-base
    #:allocator-limit #:allocated-count #:admit-allocator #:allocation-capacity
+   #:request-language #:quantized-requests #:make-quantized-requests
+   #:request-minimum #:request-maximum #:request-quantum
+   #:valid-request-p #:requests-aligned-p #:requests-cover-p #:allocator-requests
+   #:allocation-route-covers-p
    #:allocation-request-valid-p #:reserve #:next-allocated
    #:release-object #:prepare-pool-reservation
    #:free-cell-minimum-span #:initialize-free-cell #:free-cell-p #:free-cell-next

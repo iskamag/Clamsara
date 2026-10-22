@@ -3,18 +3,14 @@
 ;;; A valid tighter allocation-count bound is not a grid of possible starts:
 ;;; a 24-byte object may be followed at offset24 although minimum span is16.
 (defclass minimum-span-buffer (bounded-bump-allocator) ())
-(defmethod allocation-request-valid-p ((allocator minimum-span-buffer) bytes)
-  (let ((valid (call-next-method)))
-    (if (eq valid t) (>= bytes 16) valid)))
 (defmethod allocation-capacity ((allocator minimum-span-buffer))
   (floor (- (allocator-limit allocator) (allocator-base allocator)) 16))
 
 (defun generation-pending-geometry ()
   (let* ((domain (make-local-domain)) (model (generation-memory :headered domain 4096)))
     (flet ((buffer (base)
-             (admit-allocator
-              (make-instance 'minimum-span-buffer :model model :base base :limit (+ base 256)
-                             :cursor base :object-limit 64))))
+             (make-bounded-bump-allocator model base (+ base 256) 64
+               :class 'minimum-span-buffer :requests (make-quantized-requests 8 16 64))))
       ;; Deliberately not in address order; gaps do not belong to any slice.
       (let* ((eden (buffer 1024)) (a (buffer 0)) (b (buffer 1536))
              (mature (make-pool-allocator model 512 768 64))
@@ -54,14 +50,19 @@
                (other-pool (make-pool-allocator other-model 0 256 64)))
           (rejects (make-generation-pending eden a b other-pool)))
         (let ((unadmitted (make-instance 'minimum-span-buffer :model model :base 2048 :limit 2304
-                                         :cursor 2048 :object-limit 64)))
+                                         :cursor 2048 :requests (make-quantized-requests 8 16 64))))
           (check (null (pending-covers-p storage unadmitted)))
           (rejects (make-generation-pending eden a unadmitted mature)))))))
 
 (defun generation-mark-start-geometry (provider)
-  (multiple-value-bind (domain model eden survivor spare mature)
-      (generation-fixture :headered)
-    (dolist (buffer (list eden survivor spare)) (change-class buffer 'minimum-span-buffer))
+  (let* ((domain (make-local-domain)) (model (generation-memory :headered domain 4096))
+         (eden (make-bounded-bump-allocator model 0 256 64 :class 'minimum-span-buffer
+                  :requests (make-quantized-requests 8 16 64)))
+         (survivor (make-bounded-bump-allocator model 256 512 64 :class 'minimum-span-buffer
+                      :requests (make-quantized-requests 8 16 64)))
+         (spare (make-bounded-bump-allocator model 512 768 64 :class 'minimum-span-buffer
+                   :requests (make-quantized-requests 8 16 64)))
+         (mature (make-pool-allocator model 1024 2048 64)))
     (let* ((head nil) (cards (make-object-cards mature))
            (too-short (make-instance 'bit-marks :base (allocator-base eden)
                                       :stride (allocation-quantum model)

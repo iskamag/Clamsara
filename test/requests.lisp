@@ -1,0 +1,172 @@
+(in-package #:clamsara.engine-tests)
+
+;;; Exhaustive finite membership is an independent oracle for cold inclusion.
+(defun request-inclusion-oracle ()
+  (let ((languages
+          (loop for q in '(8 16 32) append
+            (loop for low in '(1 2) append
+              (loop for width in '(0 2)
+                    collect (make-quantized-requests q (* q low) (* q (+ low width))))))))
+    (dolist (source languages)
+      (dolist (destination languages)
+        (loop for bound from 0 to 160 do
+          (check (eql (eq t (requests-cover-p destination source bound))
+                      (loop for bytes from 1 to bound
+                            always (or (not (valid-request-p source bytes))
+                                       (valid-request-p destination bytes))))))))))
+
+(defclass narrowed-requests (quantized-requests) ())
+(defmethod valid-request-p ((language narrowed-requests) bytes)
+  (and (call-next-method) (>= bytes 32)))
+(defmethod requests-aligned-p ((language narrowed-requests) quantum)
+  ;; This authored subtype supplies its true alignment proof, but no inclusion
+  ;; proof. It must not inherit the stock range class's positive inclusion.
+  (zerop (mod (request-quantum language) quantum)))
+
+(defclass sixteen-byte-requests (request-language) ())
+(defmethod valid-request-p ((language sixteen-byte-requests) bytes)
+  (eql bytes 16))
+(defmethod requests-aligned-p ((language sixteen-byte-requests) quantum)
+  (and (= (request-maximum language) 16) (zerop (mod 16 quantum))))
+(defmethod requests-cover-p ((destination sixteen-byte-requests)
+                            (source sixteen-byte-requests) span-bound)
+  (declare (ignore span-bound))
+  (and (= (request-maximum source) 16) (= (request-maximum destination) 16)))
+
+(defun request-provider-boundaries ()
+  (let* ((domain (make-local-domain)) (model (make-headered-memory domain 2048))
+         (narrow (make-instance 'narrowed-requests :quantum 8 :minimum 8 :maximum 64))
+         (a (make-bounded-bump-allocator model 0 256 64 :requests narrow))
+         (b (make-bounded-bump-allocator model 512 768 64)))
+    (check (null (requests-cover-p (allocator-requests b) narrow 256)))
+    (check (null (requests-cover-p narrow (allocator-requests b) 256)))
+    (rejects (make-cheney a b))
+    (check (null (domain-owner domain)))
+    (check (null (slot-value a 'clamsara::first-user)))
+    (rejects (make-bump-allocator model 1024 1280
+               :requests (make-instance 'request-language :maximum 64)))
+    ;; A failed request proof publishes no extent claim.
+    (check (typep (make-bump-allocator model 1024 1280) 'bump-allocator))
+    (rejects (make-bump-allocator model 1280 1536
+               :requests (make-quantized-requests 4 4 64)))
+    (check (typep (make-bump-allocator model 1280 1536
+                   :requests (make-quantized-requests 16 16 64)) 'bump-allocator))
+    (rejects (make-pool-allocator model 1536 1792 32
+               :requests (make-quantized-requests 8 8 64)))
+    (check (typep (make-pool-allocator model 1536 1792 32) 'pool-allocator)))
+  ;; A separately authored language can prove its own supported composition.
+  (let* ((domain (make-local-domain)) (model (make-headered-memory domain 1024))
+         (source (make-bounded-bump-allocator model 0 256 16
+                   :requests (make-instance 'sixteen-byte-requests :maximum 16)))
+         (destination (make-bounded-bump-allocator model 512 768 16
+                        :requests (make-instance 'sixteen-byte-requests :maximum 16)))
+         (object (allocate-node source #())) (family (make-cheney source destination))
+         (roots (make-vector-roots domain (vector object))))
+    (dotimes (cycle 3)
+      (run-protected family roots)
+      (check (= (reference-address model (aref (root-values roots) 0))
+                (if (evenp cycle) 512 0))))))
+
+(defun cheney-request-routes ()
+  (dolist (limits '((64 24) (24 64)))
+    (let* ((domain (make-local-domain)) (model (make-headered-memory domain 1024))
+           (a (make-bounded-bump-allocator model 0 256 (first limits)))
+           (b (make-bounded-bump-allocator model 512 768 (second limits)))
+           (object (allocate-node a #())))
+      ;; Either direction may become the copying route after semispace swap.
+      (rejects (make-cheney a b))
+      (check (null (domain-owner domain)))
+      (check (zerop (memory-copy-count model)))
+      (check (= (object-span model object) 16))
+      (check (= (allocated-count a) 1))
+      (check (null (slot-value a 'clamsara::first-user)))
+      (check (null (slot-value b 'clamsara::first-user)))))
+  ;; Source extent clips the actual span language; equal global maxima are
+  ;; unnecessary when both physical regions can contain only16-byte objects.
+  (let* ((domain (make-local-domain)) (model (make-headered-memory domain 256))
+         (a (make-bounded-bump-allocator model 0 16 64
+              :requests (make-quantized-requests 8 16 64)))
+         (b (make-bounded-bump-allocator model 128 144 32
+              :requests (make-quantized-requests 8 16 32)))
+         (object (allocate-node a #())) (family (make-cheney a b))
+         (roots (make-vector-roots domain (vector object))))
+    (dotimes (cycle 3)
+      (run-protected family roots)
+      (check (= (object-span model (aref (root-values roots) 0)) 16)))))
+
+(defun generation-request-routes ()
+  (dolist (full '(nil t))
+    (dolist (bad-role '(:survivor :spare :mature))
+      (let* ((domain (make-local-domain)) (model (make-remembered-headered-memory domain 4096))
+             (eden (make-bounded-bump-allocator model 0 256 64))
+             (a (make-bounded-bump-allocator model 256 512 64
+                  :requests (make-quantized-requests 8 (if (eq bad-role :survivor) 32 8) 64)))
+             (b (make-bounded-bump-allocator model 512 768 64
+                  :requests (make-quantized-requests 8 (if (eq bad-role :spare) 32 8) 64)))
+             (mature (make-pool-allocator model 1024 2048 64
+                       :requests (make-quantized-requests 8 (if (eq bad-role :mature) 32 8) 64)))
+             (object (allocate-node eden #(nil))) (cards (make-object-cards mature)))
+        (bind-object-cards model cards)
+        (rejects (if full (make-full-copying-generation eden a b mature cards)
+                     (make-copying-generation eden a b mature cards)))
+        (check (= (object-span model object) 24))
+        (check (zerop (memory-copy-count model)))
+        (check (null (domain-owner domain)))
+        (check (null (slot-value cards 'clamsara::collector)))
+        (dolist (allocator (list eden a b mature))
+          (check (null (slot-value allocator 'clamsara::first-user))))))))
+
+(defclass request-count-buffer (bounded-bump-allocator) ())
+(defmethod allocation-capacity ((allocator request-count-buffer))
+  (floor (- (allocator-limit allocator) (allocator-base allocator))
+         (request-minimum (allocator-requests allocator))))
+
+(defun generation-rotating-work-bound (full)
+  (let* ((domain (make-local-domain)) (model (make-remembered-headered-memory domain 4096))
+         (eden (make-bounded-bump-allocator model 0 256 64 :class 'request-count-buffer
+                  :requests (make-quantized-requests 8 32 64)))
+         (a (make-bounded-bump-allocator model 256 512 64 :class 'request-count-buffer
+               :requests (make-quantized-requests 8 32 64)))
+         (b (make-bounded-bump-allocator model 512 768 64 :class 'request-count-buffer
+               :requests (make-quantized-requests 8 16 64)))
+         (mature (make-pool-allocator model 1024 3072 64))
+         (cards (make-object-cards mature)))
+    (bind-object-cards model cards)
+    (let* ((family (if full (make-full-copying-generation eden a b mature cards)
+                       (make-copying-generation eden a b mature cards)))
+           (roots (make-vector-roots domain #())))
+      (check (= (pending-capacity (generation-pending family)) (if full 56 16)))
+      ;; Empty first minor makes the larger-count physical B the current S.
+      (run-protected family roots)
+      (check (eq (generation-survivor family) b))
+      (let ((values (make-array (if full 40 16))) (index 0))
+        (dotimes (n 16)
+          (setf (aref values index) (allocate-node b #())) (incf index))
+        (when full
+          (dotimes (n 8)
+            (setf (aref values index) (allocate-node eden #(nil) (vector (- -1 n)))) (incf index))
+          (dotimes (n 32)
+            (let ((object (allocate-node mature #())))
+              (when (< n 16) (setf (aref values index) object) (incf index)))))
+        (let ((live (make-vector-roots domain values)) (copies (memory-copy-count model)))
+          (if full (run-major-protected family live) (run-protected family live))
+          (check (= (- (memory-copy-count model) copies) (if full 24 16)))
+          (check (= (allocated-count mature) (if full 32 16)))
+          (check (= (allocated-count (generation-survivor family)) (if full 8 0)))
+          (check (null (domain-owner domain)))
+          (check (eq (collector-phase family) :complete))
+          (check (= (length (remove-duplicates (root-values live))) (length values)))
+          (when full
+            (dotimes (n 8)
+              (check (= (payload-word model (aref (root-values live) (+ 16 n)) 0) (- -1 n))))))))))
+
+(defun run-requests ()
+  (let ((*checks* 0))
+    (request-inclusion-oracle)
+    (request-provider-boundaries)
+    (cheney-request-routes)
+    (generation-request-routes)
+    (generation-rotating-work-bound nil)
+    (generation-rotating-work-bound t)
+    (format t "~&Clamsara request languages: ~D checks passed.~%" *checks*)
+    t))

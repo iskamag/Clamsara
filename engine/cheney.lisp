@@ -21,7 +21,9 @@
                      (<= (allocator-limit destination) (allocator-base source)))
                  ;; Both directions must work after swapping roles.
                  (= (- (allocator-limit source) (allocator-base source))
-                    (- (allocator-limit destination) (allocator-base destination))))
+                    (- (allocator-limit destination) (allocator-base destination)))
+                 (eq t (allocation-route-covers-p source destination))
+                 (eq t (allocation-route-covers-p destination source)))
       (error "Cheney requires disjoint equal-size dense semispaces of one model"))
     (check-collection-user source collector)
     (check-collection-user destination collector)

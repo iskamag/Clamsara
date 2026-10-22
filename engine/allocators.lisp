@@ -6,9 +6,13 @@
 (defclass bump-allocator (allocator)
   ((cursor :initarg :cursor :reader bump-cursor)))
 
-(defun make-bump-allocator (model base limit)
+(defun make-bump-allocator (model base limit &key requests)
   (admit-allocator
-   (make-instance 'bump-allocator :model model :base base :limit limit :cursor base)))
+   (make-instance 'bump-allocator :model model :base base :limit limit :cursor base
+                  :requests (or requests
+                                (let ((q (allocation-quantum model)))
+                                  (make-quantized-requests q q
+                                    (- most-positive-fixnum (mod most-positive-fixnum q))))))))
 
 (defmethod allocation-capacity ((allocator bump-allocator))
   (/ (- (allocator-limit allocator) (allocator-base allocator))
@@ -39,20 +43,26 @@
   (setf (slot-value allocator 'cursor) (allocator-base allocator)
         (slot-value allocator 'count) 0))
 
-(defclass bounded-bump-allocator (bump-allocator)
-  ((object-limit :initarg :object-limit :reader buffer-object-limit)))
+(defclass bounded-bump-allocator (bump-allocator) ())
+(defgeneric buffer-object-limit (allocator))
+(defmethod buffer-object-limit ((allocator bounded-bump-allocator))
+  (request-maximum (allocator-requests allocator)))
 
-(defun make-bounded-bump-allocator (model base limit object-limit)
+(defun make-bounded-bump-allocator (model base limit object-limit
+                                    &key requests (class 'bounded-bump-allocator))
   (unless (and (typep object-limit 'fixnum) (plusp object-limit)
                (zerop (mod object-limit (allocation-quantum model))))
     (error "Invalid young-buffer object limit"))
-  (admit-allocator
-   (make-instance 'bounded-bump-allocator :model model :base base :limit limit
-                  :cursor base :object-limit object-limit)))
-
-(defmethod allocation-request-valid-p ((allocator bounded-bump-allocator) bytes)
-  (let ((valid (call-next-method)))
-    (if (eq valid t) (<= bytes (buffer-object-limit allocator)) valid)))
+  (when (and requests (/= object-limit (request-maximum requests)))
+    (error "Object limit must be the request language's canonical maximum"))
+  (let ((allocator (make-instance class :model model :base base :limit limit
+                                  :cursor base :requests (or requests
+                                                            (make-quantized-requests
+                                                             (allocation-quantum model) (allocation-quantum model)
+                                                             object-limit)))))
+    (unless (typep allocator 'bounded-bump-allocator)
+      (error "Bounded buffer construction requires a bounded bump allocator"))
+    (admit-allocator allocator)))
 
 ;;; The first concrete nonmoving allocator is a segregated fixed-cell pool.
 ;;; Its free chain lives in its free cells. Sweep uses this same physical
@@ -66,7 +76,13 @@
 
 (defmethod allocation-capacity ((allocator pool-allocator)) (pool-capacity allocator))
 
-(defun make-pool-allocator (model base limit stride &key (class 'pool-allocator))
+(defmethod admit-allocator :before ((allocator pool-allocator))
+  (unless (and (slot-boundp allocator 'requests)
+               (typep (allocator-requests allocator) 'request-language)
+               (<= (request-maximum (allocator-requests allocator)) (pool-stride allocator)))
+    (error "Pool request language exceeds its physical cell stride")))
+
+(defun make-pool-allocator (model base limit stride &key (class 'pool-allocator) requests)
   (validate-extent model base limit)
   (unless (and (typep stride 'fixnum) (plusp stride)
                (<= (free-cell-minimum-span model) stride)
@@ -75,7 +91,10 @@
     (error "Invalid pool cell geometry"))
   (let ((allocator
           (make-instance class :model model :base base :limit limit
-                         :stride stride :capacity (/ (- limit base) stride) :free-head base)))
+                         :stride stride :capacity (/ (- limit base) stride) :free-head base
+                         :requests (or requests
+                                       (make-quantized-requests (allocation-quantum model)
+                                                                (allocation-quantum model) stride)))))
     (unless (typep allocator 'pool-allocator) (error "Pool construction requires a pool allocator class"))
     (admit-allocator allocator)
     (loop for address from base below limit by stride
@@ -85,10 +104,6 @@
 
 (defmethod prepare-pool-reservation ((allocator pool-allocator) address owner)
   (declare (ignore address owner)))
-
-(defmethod allocation-request-valid-p ((allocator pool-allocator) bytes)
-  (let ((valid (call-next-method)))
-    (if (eq valid t) (<= bytes (pool-stride allocator)) valid)))
 
 (defmethod reserve ((allocator pool-allocator) bytes &optional owner)
   (require-access (allocator-domain allocator) owner)

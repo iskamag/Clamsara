@@ -16,7 +16,7 @@
 
 (defmethod reserve ((allocator bump-allocator) bytes &optional owner)
   (require-access (allocator-domain allocator) owner)
-  (unless (valid-request-p allocator bytes) (error "Invalid allocation extent"))
+  (unless (eq t (allocation-request-valid-p allocator bytes)) (error "Invalid allocation extent"))
   (let ((start (bump-cursor allocator)))
     (if (<= bytes (- (allocator-limit allocator) start))
         (progn
@@ -50,10 +50,8 @@
    (make-instance 'bounded-bump-allocator :model model :base base :limit limit
                   :cursor base :object-limit object-limit)))
 
-(defmethod reserve :before ((allocator bounded-bump-allocator) bytes &optional owner)
-  (declare (ignore owner))
-  (when (> bytes (buffer-object-limit allocator))
-    (error "Object exceeds the admitted promotion size class")))
+(defmethod allocation-request-valid-p ((allocator bounded-bump-allocator) bytes)
+  (and (call-next-method) (<= bytes (buffer-object-limit allocator))))
 
 ;;; The first concrete nonmoving allocator is a segregated fixed-cell pool.
 ;;; Its free chain lives in its free cells. Sweep uses this same physical
@@ -87,9 +85,12 @@
 (defmethod prepare-pool-reservation ((allocator pool-allocator) address owner)
   (declare (ignore address owner)))
 
+(defmethod allocation-request-valid-p ((allocator pool-allocator) bytes)
+  (and (call-next-method) (<= bytes (pool-stride allocator))))
+
 (defmethod reserve ((allocator pool-allocator) bytes &optional owner)
   (require-access (allocator-domain allocator) owner)
-  (unless (and (valid-request-p allocator bytes) (<= bytes (pool-stride allocator)))
+  (unless (eq t (allocation-request-valid-p allocator bytes))
     (error "Object does not fit this segregated pool"))
   (let ((address (slot-value allocator 'free-head)))
     (if address

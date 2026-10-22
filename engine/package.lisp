@@ -15,7 +15,8 @@
    #:load-reference #:store-reference #:reference-location-address #:mutator-store-reference #:retire-region
    ;; An allocator owns its inventory and free storage.
    #:allocator #:allocator-model #:allocator-domain #:allocator-base
-   #:allocator-limit #:allocated-count #:admit-allocator #:allocation-capacity #:reserve #:next-allocated
+   #:allocator-limit #:allocated-count #:admit-allocator #:allocation-capacity
+   #:allocation-request-valid-p #:reserve #:next-allocated
    #:release-object #:prepare-pool-reservation
    #:free-cell-minimum-span #:initialize-free-cell #:free-cell-p #:free-cell-next
    #:bump-allocator #:make-bump-allocator #:bump-cursor #:reset-bump

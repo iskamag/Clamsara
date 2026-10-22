@@ -121,6 +121,11 @@ region before allocator reuse. No per-object retirement walk is prescribed."))
 (defgeneric allocation-capacity (allocator)
   (:documentation "Upper bound on simultaneous allocations; used only to
 provision pending storage. It is not a second allocation inventory."))
+(defgeneric allocation-request-valid-p (allocator bytes)
+  (:documentation "Pure request-geometry check, shared with RESERVE. This does
+not test current free capacity or reserve storage. Return exactly T or NIL;
+NIL means invalid extent/size-class geometry. Do not allocate, collect or drive
+host events, including through object-model geometry queries."))
 (defgeneric reserve (allocator bytes &optional owner)
   (:documentation "Reserve an extent, returning address, present-p. OOM returns
 NIL,NIL before changing allocator state. Initialization is the client's job;
@@ -288,6 +293,6 @@ Claims last for the domain's lifetime. A failed formatter retains its claim."
     (push allocator (slot-value domain 'allocators)))
   allocator)
 
-(defun valid-request-p (allocator bytes)
+(defmethod allocation-request-valid-p ((allocator allocator) bytes)
   (and (typep bytes 'fixnum) (plusp bytes)
        (zerop (mod bytes (allocation-quantum (allocator-model allocator))))))

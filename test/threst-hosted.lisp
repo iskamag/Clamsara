@@ -200,6 +200,22 @@
   (call-next-method)
   (error "Failure after actual Threst root correction"))
 
+(defclass repeated-visitor-domain (observed-domain) ())
+(defmethod threst:visit-stop-root-snapshot :around ((domain repeated-visitor-domain) coverage)
+  (call-next-method)
+  (call-next-method))
+
+(defun visitor-primary-once ()
+  (multiple-value-bind (domain memory source family) (copying-fixture 'repeated-visitor-domain)
+    (declare (ignore memory))
+    (rejects (collect-hosted family))
+    ;; The first collection returned, but a second primary invocation makes
+    ;; the whole host operation fail. It must not perform a second exchange.
+    (check (eq :complete (collector-phase family)))
+    (check (= (root-maps domain) 1))
+    (check (eq :failed (threst:stop-status (hosted-stop-handle domain))))
+    (check-quarantined domain family source)))
+
 (defclass pending-domain (observed-domain) ())
 (defmethod settle-hosted-stop ((domain pending-domain)) :pending)
 (defclass throwing-settle-domain (observed-domain) ())
@@ -353,6 +369,7 @@
   (generation-profile t)
   (sticky-profile)
   (family-and-visitor-failures)
+  (visitor-primary-once)
   (borrowed-receipt-failures)
   (acquisition-failures)
   (provider-refusal)

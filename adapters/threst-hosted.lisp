@@ -72,8 +72,9 @@ This is not a spin/wait implementation for asynchronous native execution."))
 
 (defmethod threst:visit-stop-root-snapshot ((domain hosted-domain) coverage)
   (unless (and (eq (hosted-state domain) :collecting)
-               (not (slot-value domain 'coverage)))
-    (error "Unexpected or recursive hosted root visitor"))
+               (not (slot-value domain 'coverage))
+               (not (slot-value domain 'family-returned)))
+    (error "Unexpected, recursive or repeated hosted root visitor"))
   ;; :ALL still permits registered continuing providers in Threst. This
   ;; serialized model profile admits none, and uses only the public coverage.
   (loop for provider across (threst:coverage-providers coverage)

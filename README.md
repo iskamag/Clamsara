@@ -47,3 +47,6 @@ registering this checkout. With Snowgrave registered,
 `bind-entry` execution and rejects fallback to intermediate selectors.
 Set `CLAMSARA_PERF_PROFILE=1` for statistical profiles of the configured entries,
 separate from their latency and allocation samples.
+`tools/shared-storage-performance.lisp` measures shared pending/remembered storage
+and pool collectors; `tools/shared-storage-closed-performance.lisp` checks the
+configured mark/sweep and sticky paths with selectors disabled.

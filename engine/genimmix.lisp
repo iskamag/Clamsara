@@ -143,13 +143,16 @@
                                   (slot-value family 'nursery-marks) family))
       (collect-major-body family roots)
       (progn
-        (promote-marked-nursery family)
-        (setf (slot-value family 'mode) :minor)
-        (clear-marks (slot-value family 'mature-marks))
-        (reset-marking-work family)
-        (map-root-references roots family)
-        (map-dirty-objects (slot-value family 'barrier) family)
-        (finish-marking-work family)
+        ;; The read-only pass is sufficient when nothing was promoted. There
+        ;; are then no changed addresses to repair and no old-to-young edges
+        ;; left live, even if the nursery contains unreachable allocations.
+        (when (plusp (promote-marked-nursery family))
+          (setf (slot-value family 'mode) :minor)
+          (clear-marks (slot-value family 'mature-marks))
+          (reset-marking-work family)
+          (map-root-references roots family)
+          (map-dirty-objects (slot-value family 'barrier) family)
+          (finish-marking-work family))
         (finish-genimmix family))))
 
 (defun promote-marked-nursery (family)

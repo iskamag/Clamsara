@@ -39,9 +39,12 @@
 (defun immix-block-index (allocator address)
   (floor (- address (allocator-base allocator)) (immix-block-size allocator)))
 (defun immix-current-start-p (allocator address)
-  (and (<= (allocator-base allocator) address) (< address (allocator-limit allocator))
-       (zerop (mod (- address (allocator-base allocator)) (immix-grain allocator)))
-       (= 1 (sbit (slot-value allocator 'starts) (immix-start-index allocator address)))))
+  (let ((base (allocator-base allocator)) (limit (allocator-limit allocator))
+        (grain (immix-grain allocator)))
+    (declare (type fixnum address base limit grain))
+    (and (<= base address) (< address limit)
+         (multiple-value-bind (index remainder) (truncate (- address base) grain)
+           (and (zerop remainder) (= 1 (sbit (slot-value allocator 'starts) index)))))))
 
 (defun immix-hole (allocator lines bytes candidates)
   ;; Read-only search: failure changes neither inventory nor allocation cursor.
@@ -188,6 +191,9 @@ Batch reclamation resets candidates. Policy may select none."))
   (seal-immix allocator)
   (let* ((lines (slot-value allocator 'lines)) (candidates (slot-value allocator 'candidates))
          (per-block (/ (immix-block-size allocator) (immix-line-size allocator))))
+    ;; This is packed storage already; retaining its type lets the compiler
+    ;; count words rather than dispatching a general sequence read per bit.
+    (declare (type simple-bit-vector lines candidates) (type fixnum per-block))
     (dotimes (block (length candidates))
       (let ((used (count 1 lines :start (* block per-block) :end (* (1+ block) per-block))))
         (setf (sbit candidates block) (if (<= 1 used (floor per-block 2)) 1 0))))))

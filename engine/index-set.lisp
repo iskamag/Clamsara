@@ -25,32 +25,62 @@
                (setf (slot-value root 'parent) parent root parent)))
     (make-instance 'index-set :capacity capacity :leaf leaf :root root)))
 
+(defun store-index-word (level words word-index old new)
+  "Publish one word; parents track only empty/nonempty transitions."
+  (declare (type index-set-level level) (type vector words) (type fixnum word-index old new))
+  (unless (= old new)
+    (setf (aref words word-index) new)
+    (when (not (eq (zerop old) (zerop new)))
+      (let ((parent (slot-value level 'parent)))
+        (when parent (index-level-write parent word-index (if (zerop new) 0 1)))))))
+
 (defun index-level-write (level index value)
+  (declare (type index-set-level level) (type fixnum index) (type bit value))
   (multiple-value-bind (word-index bit-index) (floor index +index-word-bits+)
     (let* ((words (slot-value level 'words)) (old (aref words word-index))
-           (mask (ash 1 bit-index))
-           (new (if (= value 1) (logior old mask) (logand old (lognot mask)))))
-      (setf (aref words word-index) new)
-      (when (and (slot-value level 'parent) (not (eq (zerop old) (zerop new))))
-        (index-level-write (slot-value level 'parent) word-index (if (zerop new) 0 1))))))
+           (mask (ash 1 bit-index)))
+      (declare (type fixnum old mask))
+      (store-index-word level words word-index old
+                        (if (= value 1) (logior old mask) (logand old (lognot mask)))))))
 
 (defun index-present-p (set index)
+  (declare (type fixnum index))
   (multiple-value-bind (word bit) (floor index +index-word-bits+)
-    (logbitp bit (aref (slot-value (slot-value set 'leaf) 'words) word))))
+    (logbitp bit (the fixnum (aref (slot-value (slot-value set 'leaf) 'words) word)))))
 (defun index-set-empty-p (set)
-  (zerop (aref (slot-value (slot-value set 'root) 'words) 0)))
+  (zerop (the fixnum (aref (slot-value (slot-value set 'root) 'words) 0))))
 (defun write-index (set index value) (index-level-write (slot-value set 'leaf) index value))
 
-(defun pop-first-index (set)
+(defun first-index-word (set)
+  "Return a nonempty leaf, its backing, word index and word; NIL if empty."
   (let ((level (slot-value set 'root)) (word-index 0))
-    (when (index-set-empty-p set) (return-from pop-first-index (values nil nil)))
+    (declare (type index-set-level level) (type fixnum word-index))
     (loop
-      (let* ((word (aref (slot-value level 'words) word-index))
-             (bit (1- (integer-length (logand word (- word)))))
-             (index (+ (* word-index +index-word-bits+) bit)))
-        (if (slot-value level 'child)
-            (setf level (slot-value level 'child) word-index index)
-            (progn (write-index set index 0) (return (values index t))))))))
+      (let* ((words (slot-value level 'words)) (word (aref words word-index)))
+        (declare (type fixnum word))
+        (when (zerop word) (return (values nil nil 0 0)))
+        (let ((child (slot-value level 'child)))
+          (unless child (return (values level words word-index word)))
+          (setf level child
+                word-index (+ (* word-index +index-word-bits+)
+                              (1- (integer-length (logand word (- word)))))))))))
+
+(defun pop-first-index (set)
+  (multiple-value-bind (leaf words word-index word) (first-index-word set)
+    (declare (type fixnum word-index word))
+    (if leaf
+        (let ((index (+ (* word-index +index-word-bits+)
+                        (1- (integer-length (logand word (- word)))))))
+          ;; The selected word is already known: remove its low bit without
+          ;; re-indexing the leaf or re-reading it through WRITE-INDEX.
+          (store-index-word leaf words word-index word (logand word (1- word)))
+          (values index t))
+        (values nil nil))))
 
 (defun clear-index-set (set)
-  (loop (unless (nth-value 1 (pop-first-index set)) (return))))
+  ;; Keep sparse behavior, but retire a whole nonempty leaf word per walk.
+  ;; No capacity-wide fill and no per-bit pop/summary update on dense words.
+  (loop
+    (multiple-value-bind (leaf words word-index word) (first-index-word set)
+      (unless leaf (return))
+      (store-index-word leaf words word-index word 0))))

@@ -53,9 +53,9 @@
   (sb-ext:gc :full t)
   (let* ((pilot (loop for rounds = 10 then (* rounds 10)
                       for us = (sample run rounds)
-                      ;; Short minors can fall below the clock's resolution.
-                      ;; Measure a nonzero pilot before sizing timed batches.
-                      when (plusp us) return us))
+                      ;; A single nonzero clock tick is too coarse for short
+                      ;; operations. Calibrate over at least 10 milliseconds.
+                      when (>= (* us rounds) 10000) return us))
          (rounds (max 3 (min 1000000 (ceiling 150000 (max pilot 0.1d0)))))
          (samples (make-array 5)))
     (dotimes (i 5)

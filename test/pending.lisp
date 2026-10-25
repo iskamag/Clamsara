@@ -72,6 +72,24 @@
       (check present) (check (= reference b)))
     (check (every #'null (slot-value storage 'clamsara::values)))))
 
+(defun pending-stack-adjustable-backing ()
+  ;; Direct provider construction has always accepted a rank-one backing;
+  ;; optimizing its array operations must not require a simple vector.
+  (let* ((backing (make-array 2 :adjustable t :initial-element nil))
+         (storage (make-instance 'pending-stack :values backing)))
+    (check (= (pending-capacity storage) 2))
+    (push-pending storage 17 16)
+    (push-pending storage 33 32)
+    (multiple-value-bind (reference present) (pop-pending storage)
+      (check present) (check (= reference 33)))
+    (multiple-value-bind (reference present) (pop-pending storage)
+      (check present) (check (= reference 17)))
+    (check (not (nth-value 1 (pop-pending storage))))
+    (check (every #'null backing))
+    (push-pending storage 49 48)
+    (reset-pending storage)
+    (check (every #'null backing))))
+
 (defun pending-generation-coverage (format)
   (multiple-value-bind (domain model eden survivor spare mature) (generation-fixture format)
     (let* ((storage (make-pool-pending mature)) (cards (make-object-cards mature)))
@@ -103,5 +121,6 @@
     (dolist (seed '(1 7 19 101 4099 65537)) (graph-oracle seed :sweep #'make-pool-pending))
     (pending-failure-custody)
     (pending-stack-reset-discards)
+    (pending-stack-adjustable-backing)
     (format t "~&Clamsara pending providers: ~D checks passed.~%" *checks*)
     t))

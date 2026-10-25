@@ -434,13 +434,61 @@
                 (check (= (- (memory-copy-count model) copies) (+ eden-live survivor-live))))
               (setf live expected))))))))
 
+(defun check-layered-major (format domain model mature family scans-per-object)
+  ;; Ascending inventory meets backwards edges: deferring a full frontier
+  ;; until the end of a recovery pass used to require another pass per layer
+  ;; with capacity one. Both major families exercise the shared recovery walk.
+  (let* ((width 128) (count (* width 8)) (objects (make-array count)))
+    (dotimes (id count)
+      (setf (aref objects id) (allocate-two format mature nil nil))
+      (check (aref objects id)))
+    (labels ((edge (id field)
+               (if (< id width) (- (1+ (+ (* id 2) field)))
+                   (aref objects (+ (* (1- (floor id width)) width)
+                                    (mod (+ id field) width))))))
+      (dotimes (id count)
+        (dotimes (field 2)
+          (setf (reference-field model (aref objects id) field) (edge id field))))
+      ;; An unrooted allocation must disappear as the entire layered graph
+      ;; remains reachable. Both fixtures keep mature survivors in place.
+      (check (allocate-two format mature -901 -902))
+      (let* ((roots (make-vector-roots domain (subseq objects (- count width))))
+             (before (memory-scan-count model)))
+        (run-major-protected family roots)
+        ;; Reusing the frontier during recovery closes this graph within two
+        ;; scans per live object, plus a repair scan when the family needs it.
+        ;; This is an operation-count regression, independent of host timing.
+        (check (<= (- (memory-scan-count model) before) (* scans-per-object count)))
+        (check (= (allocated-count mature) count))
+        (dotimes (index width)
+          (check (= (aref (root-values roots) index) (aref objects (+ (- count width) index)))))
+        (dotimes (id count)
+          (dotimes (field 2)
+            (check (= (reference-field model (aref objects id) field) (edge id field)))))
+        (fill (root-values roots) nil)
+        (run-major-protected family roots)
+        (check (zerop (allocated-count mature)))))))
+
+(defun major-layered-frontier (format work)
+  (multiple-value-bind (domain model eden survivor spare mature)
+      (generation-fixture format :mature-cells 1025
+        :memory-maker (lambda (format domain bytes)
+                        (declare (ignore bytes))
+                        (generation-memory format domain (+ 1024 (* 1025 64)))))
+    (let ((cards (make-object-cards mature)))
+      (bind-object-cards model cards)
+      (check-layered-major format domain model mature
+        (make-full-copying-generation eden survivor spare mature cards
+                                      :marking-work (make-pending-stack work)) 3))))
+
 (defun run-major ()
   (let ((*checks* 0))
     (dolist (format '(:headered :pair))
       (major-cross-generation format)
       (major-exact-route-bound format)
       (major-exact-route-bound format #'run-protected)
-      (generation-escalation format))
+      (generation-escalation format)
+      (dolist (work '(1 64)) (major-layered-frontier format work)))
     (major-cross-generation :headered
                             (lambda (format domain bytes)
                               (declare (ignore format))

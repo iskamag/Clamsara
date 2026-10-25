@@ -40,7 +40,8 @@ must remain protected. Native hosts own their noninterruptible release."))
 
 (defgeneric allocation-quantum (model)
   (:documentation "Uniform power-of-two alignment and extent quantum.
-This dense allocation protocol does not insert unformatted padding objects."))
+Dense bump allocation does not insert unformatted padding objects. Other
+allocators own their start geometry and explicit allocation inventory."))
 (defgeneric model-covers-extent-p (model base limit)
   (:documentation "Cold proof of readable/writable physical backing for the
 entire interval. A protection domain is one physical address namespace."))
@@ -138,7 +139,9 @@ no collection or allocation may intervene before initialization is complete.
 A bump allocator succeeds exactly at its cursor when a valid request fits its
 remaining bytes, advancing by BYTES. A pool with a free head accepts every
 valid request into that one cell. Subtypes must preserve these capacity laws;
-hidden count quotas or other OOM policies need a different allocator contract."))
+hidden count quotas or other OOM policies need a different allocator contract.
+An Immix allocator bump-allocates within a free line run, otherwise leases a
+fitting block-bounded run. It never silently rounds requests or spans blocks."))
 (defgeneric next-allocated (allocator cursor)
   (:documentation "Enumerate the allocator's current allocations, returning
 reference,next-cursor,present-p. Start at its base; removing the current object

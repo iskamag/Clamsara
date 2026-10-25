@@ -4,6 +4,8 @@ This branch contains the engine rewrite: direct Cheney copying and nonmoving
 mark/sweep, region-age nursery minors with full collection when promotion
 capacity requires it, and sticky
 generations that retain survivors in place, authored as CLOS components.
+GenImmix now composes a copying nursery with block/line mature allocation,
+exact promotion planning, and opportunistic mature evacuation.
 The current contracts and remaining
 requirements are in [the paper source](paper-rewrite/clamsara-rewrite.tex).
 The required broader families are Claimore, GenImmix, Iso and G1; their
@@ -36,4 +38,5 @@ Pool work defaults to compact gray storage. Full generation marking uses a
 bounded queue with explicit rescan on saturation. The optional
 `clamsara/storage-audit` system measures retained data on SBCL;
 `tools/engine-storage.lisp` reports auxiliary storage and reserve separately.
+`tools/genimmix-bench.lisp` measures GenImmix storage and warmed hosted majors.
 A heap-backed pending stack is not machine-stack allocation.

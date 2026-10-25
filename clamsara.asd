@@ -12,13 +12,16 @@
                (:file "engine/cheney")
                (:file "engine/index-set")
                (:file "engine/pending")
+               (:file "engine/tracing-work")
                (:file "engine/pool-pending")
                (:file "engine/generation-pending")
                (:file "engine/mark-sweep")
                (:file "engine/remembered")
                (:file "engine/generations")
                (:file "engine/generation-major")
-               (:file "engine/sticky"))
+               (:file "engine/sticky")
+               (:file "engine/immix")
+               (:file "engine/genimmix"))
   :in-order-to ((asdf:test-op (asdf:test-op #:clamsara/tests))))
 
 (asdf:defsystem #:clamsara/word-memory
@@ -62,7 +65,7 @@
   :serial t
   :components ((:file "test/engine") (:file "test/generations") (:file "test/generation-major")
                (:file "test/sticky") (:file "test/pending") (:file "test/generation-pending")
-               (:file "test/requests") (:file "test/remembered"))
+               (:file "test/requests") (:file "test/remembered") (:file "test/genimmix"))
   :perform (asdf:test-op (op system)
              (declare (ignore op system))
              (uiop:symbol-call '#:clamsara.engine-tests '#:run)
@@ -72,7 +75,8 @@
              (uiop:symbol-call '#:clamsara.engine-tests '#:run-pending)
              (uiop:symbol-call '#:clamsara.engine-tests '#:run-generation-pending)
              (uiop:symbol-call '#:clamsara.engine-tests '#:run-requests)
-             (uiop:symbol-call '#:clamsara.engine-tests '#:run-remembered)))
+             (uiop:symbol-call '#:clamsara.engine-tests '#:run-remembered)
+             (uiop:symbol-call '#:clamsara.engine-tests '#:run-genimmix)))
 
 (asdf:defsystem #:clamsara/storage-audit
   :description "Cold physical-size accounting; SBCL adapter, no runtime dependency"

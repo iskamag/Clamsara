@@ -1,0 +1,230 @@
+(in-package #:clamsara)
+
+;;; An Immix inventory is a start bitmap, not one host object per allocation.
+;;; Extents may cross lines but never blocks. Whole free line runs are leased
+;;; to a bump cursor; unused suffixes return at the next protected sweep.
+(defclass immix-allocator (allocator)
+  ((grain :initarg :grain :reader immix-grain)
+   (line-size :initarg :line-size :reader immix-line-size)
+   (block-size :initarg :block-size :reader immix-block-size)
+   (starts :initarg :starts) (lines :initarg :lines) (live-lines :initarg :live-lines)
+   (candidates :initarg :candidates)
+   (cursor :initform 0) (end :initform 0)))
+
+(defun make-immix-allocator (model base limit &key (grain (max 16 (allocation-quantum model)))
+                                                 (line-size 256) (block-size 32768) requests)
+  (validate-extent model base limit)
+  (unless (and (power-of-two-p grain) (power-of-two-p line-size) (power-of-two-p block-size)
+               (<= (allocation-quantum model) grain line-size block-size)
+               (zerop (mod base block-size)) (zerop (mod (- limit base) block-size)))
+    (error "Invalid Immix grain, line, or block geometry"))
+  (let ((language (or requests (make-quantized-requests grain grain block-size))))
+    (unless (and (eq t (requests-aligned-p language grain))
+                 (<= (request-maximum language) block-size))
+      (error "Immix requests must preserve start grain and fit one block"))
+    (flet ((bits (n) (make-array n :element-type 'bit :initial-element 0)))
+      (admit-allocator
+       (make-instance 'immix-allocator :model model :base base :limit limit :requests language
+                      :grain grain :line-size line-size :block-size block-size
+                      :starts (bits (/ (- limit base) grain))
+                      :lines (bits (/ (- limit base) line-size))
+                      :live-lines (bits (/ (- limit base) line-size))
+                      :candidates (bits (/ (- limit base) block-size)))))))
+
+(defmethod allocation-capacity ((allocator immix-allocator))
+  (length (slot-value allocator 'starts)))
+
+(defun immix-start-index (allocator address)
+  (/ (- address (allocator-base allocator)) (immix-grain allocator)))
+(defun immix-block-index (allocator address)
+  (floor (- address (allocator-base allocator)) (immix-block-size allocator)))
+(defun immix-current-start-p (allocator address)
+  (and (<= (allocator-base allocator) address) (< address (allocator-limit allocator))
+       (zerop (mod (- address (allocator-base allocator)) (immix-grain allocator)))
+       (= 1 (sbit (slot-value allocator 'starts) (immix-start-index allocator address)))))
+
+(defun immix-hole (allocator lines bytes candidates)
+  ;; Read-only search: failure changes neither inventory nor allocation cursor.
+  (let* ((size (immix-line-size allocator))
+         (per-block (/ (immix-block-size allocator) size)))
+    (dotimes (block (/ (length lines) per-block) (values nil nil))
+      (when (or (null candidates) (zerop (sbit candidates block)))
+        (let ((end (* (1+ block) per-block)) (line (* block per-block)))
+          (loop while (< line end) do
+            (if (= 1 (sbit lines line)) (incf line)
+                (let ((start line))
+                  (loop while (and (< line end) (zerop (sbit lines line))) do (incf line))
+                  (when (>= (* (- line start) size) bytes)
+                    (return-from immix-hole (values start line)))))))))))
+
+(defmethod reserve ((allocator immix-allocator) bytes &optional owner)
+  (require-access (allocator-domain allocator) owner)
+  (unless (eq t (allocation-request-valid-p allocator bytes)) (error "Invalid Immix extent"))
+  (when (> bytes (- (slot-value allocator 'end) (slot-value allocator 'cursor)))
+    (multiple-value-bind (start end) (immix-hole allocator (slot-value allocator 'lines) bytes (slot-value allocator 'candidates))
+      (unless start (return-from reserve (values nil nil)))
+      (loop for line from start below end do (setf (sbit (slot-value allocator 'lines) line) 1))
+      (setf (slot-value allocator 'cursor) (+ (allocator-base allocator) (* start (immix-line-size allocator)))
+            (slot-value allocator 'end) (+ (allocator-base allocator) (* end (immix-line-size allocator))))))
+  (let ((address (slot-value allocator 'cursor)))
+    (setf (sbit (slot-value allocator 'starts) (immix-start-index allocator address)) 1)
+    (incf (slot-value allocator 'cursor) bytes)
+    (incf (slot-value allocator 'count))
+    (values address t)))
+
+(defmethod next-allocated ((allocator immix-allocator) cursor)
+  (let ((index (position 1 (slot-value allocator 'starts)
+                         :start (ceiling (- cursor (allocator-base allocator)) (immix-grain allocator)))))
+    (if index
+        (let ((address (+ (allocator-base allocator) (* index (immix-grain allocator)))))
+          (values (reference-at (allocator-model allocator) address) (+ address (immix-grain allocator)) t))
+        (values nil (allocator-limit allocator) nil))))
+
+(defmethod make-bit-marks ((allocator immix-allocator))
+  (make-instance 'bit-marks :base (allocator-base allocator) :stride (immix-grain allocator)
+                 :bits (make-array (allocation-capacity allocator) :element-type 'bit :initial-element 0)))
+(defmethod marks-cover-p ((marks bit-marks) (allocator immix-allocator))
+  (and (= (slot-value marks 'base) (allocator-base allocator))
+       (= (slot-value marks 'stride) (immix-grain allocator))
+       (= (length (slot-value marks 'bits)) (allocation-capacity allocator))))
+
+(defgeneric moving-marks-cover-p (marks allocator)
+  (:documentation "Cold exact-T proof for optional movement in ALLOCATOR.
+Besides ordinary coverage, marks must remain queryable at forwarded source
+starts and those sources must remain unmarked after INSTALL-FORWARDING.
+Copied destinations must support clearing/marking through this same provider.
+Address coverage alone is insufficient for representation-owned header bits."))
+(defmethod moving-marks-cover-p ((marks mark-storage) (allocator allocator)) nil)
+(defmethod moving-marks-cover-p ((marks bit-marks) (allocator immix-allocator))
+  (marks-cover-p marks allocator))
+
+(defun immix-mark-live-lines (allocator marks)
+  "Build the prospective live line map without reclaiming or modifying payload."
+  (let ((lines (slot-value allocator 'live-lines)) (model (allocator-model allocator))
+        (base (allocator-base allocator)) (size (immix-line-size allocator))
+        (cursor (allocator-base allocator)))
+    (fill lines 0)
+    (loop
+      (multiple-value-bind (reference next present) (next-allocated allocator cursor)
+        (unless present (return lines))
+        (setf cursor next)
+        (let ((address (reference-address model reference)))
+          (when (marked-p marks address)
+            (let ((end (+ address (object-span model reference))))
+              (loop for line from (floor (- address base) size) below (ceiling (- end base) size)
+                    do (setf (sbit lines line) 1)))))))))
+
+(defun immix-promotion-fits-p (allocator source source-marks owner &optional retained-marks)
+  "Exact protected dry run of marked SOURCE allocations in inventory order.
+With RETAINED-MARKS, plan after reclaiming unmarked mature allocations;
+otherwise include the current bump suffix and free lines. Execution must
+perform the same reclamation (if requested), then promote this population
+in this inventory order before optional allocation.
+Only allocator-owned scratch changes. No payload, roots or inventory change."
+  (require-protection (allocator-domain allocator) owner)
+  (unless (and (not (eq allocator source))
+               (eq (allocator-model allocator) (allocator-model source))
+               (marks-cover-p source-marks source)
+               (or (null retained-marks) (marks-cover-p retained-marks allocator)))
+    (error "Promotion planning requires one protected model and covered source/retained marks"))
+  (let* ((lines (if retained-marks (immix-mark-live-lines allocator retained-marks)
+                    (replace (slot-value allocator 'live-lines) (slot-value allocator 'lines))))
+         (cursor (allocator-base source)) (model (allocator-model source))
+         (remaining (if retained-marks 0 (- (slot-value allocator 'end) (slot-value allocator 'cursor)))))
+    (loop
+      (multiple-value-bind (reference next present) (next-allocated source cursor)
+        (unless present (return t))
+        (setf cursor next)
+        (when (marked-p source-marks (reference-address model reference))
+          (let ((bytes (object-span model reference)))
+            (unless (eq t (allocation-request-valid-p allocator bytes))
+              (return-from immix-promotion-fits-p nil))
+            (when (> bytes remaining)
+              (multiple-value-bind (start end) (immix-hole allocator lines bytes (unless retained-marks (slot-value allocator 'candidates)))
+                (unless start (return-from immix-promotion-fits-p nil))
+                (loop for line from start below end do (setf (sbit lines line) 1))
+                (setf remaining (* (- end start) (immix-line-size allocator)))))
+            (decf remaining bytes)))))))
+
+(defun seal-immix (allocator)
+  (setf (slot-value allocator 'cursor) 0 (slot-value allocator 'end) 0))
+
+(defmethod reclaim-unmarked ((allocator immix-allocator) marks owner)
+  (require-protection (allocator-domain allocator) owner)
+  (let ((live-lines (immix-mark-live-lines allocator marks))
+        (starts (slot-value allocator 'starts)) (base (allocator-base allocator))
+        (grain (immix-grain allocator)) (count 0))
+    ;; Forwarded sources are unmarked, so their overwritten span is never read.
+    (dotimes (index (length starts))
+      (when (= 1 (sbit starts index))
+        (if (marked-p marks (+ base (* index grain))) (incf count)
+            (setf (sbit starts index) 0))))
+    ;; Representation-owned side data need only retire before these lines are
+    ;; reused. Garbage sharing a live line is not offered for allocation.
+    (let ((line 0) (size (immix-line-size allocator)))
+      (loop while (< line (length live-lines)) do
+        (if (= 1 (sbit live-lines line)) (incf line)
+            (let ((start line))
+              (loop while (and (< line (length live-lines)) (zerop (sbit live-lines line))) do (incf line))
+              (retire-region (allocator-model allocator) (+ base (* start size)) (+ base (* line size)))))))
+    (replace (slot-value allocator 'lines) live-lines)
+    (fill (slot-value allocator 'candidates) 0)
+    (setf (slot-value allocator 'count) count)
+    (seal-immix allocator)))
+
+(defgeneric select-evacuation-candidates (allocator owner)
+  (:documentation "Protected preparation of optional evacuation. Preserve current
+objects and exclude candidate blocks from subsequent destination reservations.
+Batch reclamation resets candidates. Policy may select none."))
+(defgeneric evacuation-candidate-p (allocator address)
+  (:documentation "Whether a current object is in a selected evacuation source."))
+(defmethod evacuation-candidate-p ((allocator immix-allocator) address)
+  (= 1 (sbit (slot-value allocator 'candidates) (immix-block-index allocator address))))
+(defmethod select-evacuation-candidates ((allocator immix-allocator) owner)
+  ;; A deliberately simple, replaceable policy: evacuate partially occupied
+  ;; blocks with at most half their lines used. No dedicated reserve is held.
+  (require-protection (allocator-domain allocator) owner)
+  (seal-immix allocator)
+  (let* ((lines (slot-value allocator 'lines)) (candidates (slot-value allocator 'candidates))
+         (per-block (/ (immix-block-size allocator) (immix-line-size allocator))))
+    (dotimes (block (length candidates))
+      (let ((used (count 1 lines :start (* block per-block) :end (* (1+ block) per-block))))
+        (setf (sbit candidates block) (if (<= 1 used (floor per-block 2)) 1 0))))))
+
+(defgeneric evacuation-permitted-p (model reference)
+  (:documentation "Protected mature-object mobility predicate; NIL pins in place.
+Nursery allocations of GenImmix must be movable until their first promotion."))
+(defmethod evacuation-permitted-p ((model object-model) reference)
+  (declare (ignore reference)) t)
+
+;;; Block dirtiness is a coarse barrier, deliberately not exact-object cards.
+;;; One epoch suffices when a successful minor retires the entire nursery.
+(defclass immix-block-barrier (dirty-object-barrier)
+  ((dirty :initarg :dirty)))
+(defun make-immix-block-barrier (allocator)
+  (make-instance 'immix-block-barrier :allocator allocator
+                 :dirty (make-array (/ (- (allocator-limit allocator) (allocator-base allocator))
+                                       (immix-block-size allocator)) :element-type 'bit :initial-element 0)))
+(defmethod barrier-covers-p ((barrier immix-block-barrier) (allocator immix-allocator))
+  (and (eq (barrier-allocator barrier) allocator)
+       (= (length (slot-value barrier 'dirty)) (length (slot-value allocator 'candidates)))))
+(defmethod initialize-write-barrier ((barrier immix-block-barrier))
+  ;; Covers stores performed before installation, including partially live blocks.
+  (fill (slot-value barrier 'dirty) 1))
+(defmethod remember-store ((barrier immix-block-barrier) address)
+  (let ((allocator (barrier-allocator barrier)))
+    (when (<= (allocator-base allocator) address (1- (allocator-limit allocator)))
+      (setf (sbit (slot-value barrier 'dirty) (immix-block-index allocator address)) 1))))
+(defmethod clear-dirty-objects ((barrier immix-block-barrier)) (fill (slot-value barrier 'dirty) 0))
+(defmethod map-dirty-objects ((barrier immix-block-barrier) visitor)
+  "Scan current objects in dirty blocks. Never decode a stale start or interior."
+  (let* ((allocator (barrier-allocator barrier)) (model (allocator-model allocator))
+         (dirty (slot-value barrier 'dirty)) (size (immix-block-size allocator)))
+    (dotimes (block (length dirty))
+      (when (= 1 (sbit dirty block))
+        (let* ((cursor (+ (allocator-base allocator) (* block size))) (end (+ cursor size)))
+          (loop
+            (multiple-value-bind (reference next present) (next-allocated allocator cursor)
+              (unless (and present (< (reference-address model reference) end)) (return))
+              (setf cursor next)
+              (scan-object visitor reference))))))))

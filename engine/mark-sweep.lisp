@@ -59,6 +59,15 @@ formatting, including the free/uninitialized representation."))
 (defmethod birth-marks-cover-p ((storage bit-marks) (allocator pool-allocator))
   (marks-cover-p storage allocator))
 
+(defun rescan-marked-region (marking allocator marks)
+  (let ((cursor (allocator-base allocator)) (model (allocator-model allocator)))
+    (loop
+      (multiple-value-bind (reference next present) (next-allocated allocator cursor)
+        (unless present (return))
+        (setf cursor next)
+        (when (marked-p marks (reference-address model reference))
+          (scan-object marking reference))))))
+
 (defclass mark-sweep (precise-collector)
   ((allocator :initarg :allocator :reader sweep-allocator)
    (marks :initarg :marks :reader mark-storage-of)
@@ -114,7 +123,10 @@ formatting, including the free/uninitialized representation."))
 (defmethod next-pending-object ((collector mark-sweep))
   (pop-pending (pending-storage-of collector)))
 
-(defun release-unmarked (allocator marks owner)
+(defgeneric reclaim-unmarked (allocator marks owner)
+  (:documentation "Reclaim the unmarked population after tracing closes.
+Providers may sweep individual objects or reclaim lines in one batch."))
+(defmethod reclaim-unmarked ((allocator allocator) marks owner)
   (let* ((model (allocator-model allocator))
          (cursor (allocator-base allocator)))
     (loop
@@ -126,4 +138,4 @@ formatting, including the free/uninitialized representation."))
           (unless (marked-p marks address) (release-object allocator reference owner)))))))
 
 (defmethod finish-collection ((collector mark-sweep))
-  (release-unmarked (sweep-allocator collector) (mark-storage-of collector) collector))
+  (reclaim-unmarked (sweep-allocator collector) (mark-storage-of collector) collector))

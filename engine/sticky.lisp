@@ -86,5 +86,5 @@
     ;; The full proof ignores dirty/birth sources, including old garbage.
     (map-root-references roots family)
     (drain-pending family)
-    (release-unmarked (sweep-allocator family) (mark-storage-of family) family)
+    (reclaim-unmarked (sweep-allocator family) (mark-storage-of family) family)
     (clear-remembered cards :active)))

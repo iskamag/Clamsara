@@ -48,5 +48,16 @@
    #:full-copying-generation #:make-full-copying-generation
    #:generation-major-old-live #:generation-major-survivor-live
    #:sticky-pool-allocator #:sticky-mark-sweep #:make-sticky-mark-sweep #:sticky-cards
+   ;; Shared bounded tracing and coarse write barriers.
+   #:bounded-marking #:enqueue-marked #:reset-marking-work #:finish-marking-work
+   #:rescan-marked-objects #:write-barrier #:barrier-allocator #:barrier-covers-p
+   #:initialize-write-barrier #:bind-write-barrier
+   #:dirty-object-barrier #:map-dirty-objects #:clear-dirty-objects
+   ;; Block/line storage and direct-promotion GenImmix.
+   #:immix-allocator #:make-immix-allocator #:immix-grain #:immix-line-size #:immix-block-size
+   #:moving-marks-cover-p #:immix-current-start-p #:immix-promotion-fits-p #:reclaim-unmarked
+   #:immix-block-barrier #:make-immix-block-barrier
+   #:select-evacuation-candidates #:evacuation-candidate-p #:evacuation-permitted-p
+   #:genimmix #:make-genimmix #:genimmix-nursery #:genimmix-mature
    ;; Hosted roots. A native host supplies its own root enumerator.
    #:vector-roots #:make-vector-roots #:root-values))

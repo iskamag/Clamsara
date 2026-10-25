@@ -1,0 +1,190 @@
+(in-package #:clamsara)
+
+;;; A copying nursery with direct promotion into mark-region mature storage.
+;;; Unlike region-age copying-generation, there is no survivor semispace or
+;;; cell-count promotion contract. The allocator proves free RUN capacity.
+(defclass genimmix (precise-collector bounded-marking)
+  ((nursery :initarg :nursery :reader genimmix-nursery)
+   (mature :initarg :mature :reader genimmix-mature)
+   (barrier :initarg :barrier)
+   (mature-marks :initarg :mature-marks) (nursery-marks :initarg :nursery-marks)
+   (defragment :initarg :defragment)
+   (mode :initform :mark)))
+
+(defun make-genimmix (nursery mature barrier &key (work (make-pending-stack 64))
+                                               (mature-marks (make-bit-marks mature))
+                                               (nursery-marks (make-bit-marks nursery))
+                                               (defragment t))
+  (let ((family (make-instance 'genimmix :domain (allocator-domain nursery)
+                               :model (allocator-model nursery) :nursery nursery :mature mature
+                               :barrier barrier :work work :mature-marks mature-marks
+                               :nursery-marks nursery-marks :defragment defragment)))
+    (validate-binding family)
+    family))
+
+(defmethod validate-binding :after ((family genimmix))
+  (let* ((nursery (genimmix-nursery family)) (mature (genimmix-mature family))
+         (model (collector-model family)) (domain (collector-domain family))
+         (barrier (slot-value family 'barrier)) (work (slot-value family 'work))
+         (young-marks (slot-value family 'nursery-marks)) (old-marks (slot-value family 'mature-marks)))
+    (unless (and (typep nursery 'bounded-bump-allocator) (typep mature 'immix-allocator)
+                 (typep model 'remembering-model) (eq model (allocator-model mature))
+                 (member nursery (slot-value domain 'allocators))
+                 (member mature (slot-value domain 'allocators))
+                 (eq t (allocation-route-covers-p nursery mature))
+                 (typep barrier 'dirty-object-barrier)
+                 (eq t (barrier-covers-p barrier mature))
+                 (eq barrier (slot-value model 'cards))
+                 (or (null (slot-value barrier 'collector)) (eq family (slot-value barrier 'collector)))
+                 (typep work 'pending-storage) (plusp (pending-capacity work))
+                 (eq t (pending-covers-p work nursery)) (eq t (pending-covers-p work mature))
+                 (or (null (slot-value work 'domain)) (eq domain (slot-value work 'domain)))
+                 (marks-cover-p young-marks nursery) (marks-cover-p old-marks mature)
+                 (or (not (slot-value family 'defragment))
+                     (eq t (moving-marks-cover-p old-marks mature)))
+                 (or (null (slot-value young-marks 'domain)) (eq domain (slot-value young-marks 'domain)))
+                 (or (null (slot-value old-marks 'domain)) (eq domain (slot-value old-marks 'domain))))
+      (error "Incompatible GenImmix nursery, mature storage, barrier, or tracing providers"))
+    ;; No partial ownership publication if a component refuses admission.
+    (dolist (component (list nursery mature young-marks old-marks))
+      (check-collection-user component family t))
+    (dolist (component (list nursery mature young-marks old-marks))
+      (bind-collection-user component family t))
+    (setf (slot-value barrier 'collector) family
+          (slot-value work 'domain) domain
+          (slot-value young-marks 'domain) domain (slot-value old-marks 'domain) domain)))
+
+(defun genimmix-mark (family value address marks)
+  (when (first-mark-p marks address) (enqueue-marked family value address))
+  value)
+
+(defun promote-immix-object (family value)
+  (let* ((model (collector-model family)) (bytes (object-span model value)))
+    (unless (evacuation-permitted-p model value) (error "Pinned nursery object cannot promote"))
+    (multiple-value-bind (address present) (reserve (genimmix-mature family) bytes family)
+      (unless present (error "Admitted GenImmix promotion exhausted"))
+      (copy-object model value address)
+      (install-forwarding model value address)
+      (rebuild-reference model value address))))
+
+(defun trace-immix-mature (family value address)
+  (let* ((model (collector-model family)) (mature (genimmix-mature family))
+         (marks (slot-value family 'mature-marks)))
+    (unless (immix-current-start-p mature address) (error "Reference is not a current Immix start"))
+    (multiple-value-bind (forward forwarded) (forwarded-address model value)
+      (when forwarded (return-from trace-immix-mature (rebuild-reference model value forward))))
+    (unless (marked-p marks address)
+      (when (and (evacuation-candidate-p mature address)
+                 (evacuation-permitted-p model value))
+        (multiple-value-bind (target present) (reserve mature (object-span model value) family)
+          ;; Opportunistic failure retains the source. It never invalidates
+          ;; the whole collection and never consumes promotion capacity.
+          (when present
+            (copy-object model value target)
+            (install-forwarding model value target)
+            (setf value (rebuild-reference model value target) address target))))
+      (genimmix-mark family value address marks))
+    value))
+
+(defmethod trace-reference ((family genimmix) value)
+  (let ((model (collector-model family)) (nursery (genimmix-nursery family))
+        (mature (genimmix-mature family)) (mode (slot-value family 'mode)))
+    (multiple-value-bind (address pointer) (reference-address model value)
+      (unless pointer (return-from trace-reference value))
+      (cond
+        ((in-used-buffer-p nursery address)
+         (ecase mode
+           ((:mark :minor-mark)
+            (let ((marks (slot-value family 'nursery-marks)))
+              (unless (marked-p marks address)
+                (unless (evacuation-permitted-p model value) (error "Pinned nursery object cannot promote"))
+                (genimmix-mark family value address marks)))
+            value)
+           ((:minor :major)
+            (multiple-value-bind (target forwarded) (forwarded-address model value)
+              (let ((new (if forwarded (rebuild-reference model value target)
+                             (error "Repair reached an unproved nursery object"))))
+                (if (eq mode :major)
+                    (trace-immix-mature family new (reference-address model new))
+                    (genimmix-mark family new (reference-address model new)
+                                   (slot-value family 'mature-marks))))))))
+        ((<= (allocator-base mature) address (1- (allocator-limit mature)))
+         (ecase mode
+           (:mark
+            (unless (immix-current-start-p mature address) (error "Reference is not a current Immix start"))
+            (genimmix-mark family value address (slot-value family 'mature-marks)))
+           ((:minor :minor-mark) value)
+           (:major (trace-immix-mature family value address))))
+        (t value)))))
+
+(defmethod rescan-marked-objects ((family genimmix))
+  ;; Only retained destinations carry marks during copying. Forwarded source
+  ;; payload is never scanned as an ordinary object, even after queue overflow.
+  (when (member (slot-value family 'mode) '(:mark :minor-mark))
+    (rescan-marked-region family (genimmix-nursery family) (slot-value family 'nursery-marks)))
+  (unless (eq (slot-value family 'mode) :minor-mark)
+    (rescan-marked-region family (genimmix-mature family) (slot-value family 'mature-marks))))
+
+(defun finish-genimmix (family)
+  ;; Every nursery survivor is now mature; no old-to-young edge remains.
+  (reset-bump (genimmix-nursery family) family)
+  (clear-dirty-objects (slot-value family 'barrier)))
+
+(defmethod collect-body ((family genimmix) roots)
+  ;; Read-only young closure uses old dirty objects as incoming roots. Exact
+  ;; placement follows inventory order, independently of graph/worklist order.
+  (setf (slot-value family 'mode) :minor-mark)
+  (clear-marks (slot-value family 'nursery-marks))
+  (reset-marking-work family)
+  (map-root-references roots family)
+  (map-dirty-objects (slot-value family 'barrier) family)
+  (finish-marking-work family)
+  (if (not (immix-promotion-fits-p (genimmix-mature family) (genimmix-nursery family)
+                                  (slot-value family 'nursery-marks) family))
+      (collect-major-body family roots)
+      (progn
+        (promote-marked-nursery family)
+        (setf (slot-value family 'mode) :minor)
+        (clear-marks (slot-value family 'mature-marks))
+        (reset-marking-work family)
+        (map-root-references roots family)
+        (map-dirty-objects (slot-value family 'barrier) family)
+        (finish-marking-work family)
+        (finish-genimmix family))))
+
+(defun promote-marked-nursery (family)
+  (let* ((nursery (genimmix-nursery family)) (model (collector-model family))
+         (marks (slot-value family 'nursery-marks)) (cursor (allocator-base nursery)))
+    (loop
+      ;; Capture NEXT before forwarding destroys a headered source's extent.
+      (multiple-value-bind (reference next present) (next-allocated nursery cursor)
+        (unless present (return))
+        (setf cursor next)
+        (when (marked-p marks (reference-address model reference))
+          (promote-immix-object family reference))))))
+
+(defmethod collect-major-body ((family genimmix) roots)
+  (let* ((mature (genimmix-mature family)) (marks (slot-value family 'mature-marks)))
+    ;; Read-only closure proves live nursery demand and the actual free line
+    ;; runs after reclamation. Dirty mature garbage is not a major root.
+    (setf (slot-value family 'mode) :mark)
+    (clear-marks marks)
+    (clear-marks (slot-value family 'nursery-marks))
+    (reset-marking-work family)
+    (map-root-references roots family)
+    (finish-marking-work family)
+    (unless (immix-promotion-fits-p mature (genimmix-nursery family)
+                                    (slot-value family 'nursery-marks) family marks)
+      (error "Live GenImmix promotion does not fit the available line runs"))
+    (reclaim-unmarked mature marks family)
+    ;; Mandatory promotion completes before optional evacuation can consume a
+    ;; destination. No fixed reserve or second nursery semispace is required.
+    (promote-marked-nursery family)
+    (when (slot-value family 'defragment) (select-evacuation-candidates mature family))
+    (clear-marks marks)
+    (reset-marking-work family)
+    (setf (slot-value family 'mode) :major)
+    (map-root-references roots family)
+    (finish-marking-work family)
+    (reclaim-unmarked mature marks family)
+    (finish-genimmix family)))

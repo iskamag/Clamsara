@@ -2,13 +2,12 @@
 
 ;;; Full marking is a borrowed visitor, not another lifecycle collector. It
 ;;; never changes references or cards. The same held family owns all phases.
-(defclass generation-marking ()
+(defclass generation-marking (bounded-marking)
   ((family :initarg :family)
    (eden-marks :initarg :eden-marks)
    (survivor-a :initarg :survivor-a) (survivor-a-marks :initarg :survivor-a-marks)
    (survivor-b :initarg :survivor-b) (survivor-b-marks :initarg :survivor-b-marks)
    (mature-marks :initarg :mature-marks)
-   (work :initarg :work) (queued :initform 0) (rescan :initform nil)
    (old-live :initform 0) (survivor-live :initform 0)))
 
 (defclass full-copying-generation (copying-generation)
@@ -93,21 +92,11 @@
             ;; model-owned header plane). Its identity does not name a route.
             (cond (mature-p (incf (slot-value marking 'old-live)))
                   (survivor-p (incf (slot-value marking 'survivor-live))))
-            (let ((work (slot-value marking 'work)))
-              (if (< (slot-value marking 'queued) (pending-capacity work))
-                  (progn (push-pending work value address)
-                         (incf (slot-value marking 'queued)))
-                  ;; The mark was published. A later protected inventory
-                  ;; pass scans this object even though no queue cell exists.
-                  (setf (slot-value marking 'rescan) t))))))))
+            (enqueue-marked marking value address))))))
   value)
 
 (defmethod visit-reference ((marking generation-marking) owner location)
   (trace-reference marking (load-reference owner location)))
-(defmethod next-pending-object ((marking generation-marking))
-  (multiple-value-bind (reference present) (pop-pending (slot-value marking 'work))
-    (when present (decf (slot-value marking 'queued)))
-    (values reference present)))
 (defmethod scan-object ((marking generation-marking) reference)
   ;; Do not invoke the copying family's scanner: it maintains cards for an
   ;; evacuation destination, which is empty throughout this nonmoving proof.
@@ -124,34 +113,17 @@
     (clear-marks (slot-value marking 'survivor-a-marks))
     (clear-marks (slot-value marking 'survivor-b-marks))
     (clear-marks (slot-value marking 'mature-marks))
-    (reset-pending work)
-    (setf (slot-value marking 'queued) 0 (slot-value marking 'rescan) nil)
+    (reset-marking-work marking)
     (setf (slot-value marking 'old-live) 0 (slot-value marking 'survivor-live) 0)))
 
-(defun rescan-marked-region (marking allocator marks)
-  (let ((cursor (allocator-base allocator)) (model (allocator-model allocator)))
-    (loop
-      (multiple-value-bind (reference next present) (next-allocated allocator cursor)
-        (unless present (return))
-        (setf cursor next)
-        (when (marked-p marks (reference-address model reference))
-          (scan-object marking reference))))))
-
-(defun finish-major-marking (marking)
-  ;; Marks grow monotonically in a finite, protected population. Overflow
-  ;; happens only on a first mark, so each repeat accounts for new discoveries.
-  ;; No object is reclaimed or moved until both queued and deferred work end.
-  (loop
-    (drain-pending marking)
-    (unless (slot-value marking 'rescan) (return))
-    (setf (slot-value marking 'rescan) nil)
-    (let* ((family (slot-value marking 'family)) (survivor (generation-survivor family)))
-      (rescan-marked-region marking (generation-eden family) (slot-value marking 'eden-marks))
-      (rescan-marked-region marking survivor
-                           (if (eq survivor (slot-value marking 'survivor-a))
-                               (slot-value marking 'survivor-a-marks)
-                               (slot-value marking 'survivor-b-marks)))
-      (rescan-marked-region marking (generation-mature family) (slot-value marking 'mature-marks)))))
+(defmethod rescan-marked-objects ((marking generation-marking))
+  (let* ((family (slot-value marking 'family)) (survivor (generation-survivor family)))
+    (rescan-marked-region marking (generation-eden family) (slot-value marking 'eden-marks))
+    (rescan-marked-region marking survivor
+                         (if (eq survivor (slot-value marking 'survivor-a))
+                             (slot-value marking 'survivor-a-marks)
+                             (slot-value marking 'survivor-b-marks)))
+    (rescan-marked-region marking (generation-mature family) (slot-value marking 'mature-marks))))
 
 (defmethod collect-major-body ((family full-copying-generation) roots)
   (let ((marking (slot-value family 'marking)))
@@ -159,11 +131,11 @@
     ;; Dirty old objects are NOT roots of a full collection. Only externally
     ;; rooted reachability may keep an old/young garbage cycle alive.
     (map-root-references roots marking)
-    (finish-major-marking marking)
+    (finish-marking-work marking)
     (unless (>= (- (pool-capacity (generation-mature family)) (slot-value marking 'old-live))
                 (slot-value marking 'survivor-live))
       (error "The live mature and promoting populations exceed mature capacity"))
-    (release-unmarked (generation-mature family) (slot-value marking 'mature-marks) family)
+    (reclaim-unmarked (generation-mature family) (slot-value marking 'mature-marks) family)
     ;; After sweeping, only live old sources can supply incoming roots. The
     ;; exact live-S proof replaces the minor's conservative gross-S bound.
     (prepare-young-evacuation family (slot-value marking 'survivor-live))

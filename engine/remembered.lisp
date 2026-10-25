@@ -1,12 +1,31 @@
 (in-package #:clamsara)
 
-;;; Two epochs of known object starts. Providers own indexing, enumeration,
-;;; and physical storage; families never inspect their backing.
+;;; One write ingress; exact-object epochs and coarse dirty evidence retain
+;;; distinct contracts. Providers own indexing, enumeration and backing.
 (defclass remembering-model (object-model)
   ((cards :initform nil)))
-(defclass remembered-storage ()
-  ((allocator :initarg :allocator :reader remembered-allocator)
+(defclass write-barrier ()
+  ((allocator :initarg :allocator :reader barrier-allocator)
    (collector :initform nil)))
+(defclass remembered-storage (write-barrier)
+  ((allocator :reader remembered-allocator)))
+(defclass dirty-object-barrier (write-barrier) ())
+(defgeneric map-dirty-objects (barrier visitor)
+  (:documentation "Scan current objects covering every store recorded since clear.
+May conservatively scan additional objects or repeat scans, but never decode a
+stale start. Keep evidence until CLEAR-DIRTY-OBJECTS after successful repair."))
+(defgeneric clear-dirty-objects (barrier)
+  (:documentation "Discard evidence after all nursery references have been repaired.
+The caller holds protection and has retired the entire nursery population."))
+(defgeneric barrier-covers-p (barrier allocator)
+  (:documentation "Cold exact-T coverage of every pointer store in ALLOCATOR."))
+(defmethod barrier-covers-p ((barrier write-barrier) (allocator allocator)) nil)
+(defgeneric initialize-write-barrier (barrier)
+  (:documentation "Cold seeding of existing allocations before first installation."))
+(defmethod barrier-covers-p ((barrier remembered-storage) (allocator allocator))
+  (remembered-covers-p barrier allocator))
+(defmethod initialize-write-barrier ((barrier remembered-storage))
+  (seed-current-cards barrier))
 (defgeneric remembered-covers-p (storage allocator)
   (:documentation "Cold exact-T proof of both epochs over ALLOCATOR's current
 starts, including starts created by future reservations. Unknown refuses."))
@@ -25,9 +44,10 @@ Enumeration visits each remaining entry once; no order is promised."))
   (:documentation "Exchange active and incoming; incoming must be empty.
 Afterwards incoming is the frozen entry population and active is empty."))
 (defgeneric remember-store (storage location-address)
-  (:documentation "Before a mutator store, remember its containing allocated
-object in the active epoch if the location belongs to this provider's region.
-The provider owns location-to-start geometry. No store is performed here."))
+  (:documentation "Before a mutator store, record the barrier-specific evidence for this
+location if it belongs to the covered allocator. Exact-object providers own
+location-to-start geometry; coarse providers may dirty a region. No store is
+performed here. Collection consumes the evidence under the provider contract."))
 
 (defun forget-reused-card (storage address)
   (set-remembered storage address 0 :active)
@@ -43,17 +63,21 @@ The provider owns location-to-start geometry. No store is performed here."))
 (defun bind-remembered-user (storage collector)
   (setf (slot-value storage 'collector) collector))
 
-(defun bind-object-cards (model storage)
-  "Install one remembered provider; the historical name also accepts alternatives."
+(defun bind-write-barrier (model barrier)
+  "Install one barrier for this model; seed stores predating installation."
   (require-access (model-domain model) nil)
-  (unless (and (typep model 'remembering-model)
-               (typep storage 'remembered-storage)
-               (eq (allocator-model (remembered-allocator storage)) model)
-               (eq t (remembered-covers-p storage (remembered-allocator storage)))
-               (or (null (slot-value model 'cards)) (eq (slot-value model 'cards) storage)))
-    (error "Remembered storage must cover this model's allocator"))
-  (unless (slot-value model 'cards) (seed-current-cards storage))
-  (setf (slot-value model 'cards) storage))
+  (unless (and (typep model 'remembering-model) (typep barrier 'write-barrier)
+               (eq (allocator-model (barrier-allocator barrier)) model)
+               (eq t (barrier-covers-p barrier (barrier-allocator barrier)))
+               (or (null (slot-value model 'cards)) (eq (slot-value model 'cards) barrier)))
+    (error "Write barrier must cover this model's allocator"))
+  (unless (slot-value model 'cards) (initialize-write-barrier barrier))
+  (setf (slot-value model 'cards) barrier))
+
+(defun bind-object-cards (model storage)
+  "Install exact-object remembered storage through the common write barrier."
+  (unless (typep storage 'remembered-storage) (error "Expected remembered storage"))
+  (bind-write-barrier model storage))
 
 (defun seed-current-cards (storage)
   (let* ((allocator (remembered-allocator storage)) (model (allocator-model allocator))

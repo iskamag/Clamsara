@@ -73,7 +73,7 @@
     (values address t)))
 
 (defmethod next-allocated ((allocator immix-allocator) cursor)
-  (let ((index (position 1 (slot-value allocator 'starts)
+  (let ((index (position 1 (the simple-bit-vector (slot-value allocator 'starts))
                          :start (ceiling (- cursor (allocator-base allocator)) (immix-grain allocator)))))
     (if index
         (let ((address (+ (allocator-base allocator) (* index (immix-grain allocator)))))
@@ -98,21 +98,27 @@ Address coverage alone is insufficient for representation-owned header bits."))
 (defmethod moving-marks-cover-p ((marks bit-marks) (allocator immix-allocator))
   (marks-cover-p marks allocator))
 
-(defun immix-mark-live-lines (allocator marks)
-  "Build the prospective live line map without reclaiming or modifying payload."
-  (let ((lines (slot-value allocator 'live-lines)) (model (allocator-model allocator))
-        (base (allocator-base allocator)) (size (immix-line-size allocator))
-        (cursor (allocator-base allocator)))
+(defun immix-mark-live-lines (allocator marks &optional reclaim)
+  "Build retained lines; optionally remove dead starts in the same inventory walk."
+  (let ((lines (slot-value allocator 'live-lines)) (starts (slot-value allocator 'starts))
+        (model (allocator-model allocator)) (base (allocator-base allocator))
+        (grain (immix-grain allocator)) (size (immix-line-size allocator)) (count 0))
+    (declare (type simple-bit-vector lines starts) (type fixnum base grain size count))
     (fill lines 0)
-    (loop
-      (multiple-value-bind (reference next present) (next-allocated allocator cursor)
-        (unless present (return lines))
-        (setf cursor next)
-        (let ((address (reference-address model reference)))
-          (when (marked-p marks address)
-            (let ((end (+ address (object-span model reference))))
-              (loop for line from (floor (- address base) size) below (ceiling (- end base) size)
-                    do (setf (sbit lines line) 1)))))))))
+    ;; Enumerate the provider's authoritative starts, skipping empty ranges.
+    ;; Never read the overwritten extent of an unmarked forwarded source.
+    (loop for index = (position 1 starts) then (position 1 starts :start (1+ index))
+          while index do
+      (let ((address (+ base (* index grain))))
+        (if (marked-p marks address)
+            (let* ((reference (reference-at model address))
+                   (end (+ address (object-span model reference))))
+              (incf count)
+              (fill lines 1 :start (floor (- address base) size)
+                            :end (ceiling (- end base) size)))
+            (when reclaim (setf (sbit starts index) 0)))))
+    (when reclaim (setf (slot-value allocator 'count) count))
+    lines))
 
 (defun immix-promotion-fits-p (allocator source source-marks owner &optional retained-marks)
   "Exact protected dry run of marked SOURCE allocations in inventory order.
@@ -127,6 +133,8 @@ Only allocator-owned scratch changes. No payload, roots or inventory change."
                (marks-cover-p source-marks source)
                (or (null retained-marks) (marks-cover-p retained-marks allocator)))
     (error "Promotion planning requires one protected model and covered source/retained marks"))
+  ;; An empty source has no placement demand; do not rebuild the mature map.
+  (when (zerop (allocated-count source)) (return-from immix-promotion-fits-p t))
   (let* ((lines (if retained-marks (immix-mark-live-lines allocator retained-marks)
                     (replace (slot-value allocator 'live-lines) (slot-value allocator 'lines))))
          (cursor (allocator-base source)) (model (allocator-model source))
@@ -151,25 +159,18 @@ Only allocator-owned scratch changes. No payload, roots or inventory change."
 
 (defmethod reclaim-unmarked ((allocator immix-allocator) marks owner)
   (require-protection (allocator-domain allocator) owner)
-  (let ((live-lines (immix-mark-live-lines allocator marks))
-        (starts (slot-value allocator 'starts)) (base (allocator-base allocator))
-        (grain (immix-grain allocator)) (count 0))
-    ;; Forwarded sources are unmarked, so their overwritten span is never read.
-    (dotimes (index (length starts))
-      (when (= 1 (sbit starts index))
-        (if (marked-p marks (+ base (* index grain))) (incf count)
-            (setf (sbit starts index) 0))))
+  (let ((live-lines (immix-mark-live-lines allocator marks t))
+        (base (allocator-base allocator)))
+    (declare (type simple-bit-vector live-lines) (type fixnum base))
     ;; Representation-owned side data need only retire before these lines are
     ;; reused. Garbage sharing a live line is not offered for allocation.
-    (let ((line 0) (size (immix-line-size allocator)))
-      (loop while (< line (length live-lines)) do
-        (if (= 1 (sbit live-lines line)) (incf line)
-            (let ((start line))
-              (loop while (and (< line (length live-lines)) (zerop (sbit live-lines line))) do (incf line))
-              (retire-region (allocator-model allocator) (+ base (* start size)) (+ base (* line size)))))))
+    (let ((cursor 0) (size (immix-line-size allocator)))
+      (declare (type fixnum cursor size))
+      (loop for start = (position 0 live-lines :start cursor) while start do
+        (setf cursor (or (position 1 live-lines :start start) (length live-lines)))
+        (retire-region (allocator-model allocator) (+ base (* start size)) (+ base (* cursor size)))))
     (replace (slot-value allocator 'lines) live-lines)
     (fill (slot-value allocator 'candidates) 0)
-    (setf (slot-value allocator 'count) count)
     (seal-immix allocator)))
 
 (defgeneric select-evacuation-candidates (allocator owner)

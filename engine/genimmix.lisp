@@ -154,14 +154,16 @@
 
 (defun promote-marked-nursery (family)
   (let* ((nursery (genimmix-nursery family)) (model (collector-model family))
-         (marks (slot-value family 'nursery-marks)) (cursor (allocator-base nursery)))
+         (marks (slot-value family 'nursery-marks)) (cursor (allocator-base nursery))
+         (promoted 0))
     (loop
       ;; Capture NEXT before forwarding destroys a headered source's extent.
       (multiple-value-bind (reference next present) (next-allocated nursery cursor)
-        (unless present (return))
+        (unless present (return promoted))
         (setf cursor next)
         (when (marked-p marks (reference-address model reference))
-          (promote-immix-object family reference))))))
+          (promote-immix-object family reference)
+          (incf promoted))))))
 
 (defmethod collect-major-body ((family genimmix) roots)
   (let* ((mature (genimmix-mature family)) (marks (slot-value family 'mature-marks)))
@@ -179,12 +181,16 @@
     (reclaim-unmarked mature marks family)
     ;; Mandatory promotion completes before optional evacuation can consume a
     ;; destination. No fixed reserve or second nursery semispace is required.
-    (promote-marked-nursery family)
-    (when (slot-value family 'defragment) (select-evacuation-candidates mature family))
-    (clear-marks marks)
-    (reset-marking-work family)
-    (setf (slot-value family 'mode) :major)
-    (map-root-references roots family)
-    (finish-marking-work family)
-    (reclaim-unmarked mature marks family)
+    (let ((promoted (promote-marked-nursery family)))
+      ;; Without relocation, the first closure and sweep are already final.
+      ;; Even an allocated nursery may contain only garbage. Repair is needed
+      ;; only after actual promotion or when optional mature movement is enabled.
+      (when (or (plusp promoted) (slot-value family 'defragment))
+        (when (slot-value family 'defragment) (select-evacuation-candidates mature family))
+        (clear-marks marks)
+        (reset-marking-work family)
+        (setf (slot-value family 'mode) :major)
+        (map-root-references roots family)
+        (finish-marking-work family)
+        (reclaim-unmarked mature marks family)))
     (finish-genimmix family)))

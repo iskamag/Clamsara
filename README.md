@@ -45,3 +45,5 @@ For the broader timing matrix, run `tools/genimmix-performance.lisp` after
 registering this checkout. With Snowgrave registered,
 `tools/genimmix-closed-performance.lisp` compares hosted CLOS with configured
 `bind-entry` execution and rejects fallback to intermediate selectors.
+Set `CLAMSARA_PERF_PROFILE=1` for statistical profiles of the configured entries,
+separate from their latency and allocation samples.

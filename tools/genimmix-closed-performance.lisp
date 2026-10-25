@@ -1,6 +1,7 @@
 ;;; Compare authored CLOS and BIND-ENTRY configured execution, not the
 ;;; source-core intermediate returned by UNIT-FUNCTION. SBCL diagnostic.
 (require :asdf)
+(require :sb-sprof)
 (asdf:load-system :clamsara/word-memory)
 (asdf:load-system :snowgrave)
 (load (asdf:system-relative-pathname :clamsara "tools/genimmix-performance-entry.lisp"))
@@ -50,7 +51,11 @@
   (dotimes (i 20) (funcall run))
   (funcall verify)
   (sb-ext:gc :full t)
-  (let* ((pilot (sample run 10))
+  (let* ((pilot (loop for rounds = 10 then (* rounds 10)
+                      for us = (sample run rounds)
+                      ;; Short minors can fall below the clock's resolution.
+                      ;; Measure a nonzero pilot before sizing timed batches.
+                      when (plusp us) return us))
          (rounds (max 3 (min 1000000 (ceiling 150000 (max pilot 0.1d0)))))
          (samples (make-array 5)))
     (dotimes (i 5)
@@ -63,7 +68,16 @@
                   label heap count (if major-p "major" "minor-empty") (if defragment "on" "off")
                   (aref samples 0) (aref samples 2) (aref samples 4) bytes scans copies)
           (finish-output)))))
-  (funcall verify))
+  (funcall verify)
+  (when (and (string= label "configured") (uiop:getenv "CLAMSARA_PERF_PROFILE"))
+    (format t "~&PROFILE configured heap=~D objects=~D major=~S defrag=~S~%"
+            heap count major-p defragment)
+    ;; Profiling is separate from latency/allocation samples. Selectors remain
+    ;; poisoned here too, and the graph is checked after profiling.
+    (sb-sprof:with-profiling (:max-samples 3000 :sample-interval 0.001
+                             :reset t :loop t :report :flat)
+      (dotimes (i (if major-p 100 10000)) (funcall run)))
+    (funcall verify)))
 
 (defun call-with-poisoned-selectors (unit thunk)
   ;; Diagnostic independence check: configured functions must not invoke the

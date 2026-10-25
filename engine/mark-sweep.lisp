@@ -31,7 +31,13 @@ formatting, including the free/uninitialized representation."))
                                      :element-type 'bit :initial-element 0))))
 
 (defun mark-index (storage address)
-  (/ (- address (slot-value storage 'base)) (slot-value storage 'stride)))
+  (let ((base (slot-value storage 'base)) (stride (slot-value storage 'stride)))
+    (declare (type fixnum address base stride))
+    ;; Keep exact alignment checks without constructing a rational quotient.
+    ;; Strides need not be powers of two (e.g. a segregated 48-byte pool).
+    (multiple-value-bind (index remainder) (truncate (- address base) stride)
+      (unless (zerop remainder) (error "Unaligned mark address"))
+      index)))
 (defmethod marked-p ((storage bit-marks) address)
   (= 1 (sbit (slot-value storage 'bits) (mark-index storage address))))
 (defmethod first-mark-p ((storage bit-marks) address)
@@ -68,7 +74,11 @@ formatting, including the free/uninitialized representation."))
         (unless present (return))
         (setf cursor next)
         (when (marked-p marks (reference-address model reference))
-          (scan-object marking reference))))))
+          (scan-object marking reference)
+          ;; Reuse the bounded frontier during recovery, instead of leaving
+          ;; it full for the rest of the inventory pass. This is iterative:
+          ;; DRAIN-PENDING never enters overflow recovery recursively.
+          (drain-pending marking))))))
 
 (defclass mark-sweep (precise-collector)
   ((allocator :initarg :allocator :reader sweep-allocator)

@@ -23,9 +23,14 @@ schedule it again. Capacity proofs cannot assume coalescing. Order is unspecifie
 A provider may reconstruct a scan-equivalent reference with REFERENCE-AT;
 this work reference never replaces a client reference or its alias flavor."))
 
+(defgeneric make-pending-storage (allocator)
+  (:documentation "Cold default provider for an allocator. A family with a
+smaller proven frontier may supply its own work storage explicitly."))
+(defmethod make-pending-storage ((allocator allocator))
+  (make-pending-stack (allocation-capacity allocator)))
+
 (defclass pending-stack (pending-storage)
-  ((values :initarg :values) (count :initform 0)
-   (peak :initform 0 :reader pending-peak)))
+  ((values :initarg :values) (count :initform 0)))
 (defun make-pending-stack (capacity)
   (unless (and (typep capacity 'fixnum) (<= 0 capacity)) (error "Invalid pending capacity"))
   (make-instance 'pending-stack :values (make-array capacity :initial-element nil)))
@@ -36,14 +41,13 @@ this work reference never replaces a client reference or its alias flavor."))
   ;; drained stack has count zero, so this does no capacity-wide clearing.
   (dotimes (index (slot-value stack 'count))
     (setf (aref (slot-value stack 'values) index) nil))
-  (setf (slot-value stack 'count) 0 (slot-value stack 'peak) 0))
+  (setf (slot-value stack 'count) 0))
 (defmethod push-pending ((stack pending-stack) reference address)
   (declare (ignore address))
   (let ((count (slot-value stack 'count)))
     (when (= count (pending-capacity stack)) (error "Admitted pending capacity exhausted"))
     (setf (aref (slot-value stack 'values) count) reference)
-    (incf (slot-value stack 'count))
-    (setf (slot-value stack 'peak) (max (pending-peak stack) (1+ count)))))
+    (incf (slot-value stack 'count))))
 (defmethod pop-pending ((stack pending-stack))
   (if (zerop (slot-value stack 'count))
       (values nil nil)

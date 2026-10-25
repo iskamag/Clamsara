@@ -67,7 +67,6 @@
     (reset-pending storage)
     (check (not (nth-value 1 (pop-pending storage))))
     (check (every #'null (slot-value storage 'clamsara::values)))
-    (check (zerop (pending-peak storage)))
     (push-pending storage b (address-of model b))
     (multiple-value-bind (reference present) (pop-pending storage)
       (check present) (check (= reference b)))

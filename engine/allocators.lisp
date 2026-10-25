@@ -44,9 +44,6 @@
         (slot-value allocator 'count) 0))
 
 (defclass bounded-bump-allocator (bump-allocator) ())
-(defgeneric buffer-object-limit (allocator))
-(defmethod buffer-object-limit ((allocator bounded-bump-allocator))
-  (request-maximum (allocator-requests allocator)))
 
 (defun make-bounded-bump-allocator (model base limit object-limit
                                     &key requests (class 'bounded-bump-allocator))

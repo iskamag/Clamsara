@@ -3,65 +3,6 @@
 ;;; This family uses region age, not a universal object-age field: Eden
 ;;; survivors enter survivor-to; previous survivor-from objects promote.
 
-(defclass remembering-model (object-model)
-  ((cards :initform nil)))
-
-(defclass object-cards ()
-  ((allocator :initarg :allocator) (active :initarg :active) (incoming :initarg :incoming)
-   (collector :initform nil)))
-
-(defun make-object-cards (allocator)
-  (require-access (allocator-domain allocator) nil)
-  (make-instance 'object-cards :allocator allocator
-                 :active (make-index-set (pool-capacity allocator))
-                 :incoming (make-index-set (pool-capacity allocator))))
-
-(defun bind-object-cards (model cards)
-  (require-access (model-domain model) nil)
-  (unless (and (typep model 'remembering-model)
-               (eq (allocator-model (slot-value cards 'allocator)) model)
-               (or (null (slot-value model 'cards)) (eq (slot-value model 'cards) cards)))
-    (error "Remembered cards must belong to this model and its mature allocator"))
-  ;; Seed at attachment, not card allocation: old objects may have been
-  ;; allocated or initialized in between. Cold binding excludes mutators.
-  (unless (slot-value model 'cards)
-    (seed-current-cards cards))
-  (setf (slot-value model 'cards) cards))
-
-(defun seed-current-cards (cards)
-  (let* ((allocator (slot-value cards 'allocator)) (model (allocator-model allocator))
-         (cursor (allocator-base allocator)))
-    (loop
-      (multiple-value-bind (reference next present) (next-allocated allocator cursor)
-        (unless present (return))
-        (setf cursor next)
-        (set-remembered cards (reference-address model reference) 1)))))
-
-(defun card-index (cards address)
-  (/ (- address (allocator-base (slot-value cards 'allocator)))
-     (pool-stride (slot-value cards 'allocator))))
-(defun remembered-p (cards object-address)
-  (index-present-p (slot-value cards 'active) (card-index cards object-address)))
-(defun set-remembered (cards object-address value)
-  (write-index (slot-value cards 'active) (card-index cards object-address) value))
-(defun forget-reused-card (cards object-address)
-  (let ((index (card-index cards object-address)))
-    (write-index (slot-value cards 'active) index 0)
-    (write-index (slot-value cards 'incoming) index 0)))
-
-(defmethod mutator-store-reference :before ((model remembering-model) location value)
-  (declare (ignore value))
-  (require-access (model-domain model) nil)
-  (let ((cards (slot-value model 'cards)))
-    (when cards
-      (let ((allocator (slot-value cards 'allocator))
-            (address (reference-location-address model location)))
-        (when (and (<= (allocator-base allocator) address) (< address (allocator-limit allocator)))
-          ;; Record before writing: a failed/partly visible store cannot lose
-          ;; incoming evidence. Conservative recording needs no young decode.
-          (write-index (slot-value cards 'active)
-                          (floor (- address (allocator-base allocator)) (pool-stride allocator)) 1))))))
-
 (defclass copying-generation (precise-collector)
   ((eden :initarg :eden :reader generation-eden)
    (survivor :initarg :survivor :reader generation-survivor)
@@ -73,9 +14,7 @@
    (scanning-mature :initform nil)))
 
 (defun make-copying-generation (eden survivor spare mature cards
-                               &key (pending (make-pending-stack
-                                              (max (allocation-capacity survivor)
-                                                   (allocation-capacity spare)))))
+                               &key (pending (make-pending-storage mature)))
   (let ((collector (make-instance 'copying-generation :domain (allocator-domain eden)
                                   :model (allocator-model eden) :eden eden :survivor survivor
                                   :spare spare :mature mature :cards cards :pending pending)))
@@ -89,12 +28,10 @@
         (cards (generation-cards collector)) (pending (generation-pending collector)))
     (unless (and (typep model 'remembering-model) (typep mature 'pool-allocator)
                  (eq model (allocator-model mature))
-                 (eq mature (slot-value cards 'allocator)) (eq cards (slot-value model 'cards))
-                 (= (slot-value (slot-value cards 'active) 'capacity) (pool-capacity mature))
-                 (= (slot-value (slot-value cards 'incoming) 'capacity) (pool-capacity mature))
-                 (or (null (slot-value cards 'collector)) (eq (slot-value cards 'collector) collector))
+                 (eq mature (remembered-allocator cards)) (eq cards (slot-value model 'cards))
                  (not (eq eden survivor)) (not (eq eden spare)) (not (eq survivor spare)))
       (error "Incompatible copying-generation roles or uninstalled write barrier"))
+    (check-remembered-binding cards mature collector)
     (dolist (buffer (list eden survivor spare))
       (unless (and (typep buffer 'bounded-bump-allocator) (eq (allocator-model buffer) model)
                    (member buffer (slot-value domain 'allocators)))
@@ -116,7 +53,8 @@
       (check-collection-user allocator collector))
     (dolist (allocator (list eden survivor spare mature))
       (bind-collection-user allocator collector))
-    (setf (slot-value pending 'domain) domain (slot-value cards 'collector) collector)))
+    (setf (slot-value pending 'domain) domain)
+    (bind-remembered-user cards collector)))
 
 (defun in-used-buffer-p (buffer address)
   (and (<= (allocator-base buffer) address) (< address (bump-cursor buffer))))
@@ -130,10 +68,9 @@
     (unless (and (= (bump-cursor spare) (allocator-base spare)) (zerop (allocated-count spare))
                  (>= (- (pool-capacity mature) (allocated-count mature)) promotion-bound)
                  (>= (pending-capacity (generation-pending collector)) promotion-bound)
-                 (index-set-empty-p (slot-value (generation-cards collector) 'incoming)))
+                 (remembered-empty-p (generation-cards collector) :incoming))
       (error "Minor collection lacks empty survivor space or promotion capacity"))
-    (rotatef (slot-value (generation-cards collector) 'active)
-             (slot-value (generation-cards collector) 'incoming))
+    (rotate-remembered (generation-cards collector))
     (reset-pending (generation-pending collector))
     (setf (slot-value collector 'scan) (allocator-base spare)
           (slot-value collector 'scanning-mature) nil)))
@@ -189,14 +126,13 @@
     new))
 
 (defun scan-remembered-objects (collector)
-  (let* ((cards (generation-cards collector)) (mature (generation-mature collector))
+  (let* ((cards (generation-cards collector))
          (model (collector-model collector)))
     (loop
-      (multiple-value-bind (index present) (pop-first-index (slot-value cards 'incoming))
+      (multiple-value-bind (address present) (next-remembered cards :incoming)
         (unless present (return))
-        (let ((address (+ (allocator-base mature) (* index (pool-stride mature)))))
-          (unless (free-cell-p model address)
-            (scan-object collector (reference-at model address))))))))
+        (unless (free-cell-p model address)
+          (scan-object collector (reference-at model address)))))))
 
 (defmethod collect-body ((collector copying-generation) roots)
   (prepare-collection collector)

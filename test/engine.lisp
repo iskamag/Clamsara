@@ -93,7 +93,8 @@
         (check (= (aref (root-values roots) 0) a))
         (check (= (reference-field memory a 0) b))
         (check (= (reference-field memory b 0) a))
-        (check (= (mark-count (mark-storage-of collector)) 2))
+        (check (marked-p (mark-storage-of collector) (address-of memory a)))
+        (check (marked-p (mark-storage-of collector) (address-of memory b)))
         (check (= (memory-copy-count memory) copies))
         (check (= (- (memory-scan-count memory) scans) 2))))
     ;; The allocator, not a collector object bank, supplies reclaimed storage.
@@ -302,7 +303,7 @@
     (rejects (make-mark-sweep a2 :pending pending))
     (run-protected c1 root)
     (check (= (allocated-count a1) 1))
-    (check (= (mark-count marks) 1))))
+    (check (marked-p marks (address-of m1 (aref (root-values root) 0))))))
 
 ;;; A nontracing family's own body requires no model or tracing workspace.
 (defclass test-region-family (collector) ((released :initform 0)))

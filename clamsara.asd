@@ -15,6 +15,7 @@
                (:file "engine/pool-pending")
                (:file "engine/generation-pending")
                (:file "engine/mark-sweep")
+               (:file "engine/remembered")
                (:file "engine/generations")
                (:file "engine/generation-major")
                (:file "engine/sticky"))
@@ -61,7 +62,7 @@
   :serial t
   :components ((:file "test/engine") (:file "test/generations") (:file "test/generation-major")
                (:file "test/sticky") (:file "test/pending") (:file "test/generation-pending")
-               (:file "test/requests"))
+               (:file "test/requests") (:file "test/remembered"))
   :perform (asdf:test-op (op system)
              (declare (ignore op system))
              (uiop:symbol-call '#:clamsara.engine-tests '#:run)
@@ -70,4 +71,19 @@
              (uiop:symbol-call '#:clamsara.engine-tests '#:run-sticky)
              (uiop:symbol-call '#:clamsara.engine-tests '#:run-pending)
              (uiop:symbol-call '#:clamsara.engine-tests '#:run-generation-pending)
-             (uiop:symbol-call '#:clamsara.engine-tests '#:run-requests)))
+             (uiop:symbol-call '#:clamsara.engine-tests '#:run-requests)
+             (uiop:symbol-call '#:clamsara.engine-tests '#:run-remembered)))
+
+(asdf:defsystem #:clamsara/storage-audit
+  :description "Cold physical-size accounting; SBCL adapter, no runtime dependency"
+  :depends-on (#:clamsara)
+  :serial t
+  :components ((:file "support/storage-audit")))
+
+(asdf:defsystem #:clamsara/storage-audit/tests
+  :depends-on (#:clamsara/storage-audit)
+  :serial t
+  :components ((:file "test/storage-audit"))
+  :perform (asdf:test-op (op system)
+             (declare (ignore op system))
+             (uiop:symbol-call '#:clamsara.storage-audit '#:run-storage-tests)))

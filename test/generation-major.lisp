@@ -344,13 +344,14 @@
 
 ;;; The oracle has its own logical nodes and edges. It derives identities by
 ;;; graph traversal, so the headerless format needs no test ID in its payload.
-(defun major-graph-epochs (format seed &optional pending-maker)
+(defun major-graph-epochs (format seed &optional pending-maker (cards-maker #'make-object-cards) marking-work)
   (multiple-value-bind (domain model eden survivor spare mature)
       (generation-fixture format :mature-cells 32)
-    (let ((cards (make-object-cards mature)) (state seed) (serial 0)
+    (let ((cards (funcall cards-maker mature)) (state seed) (serial 0)
           (edges (make-hash-table)) (references (make-hash-table)) (live nil))
       (bind-object-cards model cards)
       (let ((family (make-full-copying-generation eden survivor spare mature cards
+                                                  :marking-work marking-work
                                                   :pending (when pending-maker
                                                              (funcall pending-maker eden survivor spare mature))))
             (roots (make-vector-roots domain (vector nil nil nil))))

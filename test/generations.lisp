@@ -106,7 +106,7 @@
           (check (= (address-of model new-a) (address-of model hole)))
           (check (= (allocated-count mature) 3))
           (check (= (- (memory-scan-count model) scans) 4))
-          (check (= (pending-peak (generation-pending collector)) 1))
+          (check (not (nth-value 1 (pop-pending (generation-pending collector)))))
           (check (remembered-p cards (address-of model new-a))))))))
 
 (defun generation-route-capacity (format)
@@ -122,7 +122,7 @@
         (run-protected collector roots)
         (check (= (allocated-count mature) 2))
         (check (= (allocated-count (generation-survivor collector)) 2))
-        (check (= (pending-peak (generation-pending collector)) 1))))))
+        (check (not (nth-value 1 (pop-pending (generation-pending collector)))))))))
 
 (defun generation-refusals ()
   (multiple-value-bind (domain model eden survivor spare mature) (generation-fixture :headered :mature-cells 1)

@@ -33,3 +33,6 @@
           (values (reference-at (allocator-model allocator)
                                 (+ (allocator-base allocator) (* index (pool-stride allocator)))) t))
         (values nil nil))))
+
+(defmethod make-pending-storage ((allocator pool-allocator))
+  (make-pool-pending allocator))

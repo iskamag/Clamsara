@@ -276,7 +276,6 @@ families implement this method without adopting precise-tracing state."))
 (defmethod store-reference ((roots vector-roots) location value)
   (setf (aref (root-values roots) location) value))
 
-(defun align-up (value quantum) (* quantum (ceiling value quantum)))
 (defun power-of-two-p (n)
   (and (integerp n) (plusp n) (zerop (logand n (1- n)))))
 

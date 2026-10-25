@@ -190,7 +190,7 @@
     (let* ((family (if full (make-full-copying-generation eden a b mature cards)
                        (make-copying-generation eden a b mature cards)))
            (roots (make-vector-roots domain #())))
-      (check (= (pending-capacity (generation-pending family)) (if full 56 16)))
+      (check (= (pending-capacity (generation-pending family)) 32))
       ;; Empty first minor makes the larger-count physical B the current S.
       (run-protected family roots)
       (check (eq (generation-survivor family) b))

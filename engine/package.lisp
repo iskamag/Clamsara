@@ -7,6 +7,7 @@
    #:collector #:precise-collector #:collector-model #:collector-domain #:collector-phase
    #:validate-binding #:collect #:collect-body #:collect-major #:collect-major-body
    #:visitor-domain #:trace-reference #:next-pending-object
+   #:prepare-collection #:finish-collection #:drain-pending
    ;; Physical representation; locations are borrowed, never retained.
    #:object-model #:model-domain #:allocation-quantum #:model-covers-extent-p
    #:reference-address #:rebuild-reference #:reference-at #:object-span
@@ -24,20 +25,23 @@
    #:release-object #:prepare-pool-reservation
    #:free-cell-minimum-span #:initialize-free-cell #:free-cell-p #:free-cell-next
    #:bump-allocator #:make-bump-allocator #:bump-cursor #:reset-bump
-   #:bounded-bump-allocator #:make-bounded-bump-allocator #:buffer-object-limit
+   #:bounded-bump-allocator #:make-bounded-bump-allocator
    #:pool-allocator #:make-pool-allocator #:pool-stride #:pool-capacity
    ;; Exact family state, rather than a universal context or object index.
    #:cheney #:make-cheney #:cheney-source #:cheney-destination #:cheney-scan
    #:mark-sweep #:make-mark-sweep #:sweep-allocator
    #:mark-storage #:marked-p #:first-mark-p #:clear-marks #:clear-object-mark #:bit-marks
-   #:make-bit-marks #:marks-cover-p #:birth-marks-cover-p #:mark-count
+   #:make-bit-marks #:marks-cover-p #:birth-marks-cover-p
    #:pending-storage #:pending-capacity #:pending-covers-p
    #:reset-pending #:push-pending #:pop-pending
-   #:pending-stack #:make-pending-stack #:pending-peak
+   #:make-pending-storage #:pending-stack #:make-pending-stack
    #:pool-pending #:make-pool-pending
    #:generation-pending-storage #:make-generation-pending
    #:mark-storage-of #:pending-storage-of
    #:remembering-model #:object-cards #:make-object-cards #:bind-object-cards
+   #:remembered-storage #:remembered-allocator #:remembered-covers-p
+   #:set-remembered #:remembered-empty-p #:next-remembered #:clear-remembered
+   #:rotate-remembered #:remember-store
    #:remembered-p #:copying-generation #:make-copying-generation
    #:generation-eden #:generation-survivor #:generation-spare #:generation-mature
    #:generation-cards #:generation-pending

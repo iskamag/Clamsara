@@ -6,7 +6,9 @@ capacity requires it, and sticky
 generations that retain survivors in place, authored as CLOS components.
 The current contracts and remaining
 requirements are in [the paper source](paper-rewrite/clamsara-rewrite.tex).
-Native refill, Mezzano execution and the other collector families remain unfinished.
+The required broader families are Claimore, GenImmix, Iso and G1; their
+acceptance cases and current gaps are explicit in the paper. Mezzano work is
+deferred. The two-percent memory requirement is not yet met by every profile.
 
 Register this checkout with ASDF, then load or test normally:
 
@@ -29,3 +31,9 @@ The optional `clamsara/threst-hosted-allocation` system adds serialized hosted
 refill with repaired input vectors and explicit publication into caller root
 cells. See [its contract and example](docs/hosted-allocation.md), then run
 `(asdf:test-system :clamsara/threst-hosted-allocation)`.
+
+Pool work defaults to compact gray storage. Full generation marking uses a
+bounded queue with explicit rescan on saturation. The optional
+`clamsara/storage-audit` system measures retained data on SBCL;
+`tools/engine-storage.lisp` reports auxiliary storage and reserve separately.
+A heap-backed pending stack is not machine-stack allocation.

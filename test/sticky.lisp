@@ -6,11 +6,12 @@
   (declare (ignore cursor)) (incf (inventory-walks allocator)))
 
 (defun sticky-fixture (format &key (cells 16) (marks-maker #'make-bit-marks)
-                                  (memory-maker #'generation-memory) pending pending-maker)
+                                  (memory-maker #'generation-memory) pending pending-maker
+                                  (cards-maker #'make-object-cards))
   (let* ((domain (make-local-domain)) (model (funcall memory-maker format domain 4096))
          (stride (if (eq format :pair) 16 64))
          (allocator (make-pool-allocator model 0 (* cells stride) stride :class 'inventory-sticky-pool))
-         (cards (make-object-cards allocator)))
+         (cards (funcall cards-maker allocator)))
     (bind-object-cards model cards)
     (let ((family (make-sticky-mark-sweep allocator cards :marks (funcall marks-maker allocator)
                                          :pending (or pending (when pending-maker (funcall pending-maker allocator))
@@ -198,9 +199,9 @@
       (check (not (marked-p (mark-storage-of family) (address-of model a))))
       (rejects (release-protection domain family)))))
 
-(defun sticky-graph-epochs (format seed &optional pending-maker)
+(defun sticky-graph-epochs (format seed &optional pending-maker (cards-maker #'make-object-cards))
   (multiple-value-bind (domain model allocator cards family)
-      (sticky-fixture format :cells 32 :pending-maker pending-maker)
+      (sticky-fixture format :cells 32 :pending-maker pending-maker :cards-maker cards-maker)
     (declare (ignore cards))
     (let ((state seed) (serial 0) (old nil) (edges (make-hash-table)) (refs (make-hash-table))
           (roots (make-vector-roots domain (vector nil nil nil))))

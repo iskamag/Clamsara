@@ -40,8 +40,10 @@ formatting, including the free/uninitialized representation."))
       (setf (sbit (slot-value storage 'bits) index) 1)
       t)))
 (defmethod clear-marks ((storage bit-marks))
-  (dotimes (index (length (slot-value storage 'bits)))
-    (setf (sbit (slot-value storage 'bits) index) 0)))
+  ;; Keep packed storage and let the host clear words in bulk. Looking up the
+  ;; same component slot for each individual bit dominates otherwise empty GC.
+  (fill (slot-value storage 'bits) 0)
+  nil)
 (defmethod clear-object-mark ((storage bit-marks) address)
   (let ((index (mark-index storage address)))
     (when (= 1 (sbit (slot-value storage 'bits) index))

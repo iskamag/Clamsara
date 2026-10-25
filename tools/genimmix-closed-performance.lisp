@@ -1,0 +1,127 @@
+;;; Compare authored CLOS and BIND-ENTRY configured execution, not the
+;;; source-core intermediate returned by UNIT-FUNCTION. SBCL diagnostic.
+(require :asdf)
+(asdf:load-system :clamsara/word-memory)
+(asdf:load-system :snowgrave)
+(load (asdf:system-relative-pathname :clamsara "tools/genimmix-performance-entry.lisp"))
+(defpackage #:clamsara.closed-performance (:use #:cl))
+(in-package #:clamsara.closed-performance)
+
+(defun source-files (component)
+  (if (typep component 'asdf:cl-source-file) (list (asdf:component-pathname component))
+      (when (typep component 'asdf:parent-component)
+        (mapcan #'source-files (asdf:component-children component)))))
+(defun read-forms (files)
+  (let ((*package* *package*) (*read-eval* nil) (forms nil))
+    (dolist (file files)
+      (with-open-file (input file)
+        (loop for form = (read input nil input) until (eq form input) do
+          (case (first form)
+            (defpackage (unless (find-package (second form)) (eval form)))
+            (in-package (setf *package* (find-package (second form))))
+            (otherwise (push form forms))))))
+    (nreverse forms)))
+
+(defparameter *roles*
+  '((clamsara:collector clamsara::domain)
+    (clamsara:precise-collector clamsara::model)
+    (clamsara:genimmix clamsara::nursery clamsara::mature clamsara::barrier
+                       clamsara::mature-marks clamsara::nursery-marks)
+    (clamsara:bounded-marking clamsara::work)
+    (clamsara:allocator clamsara::model clamsara::requests)
+    (clamsara:object-model clamsara::domain)
+    (clamsara:write-barrier clamsara::allocator)
+    (clamsara:remembering-model clamsara::cards)))
+
+(defun sample (run rounds &optional require-zero-allocation)
+  (multiple-value-bind (scans copies) (funcall run)
+    (let ((start (get-internal-real-time)) (bytes (sb-ext:get-bytes-consed)))
+      (dotimes (i rounds) (funcall run))
+      (let ((ticks (- (get-internal-real-time) start))
+            (allocated (- (sb-ext:get-bytes-consed) bytes)))
+        ;; Assert exact batch totals before division or CSV rounding can hide
+        ;; a rare allocation in the fast configured path.
+        (when require-zero-allocation (assert (zerop allocated)))
+        (multiple-value-bind (new-scans new-copies) (funcall run)
+          (values (/ (* ticks 1d6) internal-time-units-per-second rounds)
+                  (/ allocated rounds) (/ (- new-scans scans) (1+ rounds))
+                  (/ (- new-copies copies) (1+ rounds))))))))
+(defun bench (run verify label heap count major-p defragment)
+  (dotimes (i 20) (funcall run))
+  (funcall verify)
+  (sb-ext:gc :full t)
+  (let* ((pilot (sample run 10))
+         (rounds (max 3 (min 1000000 (ceiling 150000 (max pilot 0.1d0)))))
+         (samples (make-array 5)))
+    (dotimes (i 5)
+      (multiple-value-bind (us bytes scans copies)
+          (sample run rounds (string= label "configured"))
+        (setf (aref samples i) us)
+        (when (= i 4)
+          (sort samples #'<)
+          (format t "~&~A,~D,~D,~A,~A,~,3F,~,3F,~,3F,~,2F,~,2F,~,2F~%"
+                  label heap count (if major-p "major" "minor-empty") (if defragment "on" "off")
+                  (aref samples 0) (aref samples 2) (aref samples 4) bytes scans copies)
+          (finish-output)))))
+  (funcall verify))
+
+(defun call-with-poisoned-selectors (unit thunk)
+  ;; Diagnostic independence check: configured functions must not invoke the
+  ;; source-core generic or physical-slot selectors. Use retained compiler
+  ;; plans to cover generated readers/setters as well as explicit generics.
+  (let* ((plan (snowgrave::closed-unit-plan unit))
+         (names (remove-duplicates
+                 (append (mapcar #'snowgrave::generic-plan-name (snowgrave::unit-plan-generics plan))
+                         (mapcar #'snowgrave::slot-plan-name (snowgrave::unit-plan-slots plan))) :test #'equal))
+         (originals (mapcar (lambda (name) (cons name (fdefinition name))) names)))
+    (unwind-protect
+         (progn
+           (dolist (name names)
+             (setf (fdefinition name)
+                   (lambda (&rest arguments) (declare (ignore arguments))
+                     (error "Configured execution reached a source-core selector"))))
+           (funcall thunk))
+      (dolist (pair originals) (setf (fdefinition (car pair)) (cdr pair))))))
+
+(defun run-case (unit heap count major-p defragment)
+  (let ((entry (if major-p 'clamsara.performance-entry:run-major 'clamsara.performance-entry:run-minor)))
+    (multiple-value-bind (family roots) (clamsara.performance-entry:make-case heap count defragment)
+      (clamsara.performance-entry:run-major family roots)
+      (bench (lambda () (funcall entry family roots))
+             (lambda () (clamsara.performance-entry:verify-case family roots count))
+             "native" heap count major-p defragment))
+    (multiple-value-bind (family roots)
+        (funcall (snowgrave:unit-function unit 'clamsara.performance-entry:make-case) heap count defragment)
+      ;; Cold source-core execution constructs and settles the component graph;
+      ;; it is not part of the configured runtime measurement.
+      (funcall (snowgrave:unit-function unit 'clamsara.performance-entry:run-major) family roots)
+      ;; Missing component facts must reject, never retain a runtime selector.
+      (assert (handler-case
+                  (progn (snowgrave:bind-entry unit entry (list family roots)) nil)
+                (snowgrave:snowgrave-error (condition)
+                  (eq (snowgrave:error-feature condition) :configuration-dispatch))))
+      (let ((run (snowgrave:bind-entry unit entry (list family roots) :roles *roles*))
+            (verify (snowgrave:bind-entry unit 'clamsara.performance-entry:verify-case
+                                          (list family roots count) :roles *roles*)))
+        (call-with-poisoned-selectors unit
+          (lambda () (bench run verify "configured" heap count major-p defragment)))))))
+
+(defun main ()
+  (let* ((entries '(clamsara.performance-entry:make-case clamsara.performance-entry:run-major
+                    clamsara.performance-entry:run-minor clamsara.performance-entry:verify-case))
+         (files (append (source-files (asdf:find-system :clamsara))
+                        (source-files (asdf:find-system :clamsara/word-memory))
+                        (list (asdf:system-relative-pathname :clamsara "tools/genimmix-performance-entry.lisp"))))
+         (unit (snowgrave:close-source-unit (list :forms (read-forms files))
+                :unit-name :clamsara-performance :entries entries
+                :external-domains
+                '((clamsara.performance-entry:make-case (fixnum fixnum boolean))
+                  (clamsara.performance-entry:run-major (clamsara:genimmix clamsara:vector-roots))
+                  (clamsara.performance-entry:run-minor (clamsara:genimmix clamsara:vector-roots))
+                  (clamsara.performance-entry:verify-case (clamsara:genimmix clamsara:vector-roots fixnum))))))
+    (format t "path,heap_bytes,objects,operation,defrag,min_us,median_us,max_us,host_bytes_per_op,scans_per_op,copies_per_op~%")
+    (run-case unit 1048576 4096 t nil)
+    (run-case unit 16777216 256 t t)
+    (run-case unit 16777216 4096 nil nil)))
+
+(unless (uiop:getenv "CLAMSARA_PERF_LIBRARY") (main))

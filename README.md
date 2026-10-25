@@ -40,3 +40,8 @@ bounded queue with explicit rescan on saturation. The optional
 `tools/engine-storage.lisp` reports auxiliary storage and reserve separately.
 `tools/genimmix-bench.lisp` measures GenImmix storage and warmed hosted majors.
 A heap-backed pending stack is not machine-stack allocation.
+
+For the broader timing matrix, run `tools/genimmix-performance.lisp` after
+registering this checkout. With Snowgrave registered,
+`tools/genimmix-closed-performance.lisp` compares hosted CLOS with configured
+`bind-entry` execution and rejects fallback to intermediate selectors.

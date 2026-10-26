@@ -82,3 +82,20 @@ semispace exchange, sticky minor/full fallback, generation major escalation,
 bounded OOM and failures across formatting, publication and collection release.
 The warmed pair fast-path allocation sample is an SBCL observation, not native
 or first-call evidence. This optional system adds no dependency to core Clamsara.
+
+For a sustained region-age workload, register this checkout and Threst with
+ASDF, then run:
+
+```sh
+sbcl --no-sysinit --no-userinit --script tools/generation-workload.lisp
+```
+
+It allocates 20,001 objects in each of the pair and headered word formats,
+maintaining a 24-element sliding list through a long-lived mutable anchor.
+Allocation pressure drives all collections during the loop; the runner requires
+both minors and automatic majors and checks every list value after each allocation.
+The final explicit majors must retain exactly 25 objects, then reclaim everything
+after the workload releases its roots. The reported heap bytes count the managed
+address range, not host memory or collector metadata. This runs the hosted refill,
+root repair, and write barrier paths; it is not a Maclina program. The rewrite's
+ASDF systems do not yet provide a Maclina client.

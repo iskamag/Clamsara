@@ -103,3 +103,31 @@ A host caller must not reuse a raw reference copy after collection; keep values
 in guest variables or visited root locations. Runtimes cannot exchange raw
 references. Execution, collection and result operations require one exclusive
 caller. Heap and root/control capacity exhaustion signal errors.
+
+## Hosted performance sample
+
+Run `sbcl --no-sysinit --no-userinit --script tools/maclina-performance.lisp`
+with the dependencies registered. This SBCL-specific harness uses three warmed
+samples, disables audit observers, and invokes the original TEST* functions
+directly, excluding source loading and compilation. Native samples average
+100 calls; each VM sample measures one call. Collection-body timing includes
+root traversal but excludes the surrounding hosted stop/release protocol.
+
+Measured on a Ryzen 5 3600 with SBCL 2.6.9.254.build/mop-bitvector.7-21a2311d7,
+using runtime commit `ba5a6f2`. Median milliseconds per TEST* call:
+
+| Program | Native SBCL | Host-backed Maclina | Clamsara, 128 KiB mature | Clamsara, default 512 KiB mature | Default collection bodies |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| DIV2 | 1.27 | 194 | 1,036 | 1,059 | 411 |
+| DESTRU | 0.39 | 276 | 687 | 773 | 152 |
+| DERIV | 0.92 | 502 | 1,773 | 1,857 | 502 |
+
+Both managed configurations use a 32 KiB nursery. Default-heap samples ranged
+1,055–1,121 ms, 709–779 ms, and 1,822–1,868 ms respectively. The larger mature
+space did not improve these measurements. This compares complete hosted
+execution paths, not isolated collector throughput or native compiled clients.
+
+The default managed runs allocated approximately 116, 137 and 247 MiB of host
+infrastructure per call, respectively; host GC consumed about 5, 6 and 10 ms.
+These host allocations are separate from managed guest payloads. The harness
+reports them explicitly: this adapter is not an allocation-free execution path.

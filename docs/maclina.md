@@ -185,12 +185,19 @@ Before the root-census change, duplicate-root detection accounted for about
 30% of DIV2 CPU samples, 11% of DERIV and 2% of DESTRU. The census compared
 every new root with all earlier roots, including the entire live VM stack.
 
-Stack locations now form a directly recorded, unique prefix. Later visits to
-that prefix are recognized by source identity and index; other roots search
-only the opaque suffix. For N stack roots and M other roots, this removes the
-stack-related quadratic comparisons (O(N + M²) instead of O((N + M)²)). The
-existing source/location buffers are reused; the only additional census state
-is a prefix count. Opaque-source duplicate checks and capacity errors remain.
+The first optimization recorded stack locations as a unique prefix, recognizing
+later visits by source identity and index. Other roots searched only the opaque
+suffix: O(N + M²) instead of O((N + M)²), for N stack and M other roots, using
+only an additional prefix count. The table below measures that earlier change.
+
+The current census additionally indexes opaque sources with a pre-sized host EQ
+hash table and fixed links. Location comparisons are confined to roots with the
+same source. Entries are removed on success or failure without clearing the
+entire capacity-sized table. This preserves the public root protocol and guest
+ownership; it is host root bookkeeping, not a native supervisor implementation.
+At the default 131,072-root capacity, its additional cold allocation is about
+3.03 MiB on the measured SBCL. See the GC-only report below for its timing and
+remaining per-source quadratic behavior.
 
 Fresh before/after medians, using the default heap and three warmed samples on
 the same Ryzen/SBCL setup, with only the census implementation changed:

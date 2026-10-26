@@ -204,34 +204,61 @@ Nursery allocations of GenImmix must be movable until their first promotion."))
 (defmethod evacuation-permitted-p ((model object-model) reference)
   (declare (ignore reference)) t)
 
-;;; Block dirtiness is a coarse barrier, deliberately not exact-object cards.
-;;; One epoch suffices when a successful minor retires the entire nursery.
-(defclass immix-block-barrier (dirty-object-barrier)
-  ((dirty :initarg :dirty)))
+;;; Region dirtiness is conservative; one epoch suffices when a successful
+;;; minor retires the entire nursery. Both providers share the same protocol.
+(defclass immix-region-barrier (dirty-object-barrier)
+  ((dirty :initarg :dirty) (size :initarg :size)))
+(defclass immix-block-barrier (immix-region-barrier) ())
+(defclass immix-line-barrier (immix-region-barrier) ())
+
+(defun make-immix-region-barrier (class allocator size)
+  (make-instance class :allocator allocator :size size
+                 :dirty (make-array (/ (- (allocator-limit allocator) (allocator-base allocator)) size)
+                                    :element-type 'bit :initial-element 0)))
 (defun make-immix-block-barrier (allocator)
-  (make-instance 'immix-block-barrier :allocator allocator
-                 :dirty (make-array (/ (- (allocator-limit allocator) (allocator-base allocator))
-                                       (immix-block-size allocator)) :element-type 'bit :initial-element 0)))
-(defmethod barrier-covers-p ((barrier immix-block-barrier) (allocator immix-allocator))
-  (and (eq (barrier-allocator barrier) allocator)
-       (= (length (slot-value barrier 'dirty)) (length (slot-value allocator 'candidates)))))
-(defmethod initialize-write-barrier ((barrier immix-block-barrier))
-  ;; Covers stores performed before installation, including partially live blocks.
+  (make-immix-region-barrier 'immix-block-barrier allocator (immix-block-size allocator)))
+(defun make-immix-line-barrier (allocator)
+  (make-immix-region-barrier 'immix-line-barrier allocator (immix-line-size allocator)))
+(defmethod barrier-covers-p ((barrier immix-region-barrier) (allocator immix-allocator))
+  (let ((size (slot-value barrier 'size)))
+    (and (eq (barrier-allocator barrier) allocator)
+         (power-of-two-p size) (<= (immix-grain allocator) size (immix-block-size allocator))
+         (= (length (slot-value barrier 'dirty))
+            (/ (- (allocator-limit allocator) (allocator-base allocator)) size)))))
+(defmethod initialize-write-barrier ((barrier immix-region-barrier))
+  ;; Include stores predating attachment, even in partially live regions.
   (fill (slot-value barrier 'dirty) 1))
-(defmethod remember-store ((barrier immix-block-barrier) address)
+(defmethod remember-store ((barrier immix-region-barrier) address)
   (let ((allocator (barrier-allocator barrier)))
     (when (<= (allocator-base allocator) address (1- (allocator-limit allocator)))
-      (setf (sbit (slot-value barrier 'dirty) (immix-block-index allocator address)) 1))))
-(defmethod clear-dirty-objects ((barrier immix-block-barrier)) (fill (slot-value barrier 'dirty) 0))
-(defmethod map-dirty-objects ((barrier immix-block-barrier) visitor)
-  "Scan current objects in dirty blocks. Never decode a stale start or interior."
+      (setf (sbit (slot-value barrier 'dirty)
+                  (floor (- address (allocator-base allocator)) (slot-value barrier 'size))) 1))))
+(defmethod clear-dirty-objects ((barrier immix-region-barrier))
+  (fill (slot-value barrier 'dirty) 0))
+(defmethod map-dirty-objects ((barrier immix-region-barrier) visitor)
+  "Scan current objects overlapping dirty regions, once per invocation."
   (let* ((allocator (barrier-allocator barrier)) (model (allocator-model allocator))
-         (dirty (slot-value barrier 'dirty)) (size (immix-block-size allocator)))
-    (dotimes (block (length dirty))
-      (when (= 1 (sbit dirty block))
-        (let* ((cursor (+ (allocator-base allocator) (* block size))) (end (+ cursor size)))
-          (loop
-            (multiple-value-bind (reference next present) (next-allocated allocator cursor)
-              (unless (and present (< (reference-address model reference) end)) (return))
-              (setf cursor next)
-              (scan-object visitor reference))))))))
+         (dirty (slot-value barrier 'dirty)) (starts (slot-value allocator 'starts))
+         (base (allocator-base allocator)) (grain (immix-grain allocator))
+         (size (slot-value barrier 'size)) (per-region (/ size grain))
+         (per-block (/ (immix-block-size allocator) grain))
+         (cursor 0) (scanned-through 0))
+    (declare (type simple-bit-vector dirty starts)
+             (type fixnum base grain size per-region per-block cursor scanned-through))
+    (loop for first = (position 1 dirty :start cursor) while first do
+      (setf cursor (or (position 0 dirty :start first) (length dirty)))
+      (let* ((start (* first per-region)) (end (* cursor per-region))
+             ;; Objects may begin on an earlier line, but never in an earlier
+             ;; block. Consult authoritative starts, never interior/stale data.
+             (previous (position 1 starts :from-end t
+                                 :start (* (floor start per-block) per-block) :end start)))
+        (when (and previous (>= previous scanned-through))
+          (let* ((address (+ base (* previous grain))) (reference (reference-at model address)))
+            (when (> (+ address (object-span model reference)) (+ base (* first size)))
+              (scan-object visitor reference)
+              (setf scanned-through (1+ previous)))))
+        (loop for index = (position 1 starts :start (max start scanned-through) :end end)
+                then (position 1 starts :start (1+ index) :end end)
+              while index do
+          (scan-object visitor (reference-at model (+ base (* index grain))))
+          (setf scanned-through (1+ index)))))))

@@ -169,10 +169,10 @@ index f173cb6..157d388 100644
 +             (uiop:symbol-call :maclina.execution-roots.test :run-tests)))
 diff --git a/test/execution-roots.lisp b/test/execution-roots.lisp
 new file mode 100644
-index 0000000..6156d93
+index 0000000..6ecee45
 --- /dev/null
 +++ b/test/execution-roots.lisp
-@@ -0,0 +1,199 @@
+@@ -0,0 +1,230 @@
 +(defpackage #:maclina.execution-roots.test
 +  (:use #:cl)
 +  (:export #:run-tests))
@@ -274,7 +274,38 @@ index 0000000..6156d93
 +        (assert (equalp stack #(1 1 1 1 0 0 1 0)))
 +        (assert (equalp other #(0 1)))))))
 +
++(defun test-source-index-census ()
++  ;; EQ-distinct but EQUALP vectors must stay distinct. One source can have
++  ;; several locations, each repeated in an interleaved enumeration order.
++  (let* ((vectors (loop repeat 40 collect (make-array 3 :initial-element 0)))
++         (roots (loop for location below 3 append
++                  (loop for vector in vectors collect (cons vector location))))
++         (client (make-instance 'repeated-roots-client :roots roots))
++         (execution (maclina.vm-cross:make-execution client :root-capacity 120))
++         (visitor (make-instance 'incrementing-visitor)))
++    (maclina.vm-cross:call-with-execution execution
++      (lambda ()
++        (dotimes (pass 2)
++          (maclina.vm-cross:map-execution-roots execution visitor)
++          (dolist (vector vectors) (assert (every (lambda (v) (= v (1+ pass))) vector))))))
++    ;; Overflow after the index is populated must not repair any roots or
++    ;; retain sources. Reuse then succeeds at exactly the configured bound.
++    (setf (repeated-roots client) (append roots (list (cons (vector 0) 0))))
++    (maclina.vm-cross:call-with-execution execution
++      (lambda ()
++        (assert (handler-case
++                    (progn (maclina.vm-cross:map-execution-roots execution visitor) nil)
++                  (error () t)))
++        (assert (zerop (hash-table-count
++                       (maclina.vm-cross::census-by-source
++                        (maclina.vm-cross::vm-root-census execution)))))
++        (dolist (vector vectors) (assert (every (lambda (v) (= v 2)) vector)))
++        (setf (repeated-roots client) roots)
++        (maclina.vm-cross:map-execution-roots execution visitor)
++        (dolist (vector vectors) (assert (every (lambda (v) (= v 3)) vector)))))))
++
 +(defun run-tests ()
++  (test-source-index-census)
 +  (test-stack-census)
 +  ;; Global cells are an opaque Clostrum protocol, not necessarily host conses.
 +  (multiple-value-bind (client environment execution visitor)
@@ -374,10 +405,10 @@ index 0000000..6156d93
 +  t)
 diff --git a/vm-cross-roots.lisp b/vm-cross-roots.lisp
 new file mode 100644
-index 0000000..440d2ed
+index 0000000..c5e6aea
 --- /dev/null
 +++ b/vm-cross-roots.lisp
-@@ -0,0 +1,154 @@
+@@ -0,0 +1,167 @@
 +(in-package #:maclina.vm-cross)
 +
 +;;; Hosted execution custody. The caller serializes execution and collection;
@@ -388,7 +419,9 @@ index 0000000..440d2ed
 +                   :root-sources (make-array root-capacity :initial-element nil)
 +                   :root-locations (make-array root-capacity :initial-element nil)
 +                   :root-controls (make-array root-capacity :initial-element nil))))
-+    (setf (vm-root-census execution) (make-instance 'root-census :execution execution))
++    (setf (vm-root-census execution) (make-instance 'root-census :execution execution
++                     :by-source (make-hash-table :test #'eq :size root-capacity :rehash-threshold 1.0)
++                     :next (make-array root-capacity :element-type 'fixnum :initial-element 0)))
 +    execution))
 +
 +(defun call-with-execution (execution thunk)
@@ -434,6 +467,8 @@ index 0000000..440d2ed
 +
 +(defclass root-census ()
 +  ((execution :initarg :execution :reader census-execution)
++   (by-source :initarg :by-source :reader census-by-source)
++   (next :initarg :next :reader census-next)
 +   (count :initform 0 :accessor census-count)
 +   (stack-count :initform 0 :accessor census-stack-count)
 +   (controls :initform 0 :accessor census-controls)))
@@ -446,7 +481,7 @@ index 0000000..440d2ed
 +        (when (= count (length queue)) (error "VM control root capacity exhausted"))
 +        (setf (aref queue count) value (census-controls census) (1+ count))))))
 +
-+(defun record-root (census source location)
++(defun record-root (census source location &optional head)
 +  (let* ((execution (census-execution census))
 +         (sources (vm-root-sources execution))
 +         (locations (vm-root-locations execution))
@@ -455,24 +490,29 @@ index 0000000..440d2ed
 +    (when (= count (length sources)) (error "VM root capacity exhausted"))
 +    (setf (aref sources count) source (aref locations count) location
 +          (census-count census) (1+ count))
++    ;; HEAD is a one-based link (zero terminates), or NIL for the dense stack
++    ;; prefix. The EQ index is host root bookkeeping, never guest payload.
++    (when head
++      (setf (aref (census-next census) count) head
++            (gethash source (census-by-source census)) (1+ count)))
 +    (enqueue-control census (root-value source location))))
 +
 +(defmethod visit-root ((census root-census) source location)
 +  (let* ((execution (census-execution census))
-+         (sources (vm-root-sources execution))
 +         (locations (vm-root-locations execution))
-+         (stack-count (census-stack-count census))
-+         (count (census-count census)))
-+    (declare (type simple-vector sources locations))
-+    ;; The live operand stack is the census prefix: one root for each index.
-+    ;; Recognize it directly; an EQ-distinct source cannot duplicate its pairs.
-+    ;; Only the remaining opaque locations need the general duplicate search.
-+    (unless (or (and (eq source (vm-stack execution))
-+                     (typep location '(integer 0)) (< location stack-count))
-+                (loop for i from stack-count below count
-+                      thereis (and (eq source (aref sources i))
-+                                   (eql location (aref locations i)))))
-+      (record-root census source location))))
++         (next (census-next census))
++         (stack-count (census-stack-count census)))
++    (declare (type simple-vector locations) (type (simple-array fixnum (*)) next))
++    ;; The dense stack prefix has implicit identities. Other opaque roots are
++    ;; indexed by EQ source; only locations belonging to that source need an
++    ;; EQL comparison. Never hash or inspect the contents of a root source.
++    (unless (and (eq source (vm-stack execution))
++                 (typep location '(integer 0)) (< location stack-count))
++      (let ((head (gethash source (census-by-source census) 0)))
++        (unless (loop for link of-type fixnum = head then (aref next (1- link))
++                      until (zerop link)
++                      thereis (eql location (aref locations (1- link))))
++          (record-root census source location head))))))
 +
 +(defun census-vector (census vector &optional (end (length vector)))
 +  (dotimes (index end) (visit-root census vector index)))
@@ -526,6 +566,10 @@ index 0000000..440d2ed
 +           (dotimes (index (census-count census))
 +             (visit-root visitor (aref (vm-root-sources execution) index)
 +                                 (aref (vm-root-locations execution) index))))
++      ;; Clear only populated entries, not a capacity-sized table on every
++      ;; short pause. REMHASH also releases source custody after failed census.
++      (loop for index from (census-stack-count census) below (census-count census)
++            do (remhash (aref (vm-root-sources execution) index) (census-by-source census)))
 +      (fill (vm-root-sources execution) nil :end (census-count census))
 +      (fill (vm-root-locations execution) nil :end (census-count census))
 +      (fill (vm-root-controls execution) nil :end (census-controls census))

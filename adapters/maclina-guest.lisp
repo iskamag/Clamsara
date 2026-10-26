@@ -289,7 +289,7 @@
          (memory (change-class (gm:make-guest-memory domain end) 'guest-memory))
          (nursery (make-bounded-bump-allocator memory 0 nursery-bytes 32768))
          (mature (make-immix-allocator memory nursery-bytes end :block-size 32768 :line-size 128))
-         (barrier (make-immix-block-barrier mature))
+         (barrier (make-immix-line-barrier mature))
          (family (progn (bind-write-barrier memory barrier)
                         (change-class (make-genimmix nursery mature barrier) 'guest-family)))
          (client (adapter:make-client family memory :class client-class

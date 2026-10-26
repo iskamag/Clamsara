@@ -57,6 +57,7 @@
    #:immix-allocator #:make-immix-allocator #:immix-grain #:immix-line-size #:immix-block-size
    #:moving-marks-cover-p #:immix-current-start-p #:immix-promotion-fits-p #:reclaim-unmarked
    #:immix-block-barrier #:make-immix-block-barrier
+   #:immix-line-barrier #:make-immix-line-barrier
    #:select-evacuation-candidates #:evacuation-candidate-p #:evacuation-permitted-p
    #:genimmix #:make-genimmix #:genimmix-nursery #:genimmix-mature
    ;; Hosted roots. A native host supplies its own root enumerator.

@@ -30,19 +30,69 @@
   :serial t
   :components ((:file "examples/word-memory")))
 
-(asdf:defsystem #:clamsara/maclina
-  :description "Hosted Maclina client using public execution/root protocols"
-  :depends-on (#:clamsara/threst-hosted #:maclina/compile #:maclina/vm-cross #:clostrum-basic)
+(asdf:defsystem #:clamsara/lisp-client
+  :description "Portable Lisp facilities over representation and environment client protocols"
+  :depends-on (#:clostrum #:common-macro-definitions #:extrinsicl)
+  :components ((:file "lisp/client")))
+
+(asdf:defsystem #:clamsara/guest-memory
+  :description "Guest records in a pointer-free unsigned-word arena"
+  :depends-on (#:clamsara)
+  :components ((:file "examples/guest-memory"))
+  :in-order-to ((asdf:test-op (asdf:test-op #:clamsara/guest-memory/tests))))
+
+(asdf:defsystem #:clamsara/guest-memory/tests
+  :depends-on (#:clamsara/guest-memory)
+  :components ((:file "test/guest-memory"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (uiop:symbol-call '#:clamsara.guest-memory-tests '#:run)))
+
+(asdf:defsystem #:clamsara/maclina/base
+  :description "Public execution/root bridge and portable Lisp client integration"
+  :depends-on (#:clamsara/threst-hosted #:maclina/compile #:maclina/vm-cross #:clostrum-basic #:clamsara/lisp-client)
   :serial t
-  :components ((:file "adapters/maclina-memory") (:file "adapters/maclina"))
+  :components ((:file "adapters/maclina-memory") (:file "adapters/maclina")
+               (:file "examples/maclina-runtime")))
+
+(asdf:defsystem #:clamsara/maclina
+  :description "Maclina execution with Clamsara-owned guest objects"
+  :depends-on (#:clamsara/maclina/base #:clamsara/guest-memory)
+  :serial t
+  :components ((:file "adapters/guest-objects") (:file "adapters/maclina-guest"))
   :in-order-to ((asdf:test-op (asdf:test-op #:clamsara/maclina/tests))))
 
 (asdf:defsystem #:clamsara/maclina/tests
   :depends-on (#:clamsara/maclina)
+  :serial t
+  :components ((:file "test/lisp-client") (:file "test/guest-runtime"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (uiop:symbol-call '#:clamsara.guest-runtime-tests '#:run)))
+
+(asdf:defsystem #:clamsara/maclina/gabriel
+  :description "Original Gabriel programs with managed guest payload"
+  :depends-on (#:clamsara/maclina/tests)
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (uiop:symbol-call '#:clamsara.guest-runtime-tests '#:run-gabriel)))
+
+(asdf:defsystem #:clamsara/maclina/cons-tests
+  :description "Earlier cons-only representation fixture, not the guest runtime"
+  :depends-on (#:clamsara/maclina/base)
   :components ((:file "test/maclina"))
   :perform (asdf:test-op (operation component)
              (declare (ignore operation component))
              (uiop:symbol-call '#:clamsara.maclina-tests '#:run)))
+
+(asdf:defsystem #:clamsara/maclina/cons-gabriel
+  :description "Earlier cons-only differential fixture"
+  :depends-on (#:clamsara/maclina/base)
+  :serial t
+  :components ((:file "test/lisp-client") (:file "test/maclina-gabriel"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (uiop:symbol-call '#:clamsara.maclina-gabriel-tests '#:run)))
 
 (asdf:defsystem #:clamsara/threst-hosted
   :description "Serialized Threst hosted-model protection and mutable roots"

@@ -1,11 +1,15 @@
 (in-package #:clamsara.maclina)
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
-  (unless (find-symbol "MAP-EXECUTION-ROOTS" :maclina.vm-cross)
+  (unless (and (find-symbol "MAP-EXECUTION-ROOTS" :maclina.vm-cross)
+               (find-symbol "CALL-WITH-LITERAL-CONTEXT" :maclina.compile))
     (error "Maclina needs tools/patches/maclina-execution-roots.patch")))
 
-(defclass runtime (maclina.vm-cross:client)
-  ((family :initarg :family :reader runtime-family)
+(defclass runtime (clamsara.lisp-client:client maclina.vm-cross:client)
+  ((borrowed-roots :initform nil :accessor runtime-borrowed-roots)
+   (literal-table :initform nil :accessor runtime-literal-table)
+   (literal-roots :initform nil :accessor runtime-literal-roots)
+   (family :initarg :family :reader runtime-family)
    (memory :initarg :memory :reader runtime-memory)
    (execution :accessor runtime-execution)
    (environment :initform (make-instance 'clostrum-basic:run-time-environment)
@@ -75,6 +79,9 @@
         (setf (clostrum-sys:operator-cell-value client cell) value)
         (setf (clostrum-sys:variable-cell-value client cell) value))))
 (defmethod maclina.vm-cross:map-client-roots ((client runtime) visitor)
+  (dolist (vector (runtime-borrowed-roots client))
+    (dotimes (index (length vector))
+      (maclina.vm-cross:visit-root visitor vector index)))
   (dotimes (index (runtime-cell-count client))
     (let* ((source (aref (runtime-cells client) index)) (cell (external-cell-cell source)))
       (when (if (external-cell-operator-p source)
@@ -87,7 +94,7 @@
     (maclina.vm-cross:visit-root visitor (runtime-results client) index)))
 
 (defun check-pair-value (client value)
-  (unless (or (symbolp value) (numberp value) (characterp value)
+  (unless (or (symbolp value) (numberp value) (characterp value) (stringp value)
               (and (pair-reference-p value)
                    (eq (pair-reference-memory value) (runtime-memory client))))
     (error "Unsupported guest pair value: ~S" value))
@@ -119,114 +126,97 @@
 (defmethod maclina.vm-cross:listify-rest-args ((client runtime) nfixed stack argsi nargs)
   (loop with tail = nil
         for index downfrom (1- (+ argsi nargs)) to (+ argsi nfixed)
-        do (setf tail (managed-cons client (aref stack index) tail))
+        do (setf tail (clamsara.lisp-client:cons-value client (aref stack index) tail))
         finally (return tail)))
 
+(defmethod clamsara.lisp-client:environment ((client runtime))
+  (runtime-environment client))
+(defmethod clamsara.lisp-client:evaluate-form ((client runtime) form)
+  (evaluate client form))
+(defmethod clamsara.lisp-client:cons-value ((client runtime) car cdr)
+  (managed-cons client car cdr))
+(defmethod clamsara.lisp-client:cons-value-p ((client runtime) value)
+  (and (pair-reference-p value) (eq (pair-reference-memory value) (runtime-memory client))))
+(defmethod clamsara.lisp-client:car-value ((client runtime) value)
+  (pair-field (runtime-memory client) value 0))
+(defmethod clamsara.lisp-client:cdr-value ((client runtime) value)
+  (pair-field (runtime-memory client) value 1))
+(defmethod (setf clamsara.lisp-client:car-value) (value (client runtime) pair)
+  (setf (pair-field (runtime-memory client) pair 0) (check-pair-value client value)))
+(defmethod (setf clamsara.lisp-client:cdr-value) (value (client runtime) pair)
+  (setf (pair-field (runtime-memory client) pair 1) (check-pair-value client value)))
+
+(defmethod clamsara.lisp-client:export-value ((client runtime) value)
+  (let ((seen (make-hash-table :test #'eq)) (memory (runtime-memory client)))
+    (labels ((copy-value (value)
+               (if (pair-reference-p value)
+                   (or (gethash value seen)
+                       (let ((copy (cons nil nil)))
+                         (setf (gethash value seen) copy
+                               (car copy) (copy-value (pair-field memory value 0))
+                               (cdr copy) (copy-value (pair-field memory value 1)))
+                         copy))
+                   value)))
+      (copy-value value))))
+
+(defmethod maclina.compile:call-with-literal-context ((client runtime) module thunk)
+  (let ((table (runtime-literal-table client)) (roots (runtime-literal-roots client)))
+    (setf (runtime-literal-table client) (make-hash-table :test #'eq)
+          (runtime-literal-roots client) (make-array 16 :adjustable t :fill-pointer 0))
+    (push (vector module) (runtime-borrowed-roots client))
+    (push (runtime-literal-roots client) (runtime-borrowed-roots client))
+    (unwind-protect (funcall thunk)
+      (pop (runtime-borrowed-roots client))
+      (pop (runtime-borrowed-roots client))
+      (setf (runtime-literal-table client) table (runtime-literal-roots client) roots))))
+
+(defmethod maclina.compile:load-constant ((client runtime) value environment)
+  (declare (ignore environment))
+  (let ((roots (runtime-literal-roots client)) (table (runtime-literal-table client)))
+    (labels ((intern-value (value)
+               (if (consp value)
+                   (multiple-value-bind (index present) (gethash value table)
+                     (unless present
+                       (setf index (vector-push-extend nil roots)
+                             (gethash value table) index
+                             (aref roots index) (managed-cons client nil nil))
+                       ;; Re-fetch the parent after recursive allocation: a host
+                       ;; LET binding containing its old address is not a root.
+                       (let ((car (intern-value (car value))))
+                         (setf (pair-field (runtime-memory client) (aref roots index) 0) car))
+                       (let ((cdr (intern-value (cdr value))))
+                         (setf (pair-field (runtime-memory client) (aref roots index) 1) cdr)))
+                     (aref roots index))
+                   (check-pair-value client value))))
+      (intern-value value))))
+
 (defun install-language (client)
-  (let ((environment (runtime-environment client)) (memory (runtime-memory client)))
-    (dolist (op '(block let* return-from catch load-time-value setq eval-when locally
-                 symbol-macrolet flet macrolet tagbody function multiple-value-call the
-                 go throw if progn unwind-protect labels let quote))
-      (clostrum:make-special-operator client environment op t))
-    (clostrum:make-constant client environment nil nil)
-    (clostrum:make-constant client environment t t)
-    (setf (clostrum:macro-function client environment 'lambda)
-          (lambda (form environment)
-            (declare (ignore environment)) `(function ,form)))
-    (setf (clostrum:macro-function client environment 'defun)
-          (lambda (form macro-environment)
-            (declare (ignore macro-environment))
-            (destructuring-bind (op name arguments &rest body) form
-              (declare (ignore op))
-              (let ((documentation (when (stringp (first body)) (pop body)))
-                    (declarations nil))
-                (loop while (and (consp (first body)) (eq (caar body) 'declare))
-                      do (push (pop body) declarations))
-                `(%define-function ',name
-                   (function (lambda ,arguments
-                               ,@(when documentation (list documentation))
-                               ,@(nreverse declarations)
-                               (block ,(if (consp name) (second name) name) ,@body))))))))
-    (dolist (operator '(defvar defparameter))
-      (let ((always (eq operator 'defparameter)))
-        (setf (clostrum:macro-function client environment operator)
-              (lambda (form macro-environment)
-                (declare (ignore macro-environment))
-                (destructuring-bind (op name &optional (initial nil supplied) documentation) form
-                  (declare (ignore op documentation))
-                  (clostrum:make-variable client environment name)
-                  (cond (always `(progn (setq ,name ,initial) ',name))
-                        (supplied `(progn (if (not (boundp ',name)) (setq ,name ,initial)) ',name))
-                        (t `',name)))))))
-    (dolist (name '(+ - * / 1+ 1- = < > <= >= zerop mod floor eq eql not null values error))
-      (setf (clostrum:fdefinition client environment name) (fdefinition name)))
-    (flet ((install (name function) (setf (clostrum:fdefinition client environment name) function)))
-      (install '%define-function
-               (lambda (name function)
-                 (setf (clostrum:fdefinition client environment name) function) name))
-      (multiple-value-bind (symbol-value set-symbol-value boundp makunbound)
-          (maclina.vm-cross:make-variable-access-closures client environment)
-        (declare (ignore set-symbol-value))
-        (install 'symbol-value symbol-value)
-        (install 'boundp boundp)
-        (install 'makunbound makunbound))
-      (install 'cons (lambda (car cdr) (managed-cons client car cdr)))
-      (install 'car (lambda (value) (pair-field memory value 0)))
-      (install 'cdr (lambda (value) (pair-field memory value 1)))
-      (install 'consp (lambda (value) (and (pair-reference-p value)
-                                          (eq (pair-reference-memory value) memory))))
-      (install 'rplaca (lambda (pair value)
-                        (setf (pair-field memory pair 0) (check-pair-value client value)) pair))
-      (install 'rplacd (lambda (pair value)
-                        (setf (pair-field memory pair 1) (check-pair-value client value)) pair))
-      (install 'funcall (lambda (function &rest args) (apply function args))))))
+  (clamsara.lisp-client:install-environment client)
+  (multiple-value-bind (read write boundp makunbound)
+      (maclina.vm-cross:make-variable-access-closures client (runtime-environment client))
+    (setf (clostrum:fdefinition client (runtime-environment client) 'symbol-value) read
+          (clostrum:fdefinition client (runtime-environment client) '(setf symbol-value)) write
+          (clostrum:fdefinition client (runtime-environment client) 'boundp) boundp
+          (clostrum:fdefinition client (runtime-environment client) 'makunbound) makunbound))
+  (clamsara.lisp-client:install-cons-library client))
 
-(defclass measured-family ()
-  ((minors :initform 0 :reader minor-count)
-   (majors :initform 0 :reader major-count)))
-(defmethod collect-body :around ((family measured-family) roots)
-  (let ((majors (major-count family)))
-    (multiple-value-prog1 (call-next-method)
-      (when (= majors (major-count family)) (incf (slot-value family 'minors))))))
-(defmethod collect-major-body :before ((family measured-family) roots)
-  (declare (ignore roots)) (incf (slot-value family 'majors)))
-(defclass measured-generation (measured-family full-copying-generation) ())
-(defclass measured-genimmix (measured-family genimmix) ())
-
-(defun make-runtime (&key (collector :generation) (nursery-pairs 128) (mature-pairs 1024)
-                         (stack-size 65536) (root-capacity 131072))
-  (unless (and (typep nursery-pairs '(integer 1)) (typep mature-pairs '(integer 1)))
-    (error "Heap capacities must be positive pair counts"))
-  (let* ((domain (make-hosted-domain :class 'lisp-domain))
-         (young (* nursery-pairs 16))
-         (old-base (ecase collector (:generation (* young 3)) (:genimmix young)))
-         (end (+ old-base (* mature-pairs 16)))
-         (memory (make-lisp-memory domain end))
-         (eden (make-bounded-bump-allocator memory 0 young 16))
-         (family
-           (ecase collector
-             (:generation
-              (let* ((a (make-bounded-bump-allocator memory young (* young 2) 16))
-                     (b (make-bounded-bump-allocator memory (* young 2) old-base 16))
-                     (mature (make-pool-allocator memory old-base end 16))
-                     (cards (make-object-cards mature)))
-                (bind-object-cards memory cards)
-                (change-class (make-full-copying-generation eden a b mature cards)
-                              'measured-generation)))
-             (:genimmix
-              (let* ((mature (make-immix-allocator memory old-base end :block-size 256 :line-size 64))
-                     (barrier (make-immix-block-barrier mature)))
-                (bind-write-barrier memory barrier)
-                (change-class (make-genimmix eden mature barrier) 'measured-genimmix)))))
-         (client (make-instance 'runtime :family family :memory memory
-                   :actions (coerce (allocation-refill-actions family) 'simple-vector))))
+(defun make-client (family memory &key (class 'runtime) (stack-size 65536) (root-capacity 131072))
+  "Bind a hosted execution client to supplied collector services.
+The domain must be a LISP-DOMAIN. CLASS can supply another implementation of
+CLAMSARA.LISP-CLIENT's representation operations. No heap geometry is chosen here."
+  (let* ((domain (collector-domain family))
+         (client (make-instance class :family family :memory memory
+                               :actions (coerce (allocation-refill-actions family) 'simple-vector))))
+    (unless (and (typep domain 'lisp-domain) (eq memory (collector-model family)))
+      (error "Execution domain/model do not match the supplied collector"))
+    (when (slot-boundp domain 'client) (error "Domain already belongs to an execution"))
+    (validate-binding family)
     (setf (domain-client domain) client
           (runtime-bridge client)
           (make-instance 'root-bridge :sources (make-array root-capacity :initial-element nil)
                                      :locations (make-array root-capacity :initial-element nil))
           (runtime-execution client)
           (maclina.vm-cross:make-execution client :stack-size stack-size :root-capacity root-capacity))
-    (validate-binding family)
     (install-language client)
     client))
 
@@ -237,19 +227,8 @@
 (defun evaluate (client form)
   "Compile and execute a source form in this hosted Maclina runtime.
 Results stay rooted until the next EVALUATE or RELEASE-RESULTS. Execution is
-serialized; native callbacks and guest heap fields admit no foreign captures."
+serialized; guest heap fields admit no foreign captures."
   (when (runtime-busy client) (error "Reentrant Lisp execution"))
-  ;; Compound reader literals would otherwise silently remain host payload.
-  ;; This cons client requires explicit construction until literal lowering
-  ;; has an identity-preserving client protocol of its own.
-  (labels ((check-source (form)
-             (when (consp form)
-               (if (eq (car form) 'quote)
-                   (unless (or (symbolp (second form)) (numberp (second form))
-                               (characterp (second form)))
-                     (error "Compound guest literals are not admitted"))
-                   (progn (check-source (car form)) (check-source (cdr form)))))))
-    (check-source form))
   (setf (runtime-busy client) t)
   (unwind-protect
        (maclina.vm-cross:call-with-execution
@@ -257,7 +236,10 @@ serialized; native callbacks and guest heap fields admit no foreign captures."
         (lambda ()
           (release-results client)
           (let ((values (multiple-value-list
-                         (maclina.compile:eval form (runtime-environment client) client))))
+                         (clamsara.lisp-client:call-with-evaluation
+                          client (lambda ()
+                                   (maclina.compile:eval form (runtime-environment client) client))))))
+            (dolist (value values) (clamsara.lisp-client:check-value client value))
             (when (> (length values) (length (runtime-results client)))
               (error "Result root capacity exhausted"))
             (replace (runtime-results client) values)
@@ -265,11 +247,7 @@ serialized; native callbacks and guest heap fields admit no foreign captures."
     (setf (runtime-busy client) nil)))
 
 (defun load-program (client path)
-  (with-open-file (stream path)
-    (loop with results = nil
-          for form = (read stream nil stream) until (eq form stream)
-          do (setf results (multiple-value-list (evaluate client form)))
-          finally (return (values-list results)))))
+  (clamsara.lisp-client:load-source client path))
 (defun collect-runtime (client &key (major t))
   (when (runtime-busy client) (error "Reentrant Lisp collection"))
   (maclina.vm-cross:call-with-execution

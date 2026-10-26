@@ -22,10 +22,12 @@ Register this checkout with ASDF, then load or test normally:
 The separate `clamsara/word-memory` system supplies two hosted object formats.
 The engine does not depend on that example system.
 
-The optional [`clamsara/maclina` client](docs/maclina.md) executes Lisp programs
-with managed cons allocation and verifies a tree workload against native Lisp
-under both generational families. It requires the documented Maclina root-interface
-patch and currently supplies a cons/scalar language subset.
+The optional [`clamsara/maclina` client](docs/maclina.md) runs eight unchanged
+Gabriel programs with guest payloads in a Clamsara word arena, using GenImmix
+minor and major collection. Compiler, interpreter and root bookkeeping remain
+host infrastructure. It uses shared Common Lisp macros and public client
+protocols, requires the documented Maclina patch, and implements a limited
+runtime library with immediate integer arithmetic.
 
 The optional `clamsara/threst-hosted` system runs collection under an actual
 Threst hosted-model stop and repairs its mutable root cells. It requires one

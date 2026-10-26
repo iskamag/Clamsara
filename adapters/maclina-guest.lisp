@@ -133,14 +133,19 @@
 (defmethod vm:resolve-function-designator ((client guest-runtime) environment designator)
   (if (eql (guest-kind client designator) gm:+function+) designator
       (clostrum:fdefinition client environment (source-symbol client designator))))
+(defun checked-primitive-values (client &rest values)
+  ;; A named receiver avoids allocating a closure per primitive call. The
+  ;; temporary MV list is neither retained nor passed to a guest allocator.
+  (declare (dynamic-extent values))
+  (dolist (value values) (language:check-value client value))
+  (values-list values))
 (defmethod vm:call-function ((client guest-runtime) function arguments)
   (dolist (argument arguments) (language:check-value client argument))
   (let ((program (function-program client function)))
     (ecase (aref program 0)
       (:primitive
-       (let ((values (multiple-value-list (apply (aref program 1) arguments))))
-         (dolist (value values) (language:check-value client value))
-         (values-list values)))
+       (multiple-value-call #'checked-primitive-values client
+         (apply (aref program 1) arguments)))
       (:bytecode (call-bytecode client (aref program 1) function arguments)))))
 (defmethod language:invoke ((client guest-runtime) function arguments)
   (vm:call-function client (vm:resolve-function-designator client (language:environment client) function)
@@ -171,13 +176,13 @@
     ((member name '(+ - * / 1+ 1- = /= < > <= >= zerop plusp minusp oddp evenp
                    mod rem floor ceiling truncate round abs min max expt sqrt))
      (lambda (&rest arguments)
+       (declare (dynamic-extent arguments))
        ;; Immediate integer arithmetic is a machine primitive. Boxed arithmetic
        ;; is deliberately rejected until it has a managed implementation.
        (unless (every (lambda (x) (and (typep x 'fixnum) (typep x '(signed-byte 61)))) arguments)
          (error "Boxed numeric arithmetic is not yet implemented"))
-       (let ((results (multiple-value-list (apply function arguments))))
-         (dolist (value results) (language:check-value client value))
-         (values-list results))))
+       ;; CALL-FUNCTION checks all returned values, including boxed overflow.
+       (apply function arguments)))
     ((eq name 'symbolp)
      (lambda (value) (or (null value) (eq value t) (eql (guest-kind client value) gm:+symbol+))))
     ((member name '(numberp integerp)) (lambda (value) (typep value 'fixnum)))

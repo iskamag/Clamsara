@@ -131,3 +131,44 @@ The default managed runs allocated approximately 116, 137 and 247 MiB of host
 infrastructure per call, respectively; host GC consumed about 5, 6 and 10 ms.
 These host allocations are separate from managed guest payloads. The harness
 reports them explicitly: this adapter is not an allocation-free execution path.
+
+
+## Allocation investigation
+
+The initial host-allocation totals above were dominated by avoidable temporary
+call bookkeeping. Every bytecode invocation allocated an activation vector and
+root-list cells; VM calls built argument lists; the managed primitive adapter
+built result-validation lists/closures; managed CONS built a separate host
+root vector, closure and registration cell.
+
+The VM now borrows dynamically scoped argument/frame storage, with the same
+writable root protocol. Native callees receive owned argument copies because
+APPLY may let an &REST list escape. Managed primitives use a named result
+validator with transient MV storage, and CONS reuses the adapter's existing
+constructor roots. Unsupported guest values are still checked.
+
+Using the same warmed harness, default heap and machine, host MiB per TEST*:
+
+| Program | Before | After | Reduction | After elapsed ms |
+| --- | ---: | ---: | ---: | ---: |
+| DIV2 | 116.28 | 11.40 | 90.2% | 1,075 |
+| DESTRU | 136.66 | 12.96 | 90.5% | 724 |
+| DERIV | 246.71 | 37.53 | 84.8% | 1,750 |
+
+Elapsed time improved much less than allocation; DIV2 was effectively flat.
+The remaining allocation profile is mainly VM return-value lists and native
+argument marshaling, plus some temporary word boxing. These hosted numbers do
+not establish an allocation-free runtime. Dynamic-extent storage still consumes
+host stack space; implementations may choose not to stack-allocate it.
+
+After warm-up, nine additional DERIV calls, with result release and full guest
+and host collections between batches, left both host dynamic-space usage and
+guest live-object count unchanged (57,884,016 bytes and 355 objects). Compiler
+program/module/symbol table sizes also stayed fixed. This checks repeated
+execution of already-loaded code, not unbounded compilation of new forms.
+
+Regression checks cover escaping native &REST lists, zero/multiple return
+values, rejected boxed results, moving roots and all eight Gabriel programs.
+On this SBCL, a warmed 10,000-iteration immediate loop and 10,000 managed CONS
+allocations each reported zero host bytes; the tests allow 128 KiB for runtime
+noise while rejecting the former per-call churn.

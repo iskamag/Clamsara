@@ -19,6 +19,31 @@
     ((nil) (sxhash value))
     (otherwise (error "Missing test observation encoding"))))
 
+#+sbcl
+(defun check-host-allocation (client)
+  (adapter:evaluate client
+    '(defun immediate-loop ()
+       (let ((sum 0)) (dotimes (i 10000 sum) (incf sum (identity i))))))
+  (maclina.vm-cross:call-with-execution (adapter::runtime-execution client)
+    (lambda ()
+      (flet ((run-loop ()
+               (assert (= 49995000
+                          (maclina.vm-cross:call-function client
+                            (clostrum:fdefinition client (language:environment client) 'immediate-loop)
+                            nil))))
+             (run-cons () (dotimes (i 10000) (language:cons-value client i nil))))
+        (run-loop) (run-cons)
+        (let ((before (sb-ext:get-bytes-consed)))
+          (run-loop)
+          (let ((bytes (- (sb-ext:get-bytes-consed) before)))
+            (assert (< bytes 131072))
+            (format t "~&GUEST-ALLOCATION immediate loop host bytes=~D~%" bytes)))
+        (let ((before (sb-ext:get-bytes-consed)))
+          (run-cons)
+          (let ((bytes (- (sb-ext:get-bytes-consed) before)))
+            (assert (< bytes 131072))
+            (format t "~&GUEST-ALLOCATION 10000 managed conses host bytes=~D~%" bytes)))))))
+
 (defun run ()
   (let ((client (guest:make-guest-runtime)))
     (assert (= 3 (adapter:evaluate client '(+ 1 2))))
@@ -48,6 +73,9 @@
                             (eq (cyclic-literal) (cdr (cyclic-literal)))))
                 (and (boundp :keyword) (eq :keyword (symbol-value :keyword)))
                 (equal (symbol-name nil) "NIL")
+                (equal (multiple-value-list (floor 17 5)) '(3 2))
+                (null (multiple-value-list (values)))
+                (equal (multiple-value-list (values 1 2 3 4 5 6 7)) '(1 2 3 4 5 6 7))
                 (let ((text (make-string 5 :initial-element #\a)))
                   (setf (char text 2) #\b) (churn) (equal text "aabaa"))
                 (= 17 ((lambda (&key (x 3)) (churn) x) :x 17))
@@ -65,7 +93,8 @@
     (assert (handler-case (progn (adapter:evaluate client '(funcall expired)) nil) (error () t)))
     (adapter:evaluate client '(setq expired nil))
     (dolist (form '((make-array -1) (make-string -1) (make-array 3 :initial-element)
-                   (make-string 3 :initial-element) (cons #(1.0) nil)))
+                   (make-string 3 :initial-element) (cons #(1.0) nil)
+                   (/ 1 2) (+ 1152921504606846975 1)))
       (assert (handler-case (progn (adapter:evaluate client form) nil) (error () t))))
     (assert (handler-case
                 (progn (language:export-value client (adapter:evaluate client '(list 1 2))) nil)
@@ -82,6 +111,7 @@
           (adapter:release-results client)
           (adapter:collect-runtime client)
           (assert (= baseline (live-count))))))
+    #+sbcl (check-host-allocation client)
     (format t "~&GUEST-RUNTIME managed cons/string/symbol/array/function/capture/control checks PASS; allocations=~D minors=~D majors=~D~%"
             (adapter:allocation-count client)
             (adapter:minor-count (adapter:runtime-family client))

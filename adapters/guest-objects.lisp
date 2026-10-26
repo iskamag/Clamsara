@@ -79,11 +79,18 @@
   value)
 
 (defmethod language:cons-value ((client guest-runtime) car cdr)
-  (call-with-roots client (vector car cdr)
-    (lambda (roots)
-      (let ((result (allocate client gm:+cons+ 32)))
-        (setf (field client result 16) (aref roots 0) (field client result 24) (aref roots 1))
-        result))))
+  ;; Construction is serialized; collection cannot reenter the mutator. Reuse
+  ;; the adapter's already-visited input locations instead of allocating a host
+  ;; vector, closure and root-list cell for every managed cons.
+  (let ((roots (adapter::runtime-inputs client)))
+    (setf (aref roots 0) car (aref roots 1) cdr)
+    (unwind-protect
+         (let ((result (allocate client gm:+cons+ 32)))
+           (setf (field client result 16) (aref roots 0)
+                 (field client result 24) (aref roots 1))
+           result)
+      (when (eq (hosted-state (collector-domain (adapter:runtime-family client))) :idle)
+        (fill roots nil)))))
 (defmethod language:cons-value-p ((client guest-runtime) value)
   (eql (guest-kind client value) gm:+cons+))
 (defun check-kind (client value kind)

@@ -172,3 +172,42 @@ values, rejected boxed results, moving roots and all eight Gabriel programs.
 On this SBCL, a warmed 10,000-iteration immediate loop and 10,000 managed CONS
 allocations each reported zero host bytes; the tests allow 128 KiB for runtime
 noise while rejecting the former per-call churn.
+
+
+## CPU profiling and root census
+
+Set `CLAMSARA_PERF_PROFILE=cpu` when running the performance harness to add
+five sampled CPU runs per managed configuration. Profiles run separately from
+the unprofiled timing samples. The harness also reports `:roots-ms` for root
+enumeration and repair, already included in `:collector-ms`; do not add them.
+
+Before the root-census change, duplicate-root detection accounted for about
+30% of DIV2 CPU samples, 11% of DERIV and 2% of DESTRU. The census compared
+every new root with all earlier roots, including the entire live VM stack.
+
+Stack locations now form a directly recorded, unique prefix. Later visits to
+that prefix are recognized by source identity and index; other roots search
+only the opaque suffix. For N stack roots and M other roots, this removes the
+stack-related quadratic comparisons (O(N + M²) instead of O((N + M)²)). The
+existing source/location buffers are reused; the only additional census state
+is a prefix count. Opaque-source duplicate checks and capacity errors remain.
+
+Fresh before/after medians, using the default heap and three warmed samples on
+the same Ryzen/SBCL setup, with only the census implementation changed:
+
+| Program | Total ms before → after | Collection ms before → after | Root ms before → after |
+| --- | ---: | ---: | ---: |
+| DIV2 | 1,032 → 812 | 429 → 166 | 366 → 107 |
+| DESTRU | 734 → 720 | 133 → 122 | 19 → 12 |
+| DERIV | 1,686 → 1,624 | 462 → 351 | 281 → 138 |
+
+DIV2 improved about 21% overall. The smaller total-time differences for DESTRU
+and DERIV should be treated cautiously: VM execution/dispatch and managed
+object access still dominate outside collection. DIV2's duplicate-check CPU
+share fell to about 5% in a separate post-change profile. Host allocation stayed
+approximately 11.4/13.0/37.5 MiB per call; this change does not move guest payloads
+onto the host or bypass the moving-root protocol.
+
+The root regressions explicitly cover repeated stack and external roots,
+distinct sources at the same index, explicitly registered stack words outside
+the live prefix, exact capacity, and reuse after prefix/suffix census failures.

@@ -1,7 +1,9 @@
 ;;; Register Clamsara and the patched Maclina dependencies, then run with SBCL.
 ;;; Execution only: original TEST* functions, warmed, no audit observers.
 ;;; Host-backed Maclina is an explicitly separate comparison, not guest storage.
+;;; CLAMSARA_PERF_PROFILE=cpu adds separate sampled CPU runs for managed clients.
 (require :asdf)
+(require :sb-sprof)
 (asdf:load-system :clamsara/maclina/tests)
 (defpackage #:clamsara.maclina-performance
   (:use #:cl)
@@ -12,11 +14,14 @@
 (in-package #:clamsara.maclina-performance)
 
 (defclass measured-family (clamsara.maclina-guest::guest-family)
-  ((ticks :initform 0 :accessor collection-ticks)))
+  ((ticks :initform 0 :accessor collection-ticks)
+   (root-ticks :initform 0 :accessor root-ticks)))
 (defvar *inside-collection* nil)
+(defvar *measured-family* nil)
 (defmacro measure-collection (&body body)
   `(if *inside-collection* (progn ,@body)
-       (let ((*inside-collection* t) (start (get-internal-real-time)))
+       (let ((*inside-collection* t) (*measured-family* family)
+             (start (get-internal-real-time)))
          (unwind-protect (progn ,@body)
            (incf (collection-ticks family) (- (get-internal-real-time) start))))))
 (defmethod clamsara:collect-body :around ((family measured-family) roots)
@@ -24,12 +29,18 @@
 (defmethod clamsara:collect-major-body :around ((family measured-family) roots)
   (measure-collection (call-next-method)))
 
+(defmethod clamsara:map-root-references :around ((domain adapter:lisp-domain) visitor)
+  (if (null *measured-family*) (call-next-method)
+      (let ((start (get-internal-real-time)))
+        (unwind-protect (call-next-method)
+          (incf (root-ticks *measured-family*) (- (get-internal-real-time) start))))))
+
 (defun milliseconds (ticks) (* 1000d0 (/ ticks internal-time-units-per-second)))
 (defun sample (thunk count &optional client)
   (let* ((family (when client (adapter:runtime-family client)))
          (before (when family (list (collection-ticks family)
                                     (adapter:minor-count family) (adapter:major-count family)
-                                    (adapter:allocation-count client))))
+                                    (adapter:allocation-count client) (root-ticks family))))
          (bytes (sb-ext:get-bytes-consed)) (host-gc sb-ext:*gc-run-time*)
          (start (get-internal-real-time)))
     (dotimes (i count) (funcall thunk))
@@ -38,6 +49,7 @@
             :host-mib (/ (- (sb-ext:get-bytes-consed) bytes) count 1048576d0)
             :host-gc-ms (/ (milliseconds (- sb-ext:*gc-run-time* host-gc)) count)
             :collector-ms (if family (/ (milliseconds (- (collection-ticks family) (first before))) count) 0)
+            :roots-ms (if family (/ (milliseconds (- (root-ticks family) (fifth before))) count) 0)
             :minors (if family (- (adapter:minor-count family) (second before)) 0)
             :majors (if family (- (adapter:major-count family) (third before)) 0)
             :allocations (if family (- (adapter:allocation-count client) (fourth before)) 0)))))
@@ -49,6 +61,11 @@
          (ordered (sort (copy-list samples) #'< :key (lambda (x) (getf x :ms)))))
     (format *terminal-io* "~&PERF ~A ~A median ~S samples-ms ~S~%"
             program mode (second ordered) (mapcar (lambda (x) (getf x :ms)) samples)))
+  (when (and client (equal (uiop:getenv "CLAMSARA_PERF_PROFILE") "cpu"))
+    (format *terminal-io* "~&CPU PROFILE ~A ~A (separate from timing samples)~%" program mode)
+    (sb-sprof:with-profiling (:mode :cpu :sample-interval 0.001 :max-samples 20000 :reset t)
+      (dotimes (i 5) (funcall thunk)))
+    (sb-sprof:report :type :flat :max 30 :stream *terminal-io*))
   (finish-output *terminal-io*))
 
 (format t "~&~A ~A; three warmed samples, execution excludes loading/compilation.~%"

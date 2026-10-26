@@ -211,3 +211,8 @@ onto the host or bypass the moving-root protocol.
 The root regressions explicitly cover repeated stack and external roots,
 distinct sources at the same index, explicitly registered stack words outside
 the live prefix, exact capacity, and reuse after prefix/suffix census failures.
+
+For GC-only pause distributions, exclusive phase timings, GC-selected CPU
+samples and controlled workload experiments, see the
+[isolated GC profile](maclina-gc-profile.md) and run
+`tools/maclina-gc-profile.lisp`.

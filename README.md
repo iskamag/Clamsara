@@ -57,3 +57,5 @@ separate from their latency and allocation samples.
 `tools/shared-storage-performance.lisp` measures shared pending/remembered storage
 and pool collectors; `tools/shared-storage-closed-performance.lisp` checks the
 configured mark/sweep and sticky paths with selectors disabled.
+`tools/genimmix-promotion-performance.lisp` measures live nursery promotion into
+occupied mature space, including mixed-size objects and configured execution.

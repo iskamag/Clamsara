@@ -49,16 +49,21 @@
 (defun immix-hole (allocator lines bytes candidates)
   ;; Read-only search: failure changes neither inventory nor allocation cursor.
   (let* ((size (immix-line-size allocator))
-         (per-block (/ (immix-block-size allocator) size)))
-    (dotimes (block (/ (length lines) per-block) (values nil nil))
-      (when (or (null candidates) (zerop (sbit candidates block)))
-        (let ((end (* (1+ block) per-block)) (line (* block per-block)))
-          (loop while (< line end) do
-            (if (= 1 (sbit lines line)) (incf line)
-                (let ((start line))
-                  (loop while (and (< line end) (zerop (sbit lines line))) do (incf line))
-                  (when (>= (* (- line start) size) bytes)
-                    (return-from immix-hole (values start line)))))))))))
+         (per-block (/ (immix-block-size allocator) size))
+         (cursor 0))
+    (declare (type simple-bit-vector lines) (type fixnum size per-block bytes cursor))
+    ;; Search packed ranges rather than revisiting each occupied line on every
+    ;; lease. Free runs still stop at block boundaries, even across two empty
+    ;; blocks, and undersized earlier holes remain available to smaller requests.
+    (loop for start = (position 0 lines :start cursor) while start do
+      (let* ((block (floor start per-block)) (end (* (1+ block) per-block)))
+        (setf cursor end)
+        (when (or (null candidates) (zerop (sbit candidates block)))
+          (let ((stop (or (position 1 lines :start start :end end) end)))
+            (when (>= (* (- stop start) size) bytes)
+              (return-from immix-hole (values start stop)))
+            (setf cursor stop)))))
+    (values nil nil)))
 
 (defmethod reserve ((allocator immix-allocator) bytes &optional owner)
   (require-access (allocator-domain allocator) owner)
@@ -66,7 +71,7 @@
   (when (> bytes (- (slot-value allocator 'end) (slot-value allocator 'cursor)))
     (multiple-value-bind (start end) (immix-hole allocator (slot-value allocator 'lines) bytes (slot-value allocator 'candidates))
       (unless start (return-from reserve (values nil nil)))
-      (loop for line from start below end do (setf (sbit (slot-value allocator 'lines) line) 1))
+      (fill (the simple-bit-vector (slot-value allocator 'lines)) 1 :start start :end end)
       (setf (slot-value allocator 'cursor) (+ (allocator-base allocator) (* start (immix-line-size allocator)))
             (slot-value allocator 'end) (+ (allocator-base allocator) (* end (immix-line-size allocator))))))
   (let ((address (slot-value allocator 'cursor)))
@@ -153,7 +158,7 @@ Only allocator-owned scratch changes. No payload, roots or inventory change."
             (when (> bytes remaining)
               (multiple-value-bind (start end) (immix-hole allocator lines bytes (unless retained-marks (slot-value allocator 'candidates)))
                 (unless start (return-from immix-promotion-fits-p nil))
-                (loop for line from start below end do (setf (sbit lines line) 1))
+                (fill (the simple-bit-vector lines) 1 :start start :end end)
                 (setf remaining (* (- end start) (immix-line-size allocator)))))
             (decf remaining bytes)))))))
 

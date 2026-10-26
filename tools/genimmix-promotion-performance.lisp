@@ -1,0 +1,72 @@
+;;; SBCL diagnostic: actual minor pauses with live nursery promotion. Run pinned
+;;; in a fresh process with Clamsara and Snowgrave registered. Five batches;
+;;; setup, old-garbage reclamation and graph verification are outside timing.
+(require :asdf)
+(setf (uiop:getenv "CLAMSARA_PERF_LIBRARY") "1")
+(load (asdf:system-relative-pathname :clamsara "tools/genimmix-closed-performance.lisp"))
+(load (asdf:system-relative-pathname :clamsara "tools/genimmix-promotion-entry.lisp"))
+(in-package #:clamsara.closed-performance)
+
+(defun promotion-nanoseconds ()
+  (multiple-value-bind (seconds nanoseconds) (sb-unix:clock-gettime sb-unix:clock-monotonic)
+    (+ (* seconds 1000000000) nanoseconds)))
+
+(defun promotion-bench (path run reset prepare verify count resident mixed)
+  (dotimes (i 5) (funcall reset) (funcall prepare) (funcall run))
+  (funcall verify)
+  (sb-ext:gc :full t)
+  (let ((samples (make-array 5)) (allocated 0))
+    (dotimes (batch 5)
+      (let ((elapsed 0))
+        (dotimes (i 20)
+          (multiple-value-bind (scans copies) (funcall reset)
+            (funcall prepare)
+            (let ((bytes (sb-ext:get-bytes-consed)) (start (promotion-nanoseconds)))
+              (multiple-value-bind (new-scans new-copies) (funcall run)
+                (incf elapsed (- (promotion-nanoseconds) start))
+                (let ((new-bytes (- (sb-ext:get-bytes-consed) bytes)))
+                  (when (string= path "configured") (assert (zerop new-bytes)))
+                  (incf allocated new-bytes))
+                (assert (= (- new-copies copies) count))
+                (assert (= (- new-scans scans) (* 2 count))))))
+          (funcall verify))
+        (setf (aref samples batch) (/ elapsed 20000d0))))
+    (sort samples #'<)
+    (format t "~&~A,~D,~D,~A,~,3F,~,3F,~,3F,~,2F~%"
+            path resident count mixed (aref samples 0) (aref samples 2) (aref samples 4) (/ allocated 100d0))
+    (finish-output)))
+
+(defun promotion-case (unit resident count mixed)
+  (let ((heap 67108864))
+    (dolist (configured '(nil t))
+      (flet ((entry (name) (if configured (snowgrave:unit-function unit name) (fdefinition name))))
+        (multiple-value-bind (family roots input payload)
+            (funcall (entry 'clamsara.promotion-entry::make-case) heap resident)
+          (labels ((bind (name arguments)
+                     (if configured (snowgrave:bind-entry unit name arguments :roles *roles*)
+                         (lambda () (apply name arguments)))))
+            (let ((run (bind 'clamsara.promotion-entry::run (list family roots nil)))
+                  (reset (bind 'clamsara.promotion-entry::run (list family roots t)))
+                  (prepare (bind 'clamsara.promotion-entry::prepare (list family roots input payload count mixed)))
+                  (verify (bind 'clamsara.promotion-entry::verify (list family roots resident count mixed))))
+              (flet ((bench ()
+                       (promotion-bench (if configured "configured" "clos") run reset prepare verify
+                                        count resident mixed)))
+                (if configured (call-with-poisoned-selectors unit #'bench) (bench))))))))))
+
+(let* ((entries '(clamsara.promotion-entry::make-case clamsara.promotion-entry::prepare
+                  clamsara.promotion-entry::run clamsara.promotion-entry::verify))
+       (files (append (source-files (asdf:find-system :clamsara))
+                      (source-files (asdf:find-system :clamsara/word-memory))
+                      (list (asdf:system-relative-pathname :clamsara "tools/genimmix-promotion-entry.lisp"))))
+       (unit (snowgrave:close-source-unit (list :forms (read-forms files))
+               :unit-name :promotion-performance :entries entries
+               :external-domains
+               '((clamsara.promotion-entry::make-case (fixnum fixnum))
+                 (clamsara.promotion-entry::prepare (clamsara:genimmix clamsara:vector-roots
+                                                    simple-vector simple-vector fixnum boolean))
+                 (clamsara.promotion-entry::run (clamsara:genimmix clamsara:vector-roots boolean))
+                 (clamsara.promotion-entry::verify (clamsara:genimmix clamsara:vector-roots fixnum fixnum boolean))))))
+  (format t "~&path,resident_bytes,promoted_objects,mixed_32_128,min_us,median_us,max_us,host_bytes_per_op~%")
+  (dolist (resident '(0 33554432 50331648))
+    (dolist (mixed '(nil t)) (promotion-case unit resident 4096 mixed))))

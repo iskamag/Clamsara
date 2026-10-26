@@ -30,6 +30,20 @@
   :serial t
   :components ((:file "examples/word-memory")))
 
+(asdf:defsystem #:clamsara/maclina
+  :description "Hosted Maclina client using public execution/root protocols"
+  :depends-on (#:clamsara/threst-hosted #:maclina/compile #:maclina/vm-cross #:clostrum-basic)
+  :serial t
+  :components ((:file "adapters/maclina-memory") (:file "adapters/maclina"))
+  :in-order-to ((asdf:test-op (asdf:test-op #:clamsara/maclina/tests))))
+
+(asdf:defsystem #:clamsara/maclina/tests
+  :depends-on (#:clamsara/maclina)
+  :components ((:file "test/maclina"))
+  :perform (asdf:test-op (operation component)
+             (declare (ignore operation component))
+             (uiop:symbol-call '#:clamsara.maclina-tests '#:run)))
+
 (asdf:defsystem #:clamsara/threst-hosted
   :description "Serialized Threst hosted-model protection and mutable roots"
   :depends-on (#:clamsara #:threst/hosted)

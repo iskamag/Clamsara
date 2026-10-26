@@ -14,19 +14,6 @@
    (actions :initarg :actions)
    (inputs :initform nil)))
 
-(defgeneric mutator-allocator (family)
-  (:documentation "Current ordinary allocation route. This pure query must not
-allocate, collect or drive events; it is repeated after every collection."))
-(defmethod mutator-allocator ((family cheney)) (cheney-source family))
-(defmethod mutator-allocator ((family mark-sweep)) (sweep-allocator family))
-(defmethod mutator-allocator ((family copying-generation)) (generation-eden family))
-
-(defgeneric allocation-refill-actions (family)
-  (:documentation "Cold, finite order of existing family operations. Return
-(:NORMAL) or (:NORMAL :MAJOR); no request object or runtime recovery policy."))
-(defmethod allocation-refill-actions ((family collector)) '(:normal))
-(defmethod allocation-refill-actions ((family sticky-mark-sweep)) '(:normal :major))
-
 (defun make-hosted-allocation-context (family caller-roots)
   "Bind a persistent caller root bank to one serialized allocation domain.
 CALLER-ROOTS must be a SIMPLE-VECTOR. Use ROOT-VALUES of ALLOCATION-ROOTS as

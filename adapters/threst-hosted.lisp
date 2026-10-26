@@ -1,8 +1,22 @@
 (defpackage #:clamsara.threst-hosted
   (:use #:cl #:clamsara)
   (:export #:hosted-domain #:make-hosted-domain #:hosted-scheduler #:hosted-host
-           #:hosted-stop-handle #:hosted-state #:settle-hosted-stop #:collect-hosted))
+           #:hosted-stop-handle #:hosted-state #:settle-hosted-stop #:collect-hosted
+           #:mutator-allocator #:allocation-refill-actions))
 (in-package #:clamsara.threst-hosted)
+
+;;; Allocation routing is independent of any client object representation.
+(defgeneric mutator-allocator (family)
+  (:documentation "Pure query for the current ordinary allocation route."))
+(defmethod mutator-allocator ((family cheney)) (cheney-source family))
+(defmethod mutator-allocator ((family mark-sweep)) (sweep-allocator family))
+(defmethod mutator-allocator ((family copying-generation)) (generation-eden family))
+(defmethod mutator-allocator ((family genimmix)) (genimmix-nursery family))
+
+(defgeneric allocation-refill-actions (family)
+  (:documentation "Cold finite refill policy: (:NORMAL) or (:NORMAL :MAJOR)."))
+(defmethod allocation-refill-actions ((family collector)) '(:normal))
+(defmethod allocation-refill-actions ((family sticky-mark-sweep)) '(:normal :major))
 
 ;;; One exclusive event-driving owner, using Threst's explicit hosted model.
 ;;; This is not a native safepoint, stack-rootmap or atomic release binding.

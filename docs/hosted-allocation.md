@@ -97,5 +97,5 @@ both minors and automatic majors and checks every list value after each allocati
 The final explicit majors must retain exactly 25 objects, then reclaim everything
 after the workload releases its roots. The reported heap bytes count the managed
 address range, not host memory or collector metadata. This runs the hosted refill,
-root repair, and write barrier paths; it is not a Maclina program. The rewrite's
-ASDF systems do not yet provide a Maclina client.
+root repair, and write barrier paths; it is not a Maclina program. For source
+program execution, use the separate [Maclina client](maclina.md).

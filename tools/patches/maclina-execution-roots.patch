@@ -1,0 +1,426 @@
+diff --git a/compile/compile.lisp b/compile/compile.lisp
+index 65c2101..510d659 100644
+--- a/compile/compile.lisp
++++ b/compile/compile.lisp
+@@ -1451,18 +1451,26 @@
+ 
+ (defmethod compile-special ((op (eql 'catch)) form env context)
+   (destructure-syntax (catch tag . body) (form :source (context-source context))
+-    (let ((target (make-label)))
+-      (compile-form tag env (new-context context :receiving 1))
+-      (emit-catch context target)
+-      (let ((start (make-label)))
+-        (emit-label context start)
+-        (push-map-info (make-instance 'm:block-info
+-                         :start start :end target
+-                         :name 'catch :receiving (context-receiving context))
+-                       context))
+-      (compile-progn body env (new-context context :dynenv '(:catch)))
+-      (assemble context m:catch-close)
+-      (emit-label context target))))
++    (let ((target (make-label)) (saved-sp (gensym "CATCH-SP")))
++      (multiple-value-bind (env body-context)
++          (bind-vars (list saved-sp) env context `((declare (ignorable ,saved-sp))))
++        (let ((offset (frame-offset (var-info saved-sp env))))
++          (assemble context m:save-sp offset)
++          (compile-form tag env (new-context body-context :receiving 1))
++          (emit-catch context target)
++          (let ((start (make-label)))
++            (emit-label context start)
++            (push-map-info (make-instance 'm:block-info
++                             :start start :end target
++                             :name 'catch :receiving (context-receiving context))
++                           context))
++          ;; THROW delivers multiple values and can abandon operand words.
++          ;; Give normal completion the same join and restore the entry stack.
++          (compile-progn body env (new-context body-context :receiving -1 :dynenv '(:catch)))
++          (assemble context m:catch-close)
++          (emit-label context target)
++          (assemble context m:restore-sp offset)
++          (when (= (context-receiving context) 1) (assemble context m:push)))))))
+ 
+ (defmethod compile-special ((op (eql 'throw)) form env context)
+   (destructure-syntax (throw tag result) (form :source (context-source context))
+diff --git a/maclina.asd b/maclina.asd
+index f173cb6..157d388 100644
+--- a/maclina.asd
++++ b/maclina.asd
+@@ -102,7 +102,8 @@
+            "Bike <aeshtaer@gmail.com>")
+   :maintainer "Bike <aeshtaer@gmail.com>"
+   :depends-on (:maclina/vm-shared :clostrum :clostrum-trucler)
+-  :components ((:file "vm-cross")))
++  :serial t
++  :components ((:file "vm-cross") (:file "vm-cross-roots")))
+ 
+ (asdf:defsystem #:maclina/test
+   :author ("Bike <aeshtaer@gmail.com>")
+@@ -180,3 +181,10 @@
+   :perform (asdf:test-op (operation component)
+              (declare (ignore operation component))
+              (uiop:symbol-call :maclina.client-rest.test :run-tests)))
++
++(asdf:defsystem #:maclina/execution-roots/test
++  :depends-on (:maclina/compile :maclina/vm-cross :maclina/vm-native :trucler-native :clostrum-basic)
++  :components ((:file "test/execution-roots"))
++  :perform (asdf:test-op (operation component)
++             (declare (ignore operation component))
++             (uiop:symbol-call :maclina.execution-roots.test :run-tests)))
+diff --git a/test/execution-roots.lisp b/test/execution-roots.lisp
+new file mode 100644
+index 0000000..0b9a753
+--- /dev/null
++++ b/test/execution-roots.lisp
+@@ -0,0 +1,88 @@
++(defpackage #:maclina.execution-roots.test
++  (:use #:cl)
++  (:export #:run-tests))
++(in-package #:maclina.execution-roots.test)
++
++(defclass relocator ()
++  ((old :initarg :old :reader old-value) (new :initarg :new :reader new-value)
++   (repairs :initform 0 :accessor repairs)))
++(defmethod maclina.vm-cross:visit-root ((visitor relocator) source location)
++  (when (eq (maclina.vm-cross:root-value source location) (old-value visitor))
++    (setf (maclina.vm-cross:root-value source location) (new-value visitor))
++    (incf (repairs visitor))))
++
++(defun fixture (root-capacity)
++  (let* ((client (make-instance 'maclina.vm-cross:client))
++         (environment (make-instance 'clostrum-basic:run-time-environment))
++         (execution (maclina.vm-cross:make-execution client :stack-size 4096
++                                                    :root-capacity root-capacity))
++         (old (gensym "OLD")) (new (gensym "NEW"))
++         (visitor (make-instance 'relocator :old old :new new)))
++    (dolist (op '(let let* setq function block return-from unwind-protect catch throw quote if progn))
++      (clostrum:make-special-operator client environment op t))
++    (clostrum:make-constant client environment nil nil)
++    (clostrum:make-constant client environment t t)
++    (setf (clostrum:fdefinition client environment 'source) (lambda () old)
++          (clostrum:fdefinition client environment 'target) (lambda () new)
++          (clostrum:fdefinition client environment 'eq) #'eq
++          (clostrum:fdefinition client environment 'values) #'values
++          (clostrum:fdefinition client environment '+) #'+
++          (clostrum:fdefinition client environment 'funcall) #'funcall
++          (clostrum:fdefinition client environment 'safepoint)
++          (lambda () (maclina.vm-cross:map-execution-roots execution visitor)))
++    (values client environment execution visitor)))
++
++(defun run-tests ()
++  (dolist (form
++            '((let ((x (source))) (safepoint) (eq x (target)))
++              (let* ((x (source)) (get (function (lambda () x))))
++                (safepoint) (eq (funcall get) (target)))
++              (let* ((x nil) (get (function (lambda () x))))
++                (setq x (source)) (safepoint) (eq (funcall get) (target)))
++              (eq (unwind-protect (source) (safepoint)) (target))
++              (eq (block done (unwind-protect (return-from done (source)) (safepoint)))
++                  (target))
++              (let ((tag (source)))
++                (eq (catch tag (safepoint) (throw tag tag)) (target)))))
++    (multiple-value-bind (client environment execution visitor) (fixture 4096)
++      (maclina.vm-cross:call-with-execution execution
++        (lambda ()
++          (assert (maclina.compile:eval form environment client))
++          (assert (plusp (repairs visitor)))))))
++  ;; CATCH must join normal and exceptional paths in all value contexts and
++  ;; discard incomplete call operands. This failed before the compiler repair.
++  (multiple-value-bind (client environment execution visitor) (fixture 4096)
++    (declare (ignore visitor))
++    (maclina.vm-cross:call-with-execution execution
++      (lambda ()
++        (dolist (form '((+ 10 (catch 'tag (throw 'tag 7)))
++                        (+ 10 (catch 'tag (+ 1 (throw 'tag 7))))
++                        (+ 10 (catch 'tag 7))
++                        (progn (catch 'tag (throw 'tag 99)) 17)))
++          (assert (= 17 (maclina.compile:eval form environment client))))
++        (assert (equal '(7 8) (multiple-value-list
++                               (maclina.compile:eval '(catch 'tag (throw 'tag (values 7 8)))
++                                                     environment client)))))))
++  ;; The compiler is shared with the native VM.
++  (let ((maclina.machine:*client* (make-instance 'trucler-native:client)))
++    (maclina.vm-native:initialize-vm 4096)
++    (dolist (form '((+ 10 (catch 'tag (throw 'tag 7)))
++                    (+ 10 (catch 'tag (+ 1 (throw 'tag 7))))
++                    (+ 10 (catch 'tag 7))
++                    (progn (catch 'tag (throw 'tag 99)) 17)))
++      (assert (= 17 (maclina.compile:eval form nil))))
++    (assert (equal '(7 8) (multiple-value-list
++                           (maclina.compile:eval '(catch 'tag (throw 'tag (values 7 8))) nil)))))
++  ;; A census capacity failure clears custody; the same execution can run again.
++  (multiple-value-bind (client environment execution visitor) (fixture 1)
++    (declare (ignore visitor))
++    (maclina.vm-cross:call-with-execution execution
++      (lambda ()
++        (assert (handler-case
++                    (progn (maclina.compile:eval '(let ((x (source))) (safepoint) x)
++                                                environment client) nil)
++                  (error () t)))
++        (assert (= 17 (maclina.compile:eval '(+ 10 7) environment client)))))
++    (maclina.vm-cross:clear-execution-results execution))
++  (format t "~&MACLINA-EXECUTION-ROOTS repair/captures/cleanup/catch/capacity PASS~%")
++  t)
+diff --git a/vm-cross-roots.lisp b/vm-cross-roots.lisp
+new file mode 100644
+index 0000000..9eb08d9
+--- /dev/null
++++ b/vm-cross-roots.lisp
+@@ -0,0 +1,129 @@
++(in-package #:maclina.vm-cross)
++
++;;; Hosted execution custody. The caller serializes execution and collection;
++;;; this interface neither stops native threads nor exposes VM storage layout.
++(defun make-execution (client &key (stack-size 65536) (root-capacity 131072))
++  (let ((execution
++          (make-vm :client client :stack (make-array stack-size :initial-element nil)
++                   :root-sources (make-array root-capacity :initial-element nil)
++                   :root-locations (make-array root-capacity :initial-element nil)
++                   :root-controls (make-array root-capacity :initial-element nil))))
++    (setf (vm-root-census execution) (make-instance 'root-census :execution execution))
++    execution))
++
++(defun call-with-execution (execution thunk)
++  (let ((*vm* execution) (m:*client* (vm-client execution)))
++    (funcall thunk)))
++
++(defun clear-execution-results (execution)
++  (when (or (vm-root-frames execution) (vm-native-arguments execution))
++    (error "Cannot clear results of an active execution"))
++  (setf (vm-values execution) nil)
++  (values))
++
++(defgeneric visit-root (visitor source location)
++  (:documentation "Visit one writable borrowed root. SOURCE/LOCATION are opaque;
++access them only through ROOT-VALUE, during MAP-EXECUTION-ROOTS."))
++(defgeneric root-value (source location))
++(defgeneric (setf root-value) (value source location))
++(defgeneric map-client-roots (client visitor)
++  (:documentation "Enumerate client-owned external roots through VISIT-ROOT.
++Use stable source/location pairs with ROOT-VALUE methods. No execution, allocation
++or mutation of the root inventory is allowed during this callback."))
++(defmethod map-client-roots ((client client) visitor)
++  (declare (ignore client visitor)))
++
++(defmethod root-value ((source vector) location) (aref source location))
++(defmethod (setf root-value) (value (source vector) location)
++  (setf (aref source location) value))
++(defmethod root-value ((source cons) (location (eql :car))) (car source))
++(defmethod (setf root-value) (value (source cons) (location (eql :car)))
++  (setf (car source) value))
++(defmethod root-value ((source cell) (location (eql :value))) (cell-value source))
++(defmethod (setf root-value) (value (source cell) (location (eql :value)))
++  (setf (cell-value source) value))
++(defmethod root-value ((source catch-dynenv) (location (eql :tag)))
++  (catch-dynenv-tag source))
++(defmethod (setf root-value) (value (source catch-dynenv) (location (eql :tag)))
++  (setf (catch-dynenv-tag source) value))
++
++(defclass root-census ()
++  ((execution :initarg :execution :reader census-execution)
++   (count :initform 0 :accessor census-count)
++   (controls :initform 0 :accessor census-controls)))
++
++(defun enqueue-control (census value)
++  (when (typep value '(or m:module m:function m:closure cell))
++    (let* ((queue (vm-root-controls (census-execution census)))
++           (count (census-controls census)))
++      (unless (position value queue :end count :test #'eq)
++        (when (= count (length queue)) (error "VM control root capacity exhausted"))
++        (setf (aref queue count) value (census-controls census) (1+ count))))))
++
++(defmethod visit-root ((census root-census) source location)
++  (let* ((execution (census-execution census))
++         (sources (vm-root-sources execution))
++         (locations (vm-root-locations execution))
++         (count (census-count census)))
++    ;; Aliased closure environments and cells denote the same physical root.
++    (unless (loop for i below count
++                  thereis (and (eq source (aref sources i))
++                               (eql location (aref locations i))))
++      (when (= count (length sources)) (error "VM root capacity exhausted"))
++      (setf (aref sources count) source (aref locations count) location
++            (census-count census) (1+ count))
++      (enqueue-control census (root-value source location)))))
++
++(defun census-vector (census vector &optional (end (length vector)))
++  (dotimes (index end) (visit-root census vector index)))
++(defun census-list (census list)
++  (loop for cell on list do (visit-root census cell :car)))
++
++(defun census-execution-roots (census)
++  (let ((execution (census-execution census)))
++    (census-vector census (vm-stack execution) (vm-stack-top execution))
++    (census-list census (vm-values execution))
++    (dolist (args (vm-native-arguments execution)) (census-list census args))
++    (dolist (values (vm-saved-values execution)) (census-list census values))
++    (dolist (frame (vm-root-frames execution))
++      (enqueue-control census (aref frame 0))
++      (census-vector census (aref frame 1)))
++    (dolist (dynenv (vm-dynenv-stack execution))
++      (typecase dynenv
++        (sbind-dynenv (visit-root census (sbind-dynenv-cell dynenv) :car))
++        (progv-dynenv
++         (dolist (pair (progv-dynenv-mapping dynenv)) (visit-root census (cdr pair) :car)))
++        (catch-dynenv (visit-root census dynenv :tag))
++        (protection-dynenv (enqueue-control census (protection-dynenv-cleanup dynenv)))))
++    (map-client-roots (vm-client execution) census)
++    (loop for index from 0 while (< index (census-controls census))
++          for object = (aref (vm-root-controls execution) index) do
++      (etypecase object
++        (m:function (enqueue-control census (m:module object)))
++        (m:module (census-vector census (m:literals object)))
++        (m:closure
++         (enqueue-control census (m:template object))
++         (census-vector census (m:environment object)))
++        (cell (visit-root census object :value))))))
++
++(defun map-execution-roots (execution visitor)
++  "Enumerate all known VM/control and client roots, once per physical location.
++The caller must hold exclusive execution custody. No arbitrary host closure or
++container is scanned. Native allocating entries must root their own local copies.
++The complete census precedes any repair. Its bounded scratch is cleared on exit."
++  (unless (and (eq execution *vm*) (not (vm-enumerating-roots execution)))
++    (error "Root enumeration requires the current, non-enumerating execution"))
++  (let ((census (vm-root-census execution)))
++    (unless census (error "Execution was not provisioned for root enumeration"))
++    (setf (vm-enumerating-roots execution) t)
++    (unwind-protect
++         (progn
++           (census-execution-roots census)
++           (dotimes (index (census-count census))
++             (visit-root visitor (aref (vm-root-sources execution) index)
++                                 (aref (vm-root-locations execution) index))))
++      (fill (vm-root-sources execution) nil :end (census-count census))
++      (fill (vm-root-locations execution) nil :end (census-count census))
++      (fill (vm-root-controls execution) nil :end (census-controls census))
++      (setf (census-count census) 0 (census-controls census) 0
++            (vm-enumerating-roots execution) nil))))
+diff --git a/vm-cross.lisp b/vm-cross.lisp
+index 6723d8c..6b5e246 100644
+--- a/vm-cross.lisp
++++ b/vm-cross.lisp
+@@ -6,6 +6,8 @@
+                     (#:cmp #:maclina.compile))
+   (:export #:client)
+   (:export #:initialize-vm)
++  (:export #:make-execution #:call-with-execution #:map-execution-roots
++           #:map-client-roots #:visit-root #:root-value #:clear-execution-results)
+   (:export #:listify-rest-args)
+   (:export #:*trace*)
+   (:export #:make-variable-access-closures)
+@@ -42,6 +44,14 @@ that heap's root protocol. This entry handles both short and long bytecodes."))
+   (cons name (clostrum:ensure-variable-cell client env name)))
+ 
+ (defstruct vm
++  (root-frames nil)
++  (native-arguments nil)
++  (saved-values nil)
++  (root-sources #())
++  (root-locations #())
++  (root-controls #())
++  (root-census nil)
++  (enumerating-roots nil)
+   (values nil :type list)
+   (stack #() :type simple-vector)
+   (stack-top 0 :type (and unsigned-byte fixnum))
+@@ -144,20 +154,27 @@ that heap's root protocol. This entry handles both short and long bytecodes."))
+         (incf (vm-stack-top vm)))
+       (setf (vm-arg-count vm) (length args))
+       ;; Save the previous frame pointer and pc
+-      (let ((old-fp (vm-frame-pointer vm))
++      (let ((old-sp (- (vm-stack-top vm) (length args)))
++            (old-fp (vm-frame-pointer vm))
+             (old-pc (vm-pc vm))
+             (old-de-stack (vm-dynenv-stack vm)))
+         (setf (vm-frame-pointer vm) (vm-stack-top vm))
+         (setf (vm-pc vm) entry-pc)
+         (setf (vm-stack-top vm) (+ (vm-frame-pointer vm) frame-size))
++        ;; Reused local words are not roots of the new activation.
++        (fill stack nil :start (vm-frame-pointer vm) :end (vm-stack-top vm))
+         ;; set up the stack, then call vm
+         (unwind-protect
+-             (vm module closure-env frame-size)
+-          (setf (vm-dynenv-stack vm) old-de-stack))
+-        ;; tear down the frame.
+-        (setf (vm-stack-top vm) (- (vm-frame-pointer vm) (length args)))
+-        (setf (vm-frame-pointer vm) old-fp)
+-        (setf (vm-pc vm) old-pc))
++             (let ((old-roots (vm-root-frames vm)))
++               (unwind-protect
++                    (progn
++                      (push (vector template closure-env) (vm-root-frames vm))
++                      (vm module closure-env frame-size))
++                 (setf (vm-root-frames vm) old-roots)))
++          (setf (vm-dynenv-stack vm) old-de-stack
++                (vm-stack-top vm) old-sp
++                (vm-frame-pointer vm) old-fp
++                (vm-pc vm) old-pc)))
+       (values-list (vm-values vm)))))
+ 
+ (defun initialize-vm (stack-size &optional (client m:*client*))
+@@ -232,9 +249,13 @@ that heap's root protocol. This entry handles both short and long bytecodes."))
+              (typecase de
+                (protection-dynenv
+                 ;; Preserve values
+-                (let ((values (vm-values vm)))
+-                  (funcall (protection-dynenv-cleanup de))
+-                  (setf (vm-values vm) values))))))
++                (let ((values (vm-values vm)) (saved (vm-saved-values vm)))
++                  (unwind-protect
++                       (progn
++                         (push values (vm-saved-values vm))
++                         (funcall (protection-dynenv-cleanup de))
++                         (setf (vm-values vm) values))
++                    (setf (vm-saved-values vm) saved)))))))
+   (throw rtag new-ip))
+ 
+ (define-condition out-of-extent-unwind (control-error)
+@@ -347,7 +368,12 @@ that heap's root protocol. This entry handles both short and long bytecodes."))
+                (let ((args (gather nargs)) (callee (spop)))
+                  (declare (type function callee))
+                  (setf (vm-stack-top vm) sp)
+-                 (apply callee args)))
++                 (let ((saved (vm-native-arguments vm)))
++                   (unwind-protect
++                        (progn
++                          (push args (vm-native-arguments vm))
++                          (apply callee args))
++                     (setf (vm-native-arguments vm) saved)))))
+              (call-fixed (nargs mvals)
+                (case mvals
+                  ((0) (call nargs))
+@@ -464,6 +490,7 @@ that heap's root protocol. This entry handles both short and long bytecodes."))
+                                                     (vm-arg-count vm)))
+                     (incf ip))
+                    ((#.m:listify-rest-args)
++                    (setf (vm-stack-top vm) sp)
+                     (spush
+                      (listify-rest-args
+                       (vm-client vm) (next-code) stack (vm-args vm) (vm-arg-count vm)))
+@@ -608,10 +635,15 @@ that heap's root protocol. This entry handles both short and long bytecodes."))
+                     (let ((de (pop (vm-dynenv-stack vm)))
+                           ;; Preserve values,
+                           ;; in case the thunk messes with them.
+-                          (values (vm-values vm)))
++                          (values (vm-values vm))
++                          (saved (vm-saved-values vm)))
+                       (setf (vm-stack-top vm) sp)
+-                      (funcall (protection-dynenv-cleanup de))
+-                      (setf (vm-values vm) values))
++                      (unwind-protect
++                           (progn
++                             (push values (vm-saved-values vm))
++                             (funcall (protection-dynenv-cleanup de))
++                             (setf (vm-values vm) values))
++                        (setf (vm-saved-values vm) saved)))
+                     (incf ip))
+                    ((#.m:encell)
+                     (let ((index (next-code)))
+@@ -660,6 +692,7 @@ that heap's root protocol. This entry handles both short and long bytecodes."))
+                                  stack sp (vm-args vm) (vm-arg-count vm)))
+                        (incf ip))
+                       (#.m:listify-rest-args
++                       (setf (vm-stack-top vm) sp)
+                        (spush
+                         (listify-rest-args
+                          (vm-client vm) (next-long) stack (vm-args vm) (vm-arg-count vm)))

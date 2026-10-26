@@ -7,74 +7,81 @@ measurement pass; no compilation or mutator execution is included in GC times.
 This is the hosted CLOS collector and Maclina root integration, not native
 Mezzano or Snowgrave-closed execution.
 
-## Fixes and retest
+## Direct roots and line-barrier retest
 
-The managed runtime now uses `immix-line-barrier`, and the Maclina census
-indexes opaque root sources by EQ identity. No workload or heap-size change:
-guests still execute the original programs with Clamsara-owned payloads.
-Eight warmed calls per separate pass on the same machine:
+The runtime uses `immix-line-barrier` and streams writable root locations.
+The source-index experiment in `dec84ce` has been removed: there is no root
+census, hash table, link array, control queue array, or bridge location array.
+Guest payloads remain Clamsara-owned. Original programs, 32 KiB / 512 KiB heaps,
+and eight warmed calls per separate measurement pass are unchanged.
 
-| GC ms / TEST* | Baseline | Line barrier only | Both fixes | Reduction |
+| GC ms / TEST* | Original baseline | Indexed census (`dec84ce`) | Direct roots |
+| --- | ---: | ---: | ---: |
+| DIV2 | 167.84 | 117.35 | 92.40 |
+| DESTRU | 131.37 | 39.84 | 36.50 |
+| DERIV | 334.61 | 144.87 | 117.18 |
+
+Direct roots reduce total GC time another 21% / 8% / 19% relative to the
+indexed census. These are hosted collection pauses excluding compilation
+and mutator execution. Small differences remain subject to timing variation.
+Separate exclusive root-phase times fell from 51.46 / 6.97 / 63.74 ms to
+32.34 / 4.03 / 37.65 ms. Remembered scanning remains 0.12 / 4.67 / 2.41 ms,
+versus the original block-barrier baseline of 0.08 / 62.24 / 135.02 ms.
+
+The untimed work pass checks that the cleanup did not omit roots or work:
+
+| Workload | Mature stores | Remembered scans | Root visits | Collections |
 | --- | ---: | ---: | ---: | ---: |
-| DIV2 | 167.84 | 163.54 | 117.35 | 30% |
-| DESTRU | 131.37 | 46.53 | 39.84 | 70% |
-| DERIV | 334.61 | 207.00 | 144.87 | 57% |
+| DIV2 | 0 | 0 | 1,693,652 | 1,874 |
+| DESTRU | 302,792 | 123,847 | 199,350 | 350 |
+| DERIV | 9,376 | 43,264 | 1,899,209 | 2,539 |
 
-These are complete hosted collection pauses, excluding mutator execution and
-compilation. Separate exclusive phase timings explain the change:
+All four counts match `dec84ce` exactly. The original block barrier made
+1,276,128 / 2,740,848 remembered scans in DESTRU / DERIV. Line tracking keeps
+its 512-byte dirty bit plane for the 512 KiB mature heap, with no per-store
+scratch allocation. It covers current objects crossing into dirty lines and
+clears evidence only after repair and nursery retirement.
 
-| Phase ms / TEST*, baseline → fixed | DIV2 | DESTRU | DERIV |
-| --- | ---: | ---: | ---: |
-| Roots | 98.51 → 51.46 | 12.55 → 6.97 | 126.67 → 63.74 |
-| Remembered objects | 0.08 → 0.12 | 62.24 → 4.95 | 135.02 → 2.47 |
-| Trace closure | 12.85 → 13.22 | 42.42 → 13.75 | 11.49 → 14.13 |
+Removing the census/index/bridge arrays removes approximately **8.03 MiB of
+fixed buffers per execution** at the former 131,072-root capacity. This includes
+the previously reported 3.03 MiB index and five older pointer arrays. The
+remaining walker/bridge state has constant size. Shared/cyclic host control
+objects have two traversal slots each, cleared on every exit. This metadata
+scales with actual control objects; it does not hold guest payload copies.
+The VM operand stack and other runtime registries still exist. A retained batch
+of 1,000 executions with eight-word stacks charged about 0.3 KiB per execution
+on this SBCL; that is a small-execution construction check, not total runtime
+memory usage. Large and cyclic warmed root walks assert zero host allocation.
 
-The line barrier alone left root time near baseline (99.66 / 12.49 / 124.32 ms).
-The root index then approximately halved it. Reduced remembered scanning also
-reduces marking-queue pressure and deferred traversal in DESTRU. These are
-sequential local experiments, not a broad collector comparison.
+The root protocol permits repeated locations and requires synchronous use of
+borrowed designators. Collector marking/forwarding handles already-repaired
+values. Physical storage and root/control topology remain stable while stopped.
+A callback may fail after partial repair, so collection retains protection and
+refuses execution. The adapter clears temporary traversal state without
+claiming rollback or permission to resume. See [the contract](maclina.md#direct-root-enumeration).
 
-Untimed work counts over eight calls give the causal check:
+Minor mean / p95 pauses are now 0.384 / 0.478 ms (DIV2), 0.775 / 1.160 ms
+(DESTRU), and 0.362 / 0.402 ms (DERIV). Major means were 4.182 / 4.904 / 3.889 ms,
+with only five major samples per workload. Host allocation inside pauses stayed
+near 0.36 / 0.36 / 0.46 MiB per call. The coarse timing pass recorded no host GC;
+the detailed pass included 0.273 ms of host GC per DIV2 call. Detailed total
+pauses were 94.21 / 36.55 / 118.89 ms per call.
 
-| Workload | Mature stores, unchanged | Remembered scans before → after | Root visits, unchanged |
-| --- | ---: | ---: | ---: |
-| DIV2 | 0 | 0 → 0 | 1,693,652 |
-| DESTRU | 302,792 | 1,276,128 → 123,847 | 199,350 |
-| DERIV | 9,376 | 2,740,848 → 43,264 | 1,899,209 |
+Validation includes the collector suite, all eight original Gabriel comparisons,
+managed ownership tests, partial-repair quarantine, repeated roots, cyclic
+controls, foreign control custody, and traversal beyond the old fixed capacity.
+The upstream cross suite passed 1,462 checks with five existing skips.
 
-Collection counts also stayed exactly 1,874 / 350 / 2,539. DERIV's amplification
-fell from about 292 to 4.6 remembered scans per mature store; DESTRU's scans
-fell 90%. The barrier scans current whole objects overlapping dirty lines,
-including objects starting on preceding lines, and retains its evidence until
-successful repair and nursery retirement. It adds one bit per line: 512 bytes
-of bit payload for this mature heap, versus 2 bytes for the old block plane.
-There is no per-store or per-scan scratch allocation in this algorithm.
-
-The root index is explicitly **host VM bookkeeping**, using a pre-sized EQ
-hash table and a fixed link array. It neither hashes source contents nor copies
-guest payloads. It compares locations only within the same source, retains the
-unique stack prefix, and removes populated index entries on success or failure.
-It costs approximately **3.03 MiB of additional cold host allocation** at the
-current 131,072-root capacity on this SBCL; this is separate from collector
-metadata and is not a claim of small total runtime memory overhead. Many
-locations within one non-stack source still have a quadratic duplicate search.
-
-After both fixes, minor mean / p95 pauses were 0.490 / 0.643 ms (DIV2),
-0.850 / 1.235 ms (DESTRU), and 0.449 / 0.491 ms (DERIV). Major means were
-4.615 / 5.128 / 4.113 ms, still only five major samples per workload. Host
-allocation inside pauses remained about 0.36 / 0.36 / 0.46 MiB per call.
-DIV2 included 0.328 ms of host SBCL GC per call in the coarse pass, including
-a 2.05 ms maximum minor pause; DESTRU and DERIV recorded no host GC in pauses.
-The detailed pass totals were 112.74 / 40.38 / 145.84 ms, showing normal timing
-variation. No native Mezzano or allocation-free whole-runtime claim follows.
-
-Validation: collector suite (including all dirty subsets over two blocks,
-cross-line interior stores, stale starts, reuse, interrupted enumeration),
-managed ownership tests, all eight original Gabriel comparisons, VM root
-identity/capacity/failure tests, and the upstream cross suite (1,462 passes,
-five existing skips, zero failures). The 361-definition engine cohort also
-passed Snowgrave closure, poisoned-original replay and fresh source replay,
-including a dirty mature-to-nursery edge through the line barrier.
+An independent bitmap-guided provider (`test/stream-roots.lisp`) models stopped
+frame words and compiler trace maps. It excludes scalar words resembling
+pointers and exercises moving collection with both direct and borrowed location
+designators. It passed the 372-definition Snowgrave cohort, poisoned-original
+execution, and fresh source replay. `tools/genimmix-closed-performance.lisp`
+uses that provider with runtime generic/slot selectors poisoned: configured
+major, evacuating major, and empty minor batches each asserted zero allocated
+bytes. Their medians were 1.259 ms, 0.272 ms, and 2.259 us respectively, on the
+script's separate fixture geometries. This establishes a closed, allocation-free
+configured path for those cases; **it is not a native SICL or Mezzano binding**.
 
 ## Run
 
@@ -88,8 +95,7 @@ CLAMSARA_GC_PROGRAM=div2 CLAMSARA_GC_NURSERY=131072 CLAMSARA_GC_PROFILE=0 sbcl -
 
 `CLAMSARA_GC_REPETITIONS` defaults to 8; `CLAMSARA_GC_MATURE` defaults to 524288
 bytes. The script is SBCL/Linux-specific and uses experimental profiler trace
-accessors. It restores interposed functions on exit. The production engine,
-client protocols and guest representations are unchanged.
+accessors. It restores interposed functions on exit. The diagnostic itself does not change production collection behavior.
 
 ## Pause timings
 

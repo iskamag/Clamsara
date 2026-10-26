@@ -26,31 +26,26 @@
 (defclass lisp-domain (hosted-domain) ((client :accessor domain-client)))
 (defclass root-bridge ()
   ((visitor :initform nil :accessor bridge-visitor)
-   (sources :initarg :sources :reader bridge-sources)
-   (locations :initarg :locations :reader bridge-locations)
-   (count :initform 0 :accessor bridge-count)))
+   (source :initform nil :accessor bridge-source)
+   (active :initform nil :accessor bridge-active)))
 (defmethod load-reference ((bridge root-bridge) location)
-  (maclina.vm-cross:root-value (aref (bridge-sources bridge) location)
-                             (aref (bridge-locations bridge) location)))
+  (unless (bridge-active bridge) (error "Root location is outside its visit"))
+  (maclina.vm-cross:root-value (bridge-source bridge) location))
 (defmethod store-reference ((bridge root-bridge) location value)
-  (setf (maclina.vm-cross:root-value (aref (bridge-sources bridge) location)
-                                   (aref (bridge-locations bridge) location)) value))
+  (unless (bridge-active bridge) (error "Root location is outside its visit"))
+  (setf (maclina.vm-cross:root-value (bridge-source bridge) location) value))
 (defmethod maclina.vm-cross:visit-root ((bridge root-bridge) source location)
-  ;; Engine locations are borrowed for one visit, never retained.
-  (let ((index (bridge-count bridge)))
-    (when (= index (length (bridge-sources bridge))) (error "Root bridge capacity exhausted"))
-    (setf (aref (bridge-sources bridge) index) source
-          (aref (bridge-locations bridge) index) location
-          (bridge-count bridge) (1+ index))
-    (visit-reference (bridge-visitor bridge) bridge index)))
+  ;; Only the current borrowed location is needed by the collector callback.
+  (when (bridge-active bridge) (error "Root bridge is already borrowed"))
+  (setf (bridge-source bridge) source (bridge-active bridge) t)
+  (unwind-protect (visit-reference (bridge-visitor bridge) bridge location)
+    (setf (bridge-source bridge) nil (bridge-active bridge) nil)))
 (defmethod map-root-references :after ((domain lisp-domain) visitor)
   (let* ((client (domain-client domain)) (bridge (runtime-bridge client)))
     (setf (bridge-visitor bridge) visitor)
     (unwind-protect
          (maclina.vm-cross:map-execution-roots (runtime-execution client) bridge)
-      (fill (bridge-sources bridge) nil :end (bridge-count bridge))
-      (fill (bridge-locations bridge) nil :end (bridge-count bridge))
-      (setf (bridge-visitor bridge) nil (bridge-count bridge) 0))))
+      (setf (bridge-visitor bridge) nil))))
 
 ;;; Clostrum's public cell factories and access protocol own global storage.
 ;;; No environment hash tables or VM slots are inspected here.
@@ -200,7 +195,7 @@
           (clostrum:fdefinition client (runtime-environment client) 'makunbound) makunbound))
   (clamsara.lisp-client:install-cons-library client))
 
-(defun make-client (family memory &key (class 'runtime) (stack-size 65536) (root-capacity 131072))
+(defun make-client (family memory &key (class 'runtime) (stack-size 65536))
   "Bind a hosted execution client to supplied collector services.
 The domain must be a LISP-DOMAIN. CLASS can supply another implementation of
 CLAMSARA.LISP-CLIENT's representation operations. No heap geometry is chosen here."
@@ -213,10 +208,9 @@ CLAMSARA.LISP-CLIENT's representation operations. No heap geometry is chosen her
     (validate-binding family)
     (setf (domain-client domain) client
           (runtime-bridge client)
-          (make-instance 'root-bridge :sources (make-array root-capacity :initial-element nil)
-                                     :locations (make-array root-capacity :initial-element nil))
+          (make-instance 'root-bridge)
           (runtime-execution client)
-          (maclina.vm-cross:make-execution client :stack-size stack-size :root-capacity root-capacity))
+          (maclina.vm-cross:make-execution client :stack-size stack-size))
     (install-language client)
     client))
 

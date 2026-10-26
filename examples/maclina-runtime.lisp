@@ -15,7 +15,7 @@
 
 (defun make-cons-runtime (&key (collector :generation) (nursery-pairs 128) (mature-pairs 1024)
                          (client-class 'runtime)
-                         (stack-size 65536) (root-capacity 131072))
+                         (stack-size 65536))
   (unless (and (typep nursery-pairs '(integer 1)) (typep mature-pairs '(integer 1)))
     (error "Heap capacities must be positive pair counts"))
   (let* ((domain (make-hosted-domain :class 'lisp-domain))
@@ -40,5 +40,5 @@
                 (bind-write-barrier memory barrier)
                 (change-class (make-genimmix eden mature barrier) 'measured-genimmix)))))
          (client (make-client family memory :class client-class
-                             :stack-size stack-size :root-capacity root-capacity)))
+                             :stack-size stack-size)))
     client))

@@ -283,7 +283,7 @@
   (declare (ignore roots)) (incf (slot-value family 'majors)))
 (defun make-guest-runtime (&key (nursery-bytes 32768) (mature-bytes (* 16 32768))
                                (client-class 'guest-runtime)
-                               (stack-size 65536) (root-capacity 131072))
+                               (stack-size 65536))
   (let* ((domain (make-hosted-domain :class 'adapter:lisp-domain))
          (end (+ nursery-bytes mature-bytes))
          (memory (change-class (gm:make-guest-memory domain end) 'guest-memory))
@@ -293,7 +293,7 @@
          (family (progn (bind-write-barrier memory barrier)
                         (change-class (make-genimmix nursery mature barrier) 'guest-family)))
          (client (adapter:make-client family memory :class client-class
-                                     :stack-size stack-size :root-capacity root-capacity)))
+                                     :stack-size stack-size)))
     (install-arrays-and-symbols client)
     client))
 

@@ -73,4 +73,6 @@
       (unless (zerop (allocated-count mature)) (error "Closed GenImmix retained garbage"))
       640)))
 
-(defun entry () (+ (copying-entry) (immix-entry)))
+(defun entry ()
+  (clamsara.stream-roots-test:run)
+  (+ (copying-entry) (immix-entry)))

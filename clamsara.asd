@@ -129,7 +129,8 @@
   :serial t
   :components ((:file "test/engine") (:file "test/generations") (:file "test/generation-major")
                (:file "test/sticky") (:file "test/pending") (:file "test/generation-pending")
-               (:file "test/requests") (:file "test/remembered") (:file "test/genimmix"))
+               (:file "test/requests") (:file "test/remembered") (:file "test/genimmix")
+               (:file "test/stream-roots"))
   :perform (asdf:test-op (op system)
              (declare (ignore op system))
              (uiop:symbol-call '#:clamsara.engine-tests '#:run)
@@ -140,7 +141,9 @@
              (uiop:symbol-call '#:clamsara.engine-tests '#:run-generation-pending)
              (uiop:symbol-call '#:clamsara.engine-tests '#:run-requests)
              (uiop:symbol-call '#:clamsara.engine-tests '#:run-remembered)
-             (uiop:symbol-call '#:clamsara.engine-tests '#:run-genimmix)))
+             (uiop:symbol-call '#:clamsara.engine-tests '#:run-genimmix)
+             (uiop:symbol-call '#:clamsara.stream-roots-test '#:run)
+             (format t "~&Clamsara streaming roots: bitmap, repeated locations, borrowed handles, moving repair PASS.~%")))
 
 (asdf:defsystem #:clamsara/storage-audit
   :description "Cold physical-size accounting; SBCL adapter, no runtime dependency"

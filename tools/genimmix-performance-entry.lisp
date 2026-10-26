@@ -9,12 +9,14 @@
          (nursery (make-bounded-bump-allocator model 0 young 32
                     :requests (make-quantized-requests 16 16 32)))
          (mature (make-immix-allocator model young heap))
-         (barrier (make-immix-block-barrier mature)) (head nil))
+         (barrier (make-immix-line-barrier mature)) (head nil)
+         (bitmap (make-array 3 :element-type 'bit :initial-element 0)))
+    (setf (sbit bitmap 0) 1 (sbit bitmap 1) 1)
     (bind-write-barrier model barrier)
     (dotimes (i count)
       (setf head (allocate-node mature (vector head (- (1+ i))))))
     (values (make-genimmix nursery mature barrier :defragment defragment)
-            (make-vector-roots domain (vector head)))))
+            (clamsara.stream-roots-test:make-mapped-roots domain (vector head -91 head) bitmap))))
 
 (defun run-major (family roots)
   (acquire-protection (collector-domain family) family)
@@ -30,7 +32,7 @@
           (memory-copy-count (collector-model family))))
 (defun verify-case (family roots count)
   (assert (= (allocated-count (genimmix-mature family)) count))
-  (let ((reference (aref (root-values roots) 0)) (model (collector-model family)))
+  (let ((reference (aref (clamsara.stream-roots-test:root-words roots) 0)) (model (collector-model family)))
     (loop for id from count downto 1 do
       (assert (= (reference-field model reference 1) (- id)))
       (setf reference (reference-field model reference 0)))

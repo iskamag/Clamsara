@@ -102,7 +102,8 @@ general vectors, and strings have their own managed representation.
 A host caller must not reuse a raw reference copy after collection; keep values
 in guest variables or visited root locations. Runtimes cannot exchange raw
 references. Execution, collection and result operations require one exclusive
-caller. Heap and root/control capacity exhaustion signal errors.
+caller, including custody of shared host control objects. Heap and VM stack
+capacity exhaustion signal errors; there is no root-census capacity.
 
 ## Hosted performance sample
 
@@ -174,52 +175,42 @@ allocations each reported zero host bytes; the tests allow 128 KiB for runtime
 noise while rejecting the former per-call churn.
 
 
-## CPU profiling and root census
+## Direct root enumeration
 
-Set `CLAMSARA_PERF_PROFILE=cpu` when running the performance harness to add
-five sampled CPU runs per managed configuration. Profiles run separately from
-the unprofiled timing samples. The harness also reports `:roots-ms` for root
-enumeration and repair, already included in `:collector-ms`; do not add them.
+`map-execution-roots` streams writable stack, argument, binding, activation,
+and client root locations. It builds no census, source index, or per-root
+location objects. `root-capacity` has been removed from the execution/runtime
+constructors. The Clamsara bridge borrows one source/location for each callback;
+its designator is invalid after the callback returns.
 
-Before the root-census change, duplicate-root detection accounted for about
-30% of DIV2 CPU samples, 11% of DERIV and 2% of DESTRU. The census compared
-every new root with all earlier roots, including the entire live VM stack.
+Root enumeration may repeat a location. Collector marking/forwarding must be
+idempotent on already-repaired values, so aliases require no duplicate search.
+Physical root storage and the root/control topology stay stable while stopped.
+The visitor consumes each location synchronously and must not retain a borrowed
+owner/location designator. This contract also permits direct enumeration from
+compiler trace maps without any Maclina dependency.
 
-The first optimization recorded stack locations as a unique prefix, recognizing
-later visits by source identity and index. Other roots searched only the opaque
-suffix: O(N + M²) instead of O((N + M)²), for N stack and M other roots, using
-only an additional prefix count. The table below measures that earlier change.
+Host modules, function templates, native closures and native lexical cells
+have two traversal slots each. An intrusive FIFO walks shared/cyclic control
+graphs once and clears these slots on every exit. It allocates no queue nodes
+and reserves no capacity-sized buffers. Every user of shared host control
+objects must be stopped; overlapping control custody is rejected. These slots
+belong to compiler/interpreter infrastructure, not managed guest payloads.
 
-The current census additionally indexes opaque sources with a pre-sized host EQ
-hash table and fixed links. Location comparisons are confined to roots with the
-same source. Entries are removed on success or failure without clearing the
-entire capacity-sized table. This preserves the public root protocol and guest
-ownership; it is host root bookkeeping, not a native supervisor implementation.
-At the default 131,072-root capacity, its additional cold allocation is about
-3.03 MiB on the measured SBCL. See the GC-only report below for its timing and
-remaining per-source quadratic behavior.
+There is no preflight census or rollback promise. A provider or visitor may
+fail after earlier locations have been repaired. The collector then retains
+its protection and refuses execution; clearing temporary walk/bridge state
+does not authorize resumption. Tests explicitly fail during the repair pass.
 
-Fresh before/after medians, using the default heap and three warmed samples on
-the same Ryzen/SBCL setup, with only the census implementation changed:
+Tests cover repeated locations, distinct sources, cyclic/shared controls,
+foreign control custody, interrupted walks, reuse after an isolated visitor
+failure, and more than 131,072 roots. A warmed large walk asserts zero host
+allocation on SBCL. The independent bitmap provider in `test/stream-roots.lisp`
+checks moving repair with both stable addresses and borrowed designators;
+scalar words resembling pointers are excluded by the map. The same provider
+runs through Snowgrave closure and configured execution. This is a protocol
+fixture, not a native SICL or Mezzano binding.
 
-| Program | Total ms before → after | Collection ms before → after | Root ms before → after |
-| --- | ---: | ---: | ---: |
-| DIV2 | 1,032 → 812 | 429 → 166 | 366 → 107 |
-| DESTRU | 734 → 720 | 133 → 122 | 19 → 12 |
-| DERIV | 1,686 → 1,624 | 462 → 351 | 281 → 138 |
-
-DIV2 improved about 21% overall. The smaller total-time differences for DESTRU
-and DERIV should be treated cautiously: VM execution/dispatch and managed
-object access still dominate outside collection. DIV2's duplicate-check CPU
-share fell to about 5% in a separate post-change profile. Host allocation stayed
-approximately 11.4/13.0/37.5 MiB per call; this change does not move guest payloads
-onto the host or bypass the moving-root protocol.
-
-The root regressions explicitly cover repeated stack and external roots,
-distinct sources at the same index, explicitly registered stack words outside
-the live prefix, exact capacity, and reuse after prefix/suffix census failures.
-
-For GC-only pause distributions, exclusive phase timings, GC-selected CPU
-samples and controlled workload experiments, see the
-[isolated GC profile](maclina-gc-profile.md) and run
-`tools/maclina-gc-profile.lisp`.
+For measurements, see the [isolated GC profile](maclina-gc-profile.md).
+`CLAMSARA_PERF_PROFILE=cpu` adds separate sampled runs to the general workload
+harness. Its `:roots-ms` is already included in `:collector-ms`.

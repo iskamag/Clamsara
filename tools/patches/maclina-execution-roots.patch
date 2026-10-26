@@ -167,12 +167,49 @@ index f173cb6..157d388 100644
 +  :perform (asdf:test-op (operation component)
 +             (declare (ignore operation component))
 +             (uiop:symbol-call :maclina.execution-roots.test :run-tests)))
+diff --git a/structures.lisp b/structures.lisp
+index 9c4b5be..53b158f 100644
+--- a/structures.lisp
++++ b/structures.lisp
+@@ -2,7 +2,13 @@
+ 
+ (defvar *client*)
+ 
+-(defclass module ()
++;;; Intrusive traversal state belongs to host control objects, not guest data.
++;;; Exclusive execution custody covers every control object being walked.
++(defclass root-control ()
++  ((%root-walk-owner :initform cl:nil :accessor root-walk-owner)
++   (%root-walk-next :initform cl:nil :accessor root-walk-next)))
++
++(defclass module (root-control)
+   ((%bytecode :initarg :bytecode :reader bytecode)
+    (%literals :initarg :literals :accessor literals)
+    (%pc-map :initarg :pc-map :accessor pc-map)))
+@@ -12,7 +18,7 @@
+   (declare (ignore client))
+   (make-instance 'module :bytecode bytecode))
+ 
+-(defclass function (closer-mop:funcallable-standard-object)
++(defclass function (root-control closer-mop:funcallable-standard-object)
+   ((%module :initarg :module :accessor module)
+    (%locals-frame-size :initarg :locals-frame-size :reader locals-frame-size)
+    (%environment-size :initarg :environment-size :reader environment-size)
+@@ -57,7 +63,7 @@
+      fun (compute-instance-function client fun))
+     fun))
+ 
+-(defclass closure (closer-mop:funcallable-standard-object)
++(defclass closure (root-control closer-mop:funcallable-standard-object)
+   ((%template :initarg :template :reader template)
+    (%environment :initarg :environment :reader environment))
+   (:metaclass closer-mop:funcallable-standard-class))
 diff --git a/test/execution-roots.lisp b/test/execution-roots.lisp
 new file mode 100644
-index 0000000..6ecee45
+index 0000000..96e51ad
 --- /dev/null
 +++ b/test/execution-roots.lisp
-@@ -0,0 +1,230 @@
+@@ -0,0 +1,262 @@
 +(defpackage #:maclina.execution-roots.test
 +  (:use #:cl)
 +  (:export #:run-tests))
@@ -209,10 +246,9 @@ index 0000000..6ecee45
 +(defmethod clostrum-sys:operator-cell-makunbound ((client opaque-client) (cell opaque-cell))
 +  (setf (opaque-cell-boundp cell) nil (opaque-cell-value cell) nil))
 +
-+(defun fixture (root-capacity &optional (client (make-instance 'maclina.vm-cross:client)))
++(defun fixture (&optional (client (make-instance 'maclina.vm-cross:client)))
 +  (let* ((environment (make-instance 'clostrum-basic:run-time-environment))
-+         (execution (maclina.vm-cross:make-execution client :stack-size 4096
-+                                                    :root-capacity root-capacity))
++         (execution (maclina.vm-cross:make-execution client :stack-size 4096))
 +         (old (gensym "OLD")) (new (gensym "NEW"))
 +         (visitor (make-instance 'relocator :old old :new new)))
 +    (dolist (op '(let let* setq function block return-from unwind-protect catch throw quote if progn))
@@ -237,19 +273,22 @@ index 0000000..6ecee45
 +  (dotimes (i 3)
 +    (dolist (root (repeated-roots client))
 +      (maclina.vm-cross:visit-root visitor (car root) (cdr root)))))
-+(defclass incrementing-visitor () ())
-+(defmethod maclina.vm-cross:visit-root ((visitor incrementing-visitor) source location)
-+  (incf (maclina.vm-cross:root-value source location)))
++(defclass streaming-visitor ()
++  ((visits :initform 0 :accessor stream-visits)
++   (fail-at :initform nil :accessor stream-fail-at)))
++(defmethod maclina.vm-cross:visit-root ((visitor streaming-visitor) source location)
++  (incf (stream-visits visitor))
++  (when (eql (stream-visits visitor) (stream-fail-at visitor)) (error "Injected visitor failure"))
++  ;; Moving collectors similarly leave already-repaired values unchanged.
++  (when (eql (maclina.vm-cross:root-value source location) 0)
++    (setf (maclina.vm-cross:root-value source location) 1)))
 +
-+(defun test-stack-census ()
-+  ;; A VM unit fixture, not a client representation dependency. Repeated stack
-+  ;; roots, a stack word outside the live prefix, and a distinct vector at the
-+  ;; same index must each be repaired exactly once, at the exact capacity.
++(defun test-streaming-roots ()
 +  (let* ((client (make-instance 'repeated-roots-client :roots nil))
-+         (execution (maclina.vm-cross:make-execution client :stack-size 8 :root-capacity 6))
++         (execution (maclina.vm-cross:make-execution client :stack-size 8))
 +         (stack (maclina.vm-cross::vm-stack execution))
 +         (other (make-array 2 :initial-element 0))
-+         (visitor (make-instance 'incrementing-visitor)))
++         (visitor (make-instance 'streaming-visitor)))
 +    (setf (repeated-roots client) (list (cons stack 1) (cons stack 6) (cons other 1))
 +          (maclina.vm-cross::vm-stack-top execution) 4)
 +    (maclina.vm-cross:call-with-execution execution
@@ -258,58 +297,99 @@ index 0000000..6ecee45
 +        (maclina.vm-cross:map-execution-roots execution visitor)
 +        (assert (equalp stack #(1 1 1 1 0 0 1 0)))
 +        (assert (equalp other #(0 1)))
-+        ;; Both an overflow during prefix construction and an error after it
-+        ;; must clear census state before this execution is reused.
-+        (setf (maclina.vm-cross::vm-stack-top execution) 7)
++        (assert (= (stream-visits visitor) 13))
++        ;; A provider error may occur after earlier roots have been repaired.
++        ;; The walk releases its temporary state, never promises rollback.
++        (fill stack 0) (fill other 0) (setf (failp client) t)
 +        (assert (handler-case
 +                    (progn (maclina.vm-cross:map-execution-roots execution visitor) nil)
 +                  (error () t)))
-+        (setf (maclina.vm-cross::vm-stack-top execution) 4 (failp client) t)
-+        (assert (handler-case
-+                    (progn (maclina.vm-cross:map-execution-roots execution visitor) nil)
-+                  (error () t)))
++        (assert (= (aref stack 0) 1))
++        (assert (= (aref other 1) 0))
 +        (setf (failp client) nil)
-+        (fill stack 0) (fill other 0)
 +        (maclina.vm-cross:map-execution-roots execution visitor)
-+        (assert (equalp stack #(1 1 1 1 0 0 1 0)))
 +        (assert (equalp other #(0 1)))))))
 +
-+(defun test-source-index-census ()
-+  ;; EQ-distinct but EQUALP vectors must stay distinct. One source can have
-+  ;; several locations, each repeated in an interleaved enumeration order.
-+  (let* ((vectors (loop repeat 40 collect (make-array 3 :initial-element 0)))
-+         (roots (loop for location below 3 append
-+                  (loop for vector in vectors collect (cons vector location))))
-+         (client (make-instance 'repeated-roots-client :roots roots))
-+         (execution (maclina.vm-cross:make-execution client :root-capacity 120))
-+         (visitor (make-instance 'incrementing-visitor)))
-+    (maclina.vm-cross:call-with-execution execution
-+      (lambda ()
-+        (dotimes (pass 2)
++(defun test-control-walk ()
++  (let* ((module (make-instance 'maclina.machine:module :literals (vector nil 0)))
++         (template (make-instance 'maclina.machine:function :module module))
++         (cell (maclina.vm-cross::make-cell nil))
++         (closure (make-instance 'maclina.machine:closure :template template :environment (vector cell)))
++         (root (vector closure))
++         (client (make-instance 'repeated-roots-client :roots (list (cons root 0))))
++         (execution (maclina.vm-cross:make-execution client :stack-size 8))
++         (visitor (make-instance 'streaming-visitor)))
++    (setf (aref (maclina.machine:literals module) 0) module
++          (maclina.vm-cross::cell-value cell) closure)
++    (flet ((check-cleared ()
++             (dolist (object (list module template cell closure))
++               (assert (null (maclina.vm-cross::control-walk-owner object)))
++               (assert (null (maclina.vm-cross::control-walk-next object))))))
++      (maclina.vm-cross:call-with-execution execution
++        (lambda ()
++          ;; Error during traversal with both visited and pending objects.
++          (setf (stream-fail-at visitor) 4)
++          (assert (handler-case
++                      (progn (maclina.vm-cross:map-execution-roots execution visitor) nil)
++                    (error () t)))
++          (check-cleared)
++          (setf (stream-fail-at visitor) nil (stream-visits visitor) 0)
 +          (maclina.vm-cross:map-execution-roots execution visitor)
-+          (dolist (vector vectors) (assert (every (lambda (v) (= v (1+ pass))) vector))))))
-+    ;; Overflow after the index is populated must not repair any roots or
-+    ;; retain sources. Reuse then succeeds at exactly the configured bound.
-+    (setf (repeated-roots client) (append roots (list (cons (vector 0) 0))))
++          (assert (= (aref (maclina.machine:literals module) 1) 1))
++          (assert (= (stream-visits visitor) 7))
++          (check-cleared)
++          ;; Foreign custody is refused without clearing someone else's mark.
++          (setf (maclina.vm-cross::control-walk-owner closure) :foreign)
++          (unwind-protect
++               (progn
++                 (assert (handler-case
++                             (progn (maclina.vm-cross:map-execution-roots execution visitor) nil)
++                           (error () t)))
++                 (assert (eq (maclina.vm-cross::control-walk-owner closure) :foreign)))
++            (setf (maclina.vm-cross::control-walk-owner closure) nil))
++          (maclina.vm-cross:map-execution-roots execution visitor)
++          (check-cleared)
++          #+sbcl
++          (let ((before (sb-ext:get-bytes-consed)))
++            (dotimes (i 1000) (maclina.vm-cross:map-execution-roots execution visitor))
++            (assert (zerop (- (sb-ext:get-bytes-consed) before)))))))))
++
++(defun test-stream-storage ()
++  (let* ((roots (make-array 131073 :initial-element 0))
++         (client (make-instance 'repeated-roots-client :roots (list (cons roots 0))))
++         (execution (maclina.vm-cross:make-execution client :stack-size 8))
++         (visitor (make-instance 'streaming-visitor)))
++    #+sbcl
++    (let* ((instances (make-array 1000)) (before (sb-ext:get-bytes-consed)))
++      ;; Retain the executions so neither allocation elimination nor a tiny
++      ;; batch within an existing allocation region can hide the storage.
++      (dotimes (i (length instances))
++        (setf (aref instances i) (maclina.vm-cross:make-execution client :stack-size 8))
++        ;; Fail early if capacity-sized backing is accidentally reintroduced.
++        (assert (< (- (sb-ext:get-bytes-consed) before) (* (length instances) 4096))))
++      (let ((bytes (- (sb-ext:get-bytes-consed) before)))
++        (assert (< bytes (* (length instances) 4096)))
++        (assert (not (eq (aref instances 0) (aref instances 999))))
++        (format t "~&MACLINA-ROOT-STORAGE small execution construction ~,1F bytes/execution~%"
++                (/ bytes (float (length instances))))))
++    ;; Exceed the old fixed census capacity using real writable locations.
++    (setf (repeated-roots client) (loop for i below (length roots) collect (cons roots i)))
 +    (maclina.vm-cross:call-with-execution execution
 +      (lambda ()
-+        (assert (handler-case
-+                    (progn (maclina.vm-cross:map-execution-roots execution visitor) nil)
-+                  (error () t)))
-+        (assert (zerop (hash-table-count
-+                       (maclina.vm-cross::census-by-source
-+                        (maclina.vm-cross::vm-root-census execution)))))
-+        (dolist (vector vectors) (assert (every (lambda (v) (= v 2)) vector)))
-+        (setf (repeated-roots client) roots)
 +        (maclina.vm-cross:map-execution-roots execution visitor)
-+        (dolist (vector vectors) (assert (every (lambda (v) (= v 3)) vector)))))))
++        (assert (every (lambda (v) (= v 1)) roots))
++        #+sbcl
++        (let ((before (sb-ext:get-bytes-consed)))
++          (dotimes (i 3) (maclina.vm-cross:map-execution-roots execution visitor))
++          (assert (zerop (- (sb-ext:get-bytes-consed) before))))))))
 +
 +(defun run-tests ()
-+  (test-source-index-census)
-+  (test-stack-census)
++  (test-streaming-roots)
++  (test-control-walk)
++  (test-stream-storage)
 +  ;; Global cells are an opaque Clostrum protocol, not necessarily host conses.
 +  (multiple-value-bind (client environment execution visitor)
-+      (fixture 4096 (make-instance 'opaque-client))
++      (fixture (make-instance 'opaque-client))
 +    (declare (ignore visitor))
 +    (clostrum:make-parameter client environment '*special* 1)
 +    (maclina.vm-cross:call-with-execution execution
@@ -332,14 +412,14 @@ index 0000000..6ecee45
 +                  (target))
 +              (let ((tag (source)))
 +                (eq (catch tag (safepoint) (throw tag tag)) (target)))))
-+    (multiple-value-bind (client environment execution visitor) (fixture 4096)
++    (multiple-value-bind (client environment execution visitor) (fixture)
 +      (maclina.vm-cross:call-with-execution execution
 +        (lambda ()
 +          (assert (maclina.compile:eval form environment client))
 +          (assert (plusp (repairs visitor)))))))
 +  ;; Native APPLY may let an &REST list escape. It must own its list, not
 +  ;; retain the VM's borrowed argument storage after the instruction returns.
-+  (multiple-value-bind (client environment execution visitor) (fixture 4096)
++  (multiple-value-bind (client environment execution visitor) (fixture)
 +    (declare (ignore visitor))
 +    (setf (clostrum:fdefinition client environment 'retain-arguments)
 +          (lambda (&rest arguments) arguments))
@@ -352,7 +432,7 @@ index 0000000..6ecee45
 +          (assert (equal '(1 2 3) retained))))))
 +  ;; CATCH must join normal and exceptional paths in all value contexts and
 +  ;; discard incomplete call operands. This failed before the compiler repair.
-+  (multiple-value-bind (client environment execution visitor) (fixture 4096)
++  (multiple-value-bind (client environment execution visitor) (fixture)
 +    (declare (ignore visitor))
 +    (maclina.vm-cross:call-with-execution execution
 +      (lambda ()
@@ -377,19 +457,8 @@ index 0000000..6ecee45
 +      (assert (= 17 (maclina.compile:eval form nil))))
 +    (assert (equal '(7 8) (multiple-value-list
 +                           (maclina.compile:eval '(catch 'tag (throw 'tag (values 7 8))) nil)))))
-+  ;; A census capacity failure clears custody; the same execution can run again.
-+  (multiple-value-bind (client environment execution visitor) (fixture 1)
-+    (declare (ignore visitor))
-+    (maclina.vm-cross:call-with-execution execution
-+      (lambda ()
-+        (assert (handler-case
-+                    (progn (maclina.compile:eval '(let ((x (source))) (safepoint) x)
-+                                                environment client) nil)
-+                  (error () t)))
-+        (assert (= 17 (maclina.compile:eval '(+ 10 7) environment client)))))
-+    (maclina.vm-cross:clear-execution-results execution))
 +  ;; Required-argument carrier slots must not hide a global SPECIAL declaration.
-+  (multiple-value-bind (client environment execution visitor) (fixture 4096)
++  (multiple-value-bind (client environment execution visitor) (fixture)
 +    (declare (ignore visitor))
 +    (clostrum:make-parameter client environment '*special* 0)
 +    (maclina.vm-cross:call-with-execution execution
@@ -401,27 +470,21 @@ index 0000000..6ecee45
 +                                               (funcall read-current)))
 +                                   17))
 +                       environment client))))))
-+  (format t "~&MACLINA-EXECUTION-ROOTS repair/captures/cleanup/catch/capacity PASS~%")
++  (format t "~&MACLINA-EXECUTION-ROOTS repair/captures/cleanup/catch/stream/cycles/failure PASS~%")
 +  t)
 diff --git a/vm-cross-roots.lisp b/vm-cross-roots.lisp
 new file mode 100644
-index 0000000..c5e6aea
+index 0000000..b59cb9a
 --- /dev/null
 +++ b/vm-cross-roots.lisp
-@@ -0,0 +1,167 @@
+@@ -0,0 +1,145 @@
 +(in-package #:maclina.vm-cross)
 +
 +;;; Hosted execution custody. The caller serializes execution and collection;
 +;;; this interface neither stops native threads nor exposes VM storage layout.
-+(defun make-execution (client &key (stack-size 65536) (root-capacity 131072))
-+  (let ((execution
-+          (make-vm :client client :stack (make-array stack-size :initial-element nil)
-+                   :root-sources (make-array root-capacity :initial-element nil)
-+                   :root-locations (make-array root-capacity :initial-element nil)
-+                   :root-controls (make-array root-capacity :initial-element nil))))
-+    (setf (vm-root-census execution) (make-instance 'root-census :execution execution
-+                     :by-source (make-hash-table :test #'eq :size root-capacity :rehash-threshold 1.0)
-+                     :next (make-array root-capacity :element-type 'fixnum :initial-element 0)))
++(defun make-execution (client &key (stack-size 65536))
++  (let ((execution (make-vm :client client :stack (make-array stack-size :initial-element nil))))
++    (setf (vm-root-walker execution) (make-instance 'root-walker :execution execution))
 +    execution))
 +
 +(defun call-with-execution (execution thunk)
@@ -436,7 +499,9 @@ index 0000000..c5e6aea
 +
 +(defgeneric visit-root (visitor source location)
 +  (:documentation "Visit one writable borrowed root. SOURCE/LOCATION are opaque;
-+access them only through ROOT-VALUE, during MAP-EXECUTION-ROOTS."))
++access them only through ROOT-VALUE, during this visit. Enumeration may repeat
++locations: a collector visitor must be idempotent on already-repaired values.
++No execution, allocation, or change to root/control topology is allowed."))
 +(defgeneric root-value (source location))
 +(defgeneric (setf root-value) (value source location))
 +(defgeneric map-client-roots (client visitor)
@@ -465,119 +530,101 @@ index 0000000..c5e6aea
 +(defmethod (setf root-value) (value (source protection-dynenv) (location (eql :cleanup)))
 +  (setf (protection-dynenv-cleanup source) value))
 +
-+(defclass root-census ()
-+  ((execution :initarg :execution :reader census-execution)
-+   (by-source :initarg :by-source :reader census-by-source)
-+   (next :initarg :next :reader census-next)
-+   (count :initform 0 :accessor census-count)
-+   (stack-count :initform 0 :accessor census-stack-count)
-+   (controls :initform 0 :accessor census-controls)))
++(defclass root-walker ()
++  ((execution :initarg :execution :reader walker-execution)
++   (visitor :initform nil :accessor walker-visitor)
++   (head :initform nil :accessor walker-head)
++   (tail :initform nil :accessor walker-tail)))
 +
-+(defun enqueue-control (census value)
-+  (when (typep value '(or m:module m:function m:closure cell))
-+    (let* ((queue (vm-root-controls (census-execution census)))
-+           (count (census-controls census)))
-+      (unless (position value queue :end count :test #'eq)
-+        (when (= count (length queue)) (error "VM control root capacity exhausted"))
-+        (setf (aref queue count) value (census-controls census) (1+ count))))))
++(defgeneric control-walk-owner (control))
++(defgeneric (setf control-walk-owner) (owner control))
++(defgeneric control-walk-next (control))
++(defgeneric (setf control-walk-next) (next control))
++(defmethod control-walk-owner ((control m::root-control)) (m::root-walk-owner control))
++(defmethod (setf control-walk-owner) (owner (control m::root-control))
++  (setf (m::root-walk-owner control) owner))
++(defmethod control-walk-next ((control m::root-control)) (m::root-walk-next control))
++(defmethod (setf control-walk-next) (next (control m::root-control))
++  (setf (m::root-walk-next control) next))
++(defmethod control-walk-owner ((control cell)) (cell-root-walk-owner control))
++(defmethod (setf control-walk-owner) (owner (control cell))
++  (setf (cell-root-walk-owner control) owner))
++(defmethod control-walk-next ((control cell)) (cell-root-walk-next control))
++(defmethod (setf control-walk-next) (next (control cell))
++  (setf (cell-root-walk-next control) next))
 +
-+(defun record-root (census source location &optional head)
-+  (let* ((execution (census-execution census))
-+         (sources (vm-root-sources execution))
-+         (locations (vm-root-locations execution))
-+         (count (census-count census)))
-+    (declare (type simple-vector sources locations))
-+    (when (= count (length sources)) (error "VM root capacity exhausted"))
-+    (setf (aref sources count) source (aref locations count) location
-+          (census-count census) (1+ count))
-+    ;; HEAD is a one-based link (zero terminates), or NIL for the dense stack
-+    ;; prefix. The EQ index is host root bookkeeping, never guest payload.
-+    (when head
-+      (setf (aref (census-next census) count) head
-+            (gethash source (census-by-source census)) (1+ count)))
-+    (enqueue-control census (root-value source location))))
++(defun enqueue-control (walker value)
++  (when (typep value '(or m::root-control cell))
++    (let ((owner (control-walk-owner value)))
++      (cond ((eq owner walker))
++            (owner (error "Host control object is borrowed by another root walk"))
++            (t
++             (if (walker-tail walker)
++                 (setf (control-walk-next (walker-tail walker)) value)
++                 (setf (walker-head walker) value))
++             (setf (walker-tail walker) value
++                   (control-walk-owner value) walker))))))
 +
-+(defmethod visit-root ((census root-census) source location)
-+  (let* ((execution (census-execution census))
-+         (locations (vm-root-locations execution))
-+         (next (census-next census))
-+         (stack-count (census-stack-count census)))
-+    (declare (type simple-vector locations) (type (simple-array fixnum (*)) next))
-+    ;; The dense stack prefix has implicit identities. Other opaque roots are
-+    ;; indexed by EQ source; only locations belonging to that source need an
-+    ;; EQL comparison. Never hash or inspect the contents of a root source.
-+    (unless (and (eq source (vm-stack execution))
-+                 (typep location '(integer 0)) (< location stack-count))
-+      (let ((head (gethash source (census-by-source census) 0)))
-+        (unless (loop for link of-type fixnum = head then (aref next (1- link))
-+                      until (zerop link)
-+                      thereis (eql location (aref locations (1- link))))
-+          (record-root census source location head))))))
++(defmethod visit-root ((walker root-walker) source location)
++  ;; Discover host control edges before repair. The visitor repairs guest
++  ;; values, and must not replace or mutate the host control graph.
++  (enqueue-control walker (root-value source location))
++  (visit-root (walker-visitor walker) source location))
 +
-+(defun census-vector (census vector &optional (end (length vector)))
-+  (dotimes (index end) (visit-root census vector index)))
-+(defun census-list (census list)
-+  (loop for cell on list do (visit-root census cell :car)))
++(defun walk-root-vector (walker vector &optional (end (length vector)))
++  (dotimes (index end) (visit-root walker vector index)))
++(defun walk-root-list (walker list)
++  (loop for cell on list do (visit-root walker cell :car)))
 +
-+(defun census-execution-roots (census)
-+  (let ((execution (census-execution census)))
-+    ;; Stack indices are unique by construction. Record this dense prefix in
-+    ;; linear time, instead of comparing every index with all earlier roots.
-+    (dotimes (index (vm-stack-top execution))
-+      (record-root census (vm-stack execution) index))
-+    (setf (census-stack-count census) (census-count census))
-+    (census-list census (vm-values execution))
-+    (dolist (args (vm-native-arguments execution)) (census-list census args))
-+    (dolist (values (vm-saved-values execution)) (census-list census values))
++(defun walk-execution-roots (walker)
++  (let ((execution (walker-execution walker)))
++    (walk-root-vector walker (vm-stack execution) (vm-stack-top execution))
++    (walk-root-list walker (vm-values execution))
++    (dolist (args (vm-native-arguments execution)) (walk-root-list walker args))
++    (dolist (values (vm-saved-values execution)) (walk-root-list walker values))
 +    (dolist (frame (vm-root-frames execution))
-+      (enqueue-control census (aref frame 0))
-+      (map-activation-roots (vm-client execution) census frame 1))
++      (enqueue-control walker (aref frame 0))
++      (map-activation-roots (vm-client execution) walker frame 1))
 +    (dolist (dynenv (vm-dynenv-stack execution))
 +      (typecase dynenv
-+        (sbind-dynenv (visit-root census (sbind-dynenv-cell dynenv) :car))
++        (sbind-dynenv (visit-root walker (sbind-dynenv-cell dynenv) :car))
 +        (progv-dynenv
-+         (dolist (pair (progv-dynenv-mapping dynenv)) (visit-root census (cdr pair) :car)))
-+        (catch-dynenv (visit-root census dynenv :tag))
-+        (protection-dynenv (visit-root census dynenv :cleanup))))
-+    (map-client-roots (vm-client execution) census)
-+    (loop for index from 0 while (< index (census-controls census))
-+          for object = (aref (vm-root-controls execution) index) do
++         (dolist (pair (progv-dynenv-mapping dynenv)) (visit-root walker (cdr pair) :car)))
++        (catch-dynenv (visit-root walker dynenv :tag))
++        (protection-dynenv (visit-root walker dynenv :cleanup))))
++    (map-client-roots (vm-client execution) walker)
++    ;; An intrusive FIFO is both the work queue and the cleanup list. Marks
++    ;; persist until the walk ends, so cycles and shared modules terminate.
++    (loop for object = (walker-head walker) then (control-walk-next object)
++          while object do
 +      (etypecase object
-+        (m:function (enqueue-control census (m:module object)))
-+        (m:module (census-vector census (m:literals object)))
++        (m:function (enqueue-control walker (m:module object)))
++        (m:module (walk-root-vector walker (m:literals object)))
 +        (m:closure
-+         (enqueue-control census (m:template object))
-+         (census-vector census (m:environment object)))
-+        (cell (visit-root census object :value))))))
++         (enqueue-control walker (m:template object))
++         (walk-root-vector walker (m:environment object)))
++        (cell (visit-root walker object :value))))))
 +
 +(defun map-execution-roots (execution visitor)
-+  "Enumerate all known VM/control and client roots, once per physical location.
-+The caller must hold exclusive execution custody. No arbitrary host closure or
-+container is scanned. Native allocating entries must root their own local copies.
-+The complete census precedes any repair. Its bounded scratch is cleared on exit."
++  "Stream writable VM/control and client roots under exclusive custody.
++Locations may repeat; the visitor must tolerate already-repaired values.
++All users of shared host control objects must be stopped. No arbitrary host
++closure or container is scanned. Native allocating entries root local copies.
++Failure can follow partial repair: the collector must retain protection.
++Traversal links are cleared on every exit; no root census or scratch allocation."
 +  (unless (and (eq execution *vm*) (not (vm-enumerating-roots execution)))
 +    (error "Root enumeration requires the current, non-enumerating execution"))
-+  (let ((census (vm-root-census execution)))
-+    (unless census (error "Execution was not provisioned for root enumeration"))
-+    (setf (vm-enumerating-roots execution) t)
-+    (unwind-protect
-+         (progn
-+           (census-execution-roots census)
-+           (dotimes (index (census-count census))
-+             (visit-root visitor (aref (vm-root-sources execution) index)
-+                                 (aref (vm-root-locations execution) index))))
-+      ;; Clear only populated entries, not a capacity-sized table on every
-+      ;; short pause. REMHASH also releases source custody after failed census.
-+      (loop for index from (census-stack-count census) below (census-count census)
-+            do (remhash (aref (vm-root-sources execution) index) (census-by-source census)))
-+      (fill (vm-root-sources execution) nil :end (census-count census))
-+      (fill (vm-root-locations execution) nil :end (census-count census))
-+      (fill (vm-root-controls execution) nil :end (census-controls census))
-+      (setf (census-count census) 0 (census-stack-count census) 0
-+            (census-controls census) 0
-+            (vm-enumerating-roots execution) nil))))
++  (let ((walker (vm-root-walker execution)))
++    (unless walker (error "Execution was not provisioned for root enumeration"))
++    (setf (vm-enumerating-roots execution) t (walker-visitor walker) visitor)
++    (unwind-protect (walk-execution-roots walker)
++      (loop for object = (walker-head walker) then next
++            while object for next = (control-walk-next object) do
++        (setf (control-walk-next object) nil (control-walk-owner object) nil))
++      (setf (walker-head walker) nil (walker-tail walker) nil
++            (walker-visitor walker) nil (vm-enumerating-roots execution) nil))))
 diff --git a/vm-cross.lisp b/vm-cross.lisp
-index 6723d8c..4d24f77 100644
+index 6723d8c..65ce608 100644
 --- a/vm-cross.lisp
 +++ b/vm-cross.lisp
 @@ -6,7 +6,14 @@
@@ -660,22 +707,19 @@ index 6723d8c..4d24f77 100644
  (defgeneric listify-rest-args (client nfixed stack argsi nargs)
    (:documentation
     "Construct the rest argument list for CLIENT from STACK[ARGSI+NFIXED,
-@@ -42,6 +107,14 @@ that heap's root protocol. This entry handles both short and long bytecodes."))
+@@ -42,6 +107,11 @@ that heap's root protocol. This entry handles both short and long bytecodes."))
    (cons name (clostrum:ensure-variable-cell client env name)))
  
  (defstruct vm
 +  (root-frames nil)
 +  (native-arguments nil)
 +  (saved-values nil)
-+  (root-sources #())
-+  (root-locations #())
-+  (root-controls #())
-+  (root-census nil)
++  (root-walker nil)
 +  (enumerating-roots nil)
    (values nil :type list)
    (stack #() :type simple-vector)
    (stack-top 0 :type (and unsigned-byte fixnum))
-@@ -55,6 +128,20 @@ that heap's root protocol. This entry handles both short and long bytecodes."))
+@@ -55,9 +125,23 @@ that heap's root protocol. This entry handles both short and long bytecodes."))
  (defvar *vm*)
  (declaim (type vm *vm*))
  
@@ -695,8 +739,12 @@ index 6723d8c..4d24f77 100644
 +
  (defvar *trace* nil)
  
- (defstruct (cell (:constructor make-cell (value))) value)
-@@ -104,7 +191,7 @@ that heap's root protocol. This entry handles both short and long bytecodes."))
+-(defstruct (cell (:constructor make-cell (value))) value)
++(defstruct (cell (:constructor make-cell (value))) value root-walk-owner root-walk-next)
+ (defvar *unbound* (vm:make-unbound-marker))
+ 
+ (defvar *timeout* nil)
+@@ -104,7 +188,7 @@ that heap's root protocol. This entry handles both short and long bytecodes."))
  (defstruct (protection-dynenv (:include dynenv)
                                (:constructor make-protection-dynenv
                                    (cleanup)))
@@ -705,7 +753,7 @@ index 6723d8c..4d24f77 100644
  
  ;;; For uniformity, we put a Clostrum-style cell into these structs.
  (defun make-sbind-dynenv (global-cell value)
-@@ -120,7 +207,9 @@ that heap's root protocol. This entry handles both short and long bytecodes."))
+@@ -120,7 +204,9 @@ that heap's root protocol. This entry handles both short and long bytecodes."))
          finally (return (%make-progv-dynenv mapping))))
  
  (defun %progv (client env varnames values)
@@ -716,7 +764,7 @@ index 6723d8c..4d24f77 100644
             (loop for symbol in varnames
                                     collect (clostrum:ensure-variable-cell
                                              client env symbol)))
-@@ -144,22 +233,45 @@ that heap's root protocol. This entry handles both short and long bytecodes."))
+@@ -144,22 +230,45 @@ that heap's root protocol. This entry handles both short and long bytecodes."))
          (incf (vm-stack-top vm)))
        (setf (vm-arg-count vm) (length args))
        ;; Save the previous frame pointer and pc
@@ -769,7 +817,7 @@ index 6723d8c..4d24f77 100644
  (defun initialize-vm (stack-size &optional (client m:*client*))
    (setf *vm*
          (make-vm :stack (make-array stack-size)
-@@ -177,34 +289,38 @@ that heap's root protocol. This entry handles both short and long bytecodes."))
+@@ -177,34 +286,38 @@ that heap's root protocol. This entry handles both short and long bytecodes."))
          do (typecase de
               (sbind-dynenv
                (when (eq global-cell (sbind-dynenv-global-cell de))
@@ -822,7 +870,7 @@ index 6723d8c..4d24f77 100644
    symbol)
  
  ;;; Unwind to the VM frame represented by rtag at ip new-ip,
-@@ -232,9 +348,13 @@ that heap's root protocol. This entry handles both short and long bytecodes."))
+@@ -232,9 +345,13 @@ that heap's root protocol. This entry handles both short and long bytecodes."))
               (typecase de
                 (protection-dynenv
                  ;; Preserve values
@@ -839,7 +887,7 @@ index 6723d8c..4d24f77 100644
    (throw rtag new-ip))
  
  (define-condition out-of-extent-unwind (control-error)
-@@ -276,8 +396,8 @@ that heap's root protocol. This entry handles both short and long bytecodes."))
+@@ -276,8 +393,8 @@ that heap's root protocol. This entry handles both short and long bytecodes."))
              ;; We take the max for partial frames.
              (subseq stack frame-end (max sp frame-end)))))
  
@@ -850,7 +898,7 @@ index 6723d8c..4d24f77 100644
             (type (unsigned-byte 16) frame-size)
             (optimize debug))
    (let* ((bytecode (m:bytecode module))
-@@ -335,19 +455,34 @@ that heap's root protocol. This entry handles both short and long bytecodes."))
+@@ -335,19 +452,34 @@ that heap's root protocol. This entry handles both short and long bytecodes."))
               (constant (index)
                 ;;(declare (optimize (safety 0)))
                 (aref constants index))
@@ -891,7 +939,7 @@ index 6723d8c..4d24f77 100644
               (call-fixed (nargs mvals)
                 (case mvals
                   ((0) (call nargs))
-@@ -355,7 +490,7 @@ that heap's root protocol. This entry handles both short and long bytecodes."))
+@@ -355,7 +487,7 @@ that heap's root protocol. This entry handles both short and long bytecodes."))
                                              0 mvals)))))
               (mv-call () (call (spop))))
        (declare (inline stack (setf stack) local (setf local) spush spop bind
@@ -900,7 +948,7 @@ index 6723d8c..4d24f77 100644
                         call mv-call call-fixed
                         next-code-signed next-code-signed-16
                         next-code-signed-24))
-@@ -378,11 +513,12 @@ that heap's root protocol. This entry handles both short and long bytecodes."))
+@@ -378,11 +510,12 @@ that heap's root protocol. This entry handles both short and long bytecodes."))
           ;; We use CATCH instead of BLOCK on the theory that BLOCK
           ;; will have to allocate each loop, but well, I suspect
           ;; CATCH will too generally.
@@ -914,7 +962,7 @@ index 6723d8c..4d24f77 100644
                     ((#.m:closure) (spush (closure (next-code))) (incf ip))
                     ((#.m:call)
                      (setf (vm-values vm)
-@@ -397,29 +533,28 @@ that heap's root protocol. This entry handles both short and long bytecodes."))
+@@ -397,29 +530,28 @@ that heap's root protocol. This entry handles both short and long bytecodes."))
                     ((#.m:set)
                      (setf (local (next-code)) (spop))
                      (incf ip))
@@ -953,7 +1001,7 @@ index 6723d8c..4d24f77 100644
                      (incf ip))
                     ((#.m:return)
                      ;; Assert that all temporaries are popped off..
-@@ -464,6 +599,7 @@ that heap's root protocol. This entry handles both short and long bytecodes."))
+@@ -464,6 +596,7 @@ that heap's root protocol. This entry handles both short and long bytecodes."))
                                                      (vm-arg-count vm)))
                      (incf ip))
                     ((#.m:listify-rest-args)
@@ -961,7 +1009,7 @@ index 6723d8c..4d24f77 100644
                      (spush
                       (listify-rest-args
                        (vm-client vm) (next-code) stack (vm-args vm) (vm-arg-count vm)))
-@@ -472,12 +608,12 @@ that heap's root protocol. This entry handles both short and long bytecodes."))
+@@ -472,12 +605,12 @@ that heap's root protocol. This entry handles both short and long bytecodes."))
                      (let ((nfixed (next-code)) (key-count-info (next-code))
                            (key-literal-start (next-code)))
                        (setf sp
@@ -977,7 +1025,7 @@ index 6723d8c..4d24f77 100644
                      (incf ip))
                     ((#.m:save-sp)
                      (setf (local (next-code)) sp)
-@@ -488,7 +624,7 @@ that heap's root protocol. This entry handles both short and long bytecodes."))
+@@ -488,7 +621,7 @@ that heap's root protocol. This entry handles both short and long bytecodes."))
                     ((#.m:entry)
                      (let ((de (make-entry-dynenv tag)))
                        (push de (vm-dynenv-stack vm))
@@ -986,7 +1034,7 @@ index 6723d8c..4d24f77 100644
                        (incf ip)))
                     ((#.m:catch-8)
                      (let* ((target (+ ip (next-code-signed)))
-@@ -512,13 +648,13 @@ that heap's root protocol. This entry handles both short and long bytecodes."))
+@@ -512,13 +645,13 @@ that heap's root protocol. This entry handles both short and long bytecodes."))
                      (incf ip))
                     ((#.m:exit-8)
                      (incf ip (next-code-signed))
@@ -1003,7 +1051,7 @@ index 6723d8c..4d24f77 100644
                     ((#.m:entry-close)
                      (pop (vm-dynenv-stack vm))
                      (incf ip))
-@@ -575,7 +711,8 @@ that heap's root protocol. This entry handles both short and long bytecodes."))
+@@ -575,7 +708,8 @@ that heap's root protocol. This entry handles both short and long bytecodes."))
                                                     0 mvals)))))
                      (incf ip))
                     ((#.m:fdefinition #.m:called-fdefinition)
@@ -1013,7 +1061,7 @@ index 6723d8c..4d24f77 100644
                     ((#.m:nil) (spush nil) (incf ip))
                     ((#.m:eq) (spush (eq (spop) (spop))) (incf ip))
                     ((#.m:pop) (setf (vm-values vm) (list (spop))) (incf ip))
-@@ -583,20 +720,13 @@ that heap's root protocol. This entry handles both short and long bytecodes."))
+@@ -583,20 +717,13 @@ that heap's root protocol. This entry handles both short and long bytecodes."))
                     ((#.m:dup)
                      (let ((v (spop))) (spush v) (spush v)) (incf ip))
                     ((#.m:fdesignator)
@@ -1039,7 +1087,7 @@ index 6723d8c..4d24f77 100644
                             (cleanup-thunk
                               (m:make-closure
                                (vm-client vm) template
-@@ -608,19 +738,24 @@ that heap's root protocol. This entry handles both short and long bytecodes."))
+@@ -608,19 +735,24 @@ that heap's root protocol. This entry handles both short and long bytecodes."))
                      (let ((de (pop (vm-dynenv-stack vm)))
                            ;; Preserve values,
                            ;; in case the thunk messes with them.
@@ -1069,7 +1117,7 @@ index 6723d8c..4d24f77 100644
                        (#.m:closure (spush (closure (next-long))) (incf ip))
                        (#.m:call
                         (setf (vm-values vm)
-@@ -632,24 +767,23 @@ that heap's root protocol. This entry handles both short and long bytecodes."))
+@@ -632,24 +764,23 @@ that heap's root protocol. This entry handles both short and long bytecodes."))
                        (#.m:bind (bind (next-long) (next-long)) (incf ip))
                        (#.m:set (setf (local (next-long)) (spop)) (incf ip))
                        (#.m:make-closure
@@ -1101,7 +1149,7 @@ index 6723d8c..4d24f77 100644
                        (#.m:bind-required-args
                         (vm:bind-required-args (next-long)
                                                stack bp (vm-args vm))
-@@ -660,6 +794,7 @@ that heap's root protocol. This entry handles both short and long bytecodes."))
+@@ -660,6 +791,7 @@ that heap's root protocol. This entry handles both short and long bytecodes."))
                                   stack sp (vm-args vm) (vm-arg-count vm)))
                         (incf ip))
                        (#.m:listify-rest-args
@@ -1109,7 +1157,7 @@ index 6723d8c..4d24f77 100644
                         (spush
                          (listify-rest-args
                           (vm-client vm) (next-long) stack (vm-args vm) (vm-arg-count vm)))
-@@ -668,12 +803,12 @@ that heap's root protocol. This entry handles both short and long bytecodes."))
+@@ -668,12 +800,12 @@ that heap's root protocol. This entry handles both short and long bytecodes."))
                         (let ((nfixed (next-long)) (key-count-info (next-long))
                               (key-literal-start (next-long)))
                           (setf sp
@@ -1125,7 +1173,7 @@ index 6723d8c..4d24f77 100644
                         (incf ip))
                        (#.m:check-arg-count-<=
                         (vm:check-arg-count-<= (vm-arg-count vm) (next-long))
-@@ -685,7 +820,8 @@ that heap's root protocol. This entry handles both short and long bytecodes."))
+@@ -685,7 +817,8 @@ that heap's root protocol. This entry handles both short and long bytecodes."))
                         (vm:check-arg-count-= (vm-arg-count vm) (next-long))
                         (incf ip))
                        ((#.m:fdefinition #.m:called-fdefinition)
@@ -1135,7 +1183,7 @@ index 6723d8c..4d24f77 100644
                        (otherwise
                         (error 'm:unknown-long-opcode :opcode (code)))))
                     (otherwise
-@@ -731,9 +867,12 @@ that heap's root protocol. This entry handles both short and long bytecodes."))
+@@ -731,9 +864,12 @@ that heap's root protocol. This entry handles both short and long bytecodes."))
    (%makunbound symbol (clostrum:ensure-variable-cell client env symbol)))
  
  (defmethod m:call-with-progv ((client client) env symbols values thunk)

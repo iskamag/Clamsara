@@ -70,10 +70,12 @@ This provider may use source storage or explicitly provisioned side storage."))
   (:documentation "Visit strong pointer locations, once each, with borrowed
 OWNER and LOCATION arguments. No list, closure, or location object is built."))
 (defgeneric map-root-references (roots visitor)
-  (:documentation "Visit every protected strong external root location.
-Locations and their storage remain valid throughout the family operation;
-repeated enumeration under the same protection covers the same locations.
-Visitors may be borrowed phase visitors rather than lifecycle collectors."))
+  (:documentation "Visit every protected strong external root location. Physical root storage
+remains stable throughout the family operation; repeated enumeration under the
+same protection covers the same locations. OWNER/LOCATION designators may be
+borrowed for one VISIT-REFERENCE callback and must not be retained by visitors.
+Repeated locations are allowed: marking and forwarding must be idempotent on
+already-repaired values. Visitors may be borrowed phase visitors."))
 (defgeneric load-reference (owner location))
 (defgeneric store-reference (owner location value))
 (defgeneric reference-location-address (model location)
@@ -90,7 +92,10 @@ directly. Raw stores by mutators require their own admitted barrier protocol."))
 (defgeneric retire-region (model base limit)
   (:documentation "Retire representation-owned auxiliary state for a dead
 region before allocator reuse. No per-object retirement walk is prescribed."))
-(defgeneric visit-reference (visitor owner location))
+(defgeneric visit-reference (visitor owner location)
+  (:documentation "Visit one borrowed writable reference location. Consume OWNER
+and LOCATION synchronously; do not retain them beyond this callback. Root
+providers may repeat a location, including after its value has been repaired."))
 
 ;;; These are cold bindings, not a runtime resource graph. Transient facts
 ;;; can be shared by serialized collectors; persistent facts require one user.

@@ -25,7 +25,8 @@
 
 (let* ((files (append (source-files (asdf:find-system :clamsara))
                       (source-files (asdf:find-system :clamsara/word-memory))))
-       (driver (read-forms (list (asdf:system-relative-pathname :clamsara "test/closed-entry.lisp"))))
+       (driver (read-forms (list (asdf:system-relative-pathname :clamsara "test/stream-roots.lisp")
+                                 (asdf:system-relative-pathname :clamsara "test/closed-entry.lisp"))))
        (forms (append (read-forms files) driver))
        (entry (find-symbol "ENTRY" "CLAMSARA.CLOSED-TEST")))
   ;; Install only the test driver; engine/model native definitions are loaded.

@@ -1,0 +1,88 @@
+;;; A bitmap-guided physical root provider, independent of Maclina. The vectors
+;;; model stopped frame words and compiler metadata; this is not a native ABI.
+(defpackage #:clamsara.stream-roots-test
+  (:use #:cl #:clamsara #:clamsara.word-memory)
+  (:export #:mapped-roots #:make-mapped-roots #:root-words #:run))
+(in-package #:clamsara.stream-roots-test)
+
+(defclass mapped-roots ()
+  ((domain :initarg :domain :reader roots-domain)
+   (words :initarg :words :reader root-words)
+   (bitmap :initarg :bitmap :reader root-bitmap)
+   (repeat :initarg :repeat :reader root-repeat)))
+(defun make-mapped-roots (domain words bitmap &key (repeat 1))
+  (assert (and (= (length words) (length bitmap)) (plusp repeat)))
+  (make-instance 'mapped-roots :domain domain :words words :bitmap bitmap :repeat repeat))
+(defmethod map-root-references ((roots mapped-roots) visitor)
+  (assert (eq (roots-domain roots) (visitor-domain visitor)))
+  (let ((bitmap (root-bitmap roots)))
+    (declare (type simple-bit-vector bitmap))
+    (loop for index = (position 1 bitmap) then (position 1 bitmap :start (1+ index))
+          while index do
+      (dotimes (i (root-repeat roots)) (visit-reference visitor roots index)))))
+(defmethod load-reference ((roots mapped-roots) index) (aref (root-words roots) index))
+(defmethod store-reference ((roots mapped-roots) index value)
+  (setf (aref (root-words roots) index) value))
+
+;;; Exercise the other permitted representation: an ephemeral location
+;;; designator, reusing one preexisting handle for each physical frame word.
+(defclass borrowed-roots (mapped-roots)
+  ((index :initform nil :accessor borrowed-index)))
+(defmethod map-root-references ((roots borrowed-roots) visitor)
+  (assert (eq (roots-domain roots) (visitor-domain visitor)))
+  (unwind-protect
+       (dotimes (index (length (root-bitmap roots)))
+         (when (= 1 (sbit (root-bitmap roots) index))
+           (setf (borrowed-index roots) index)
+           (dotimes (i (root-repeat roots)) (visit-reference visitor roots :current))))
+    (setf (borrowed-index roots) nil)))
+(defmethod load-reference ((roots borrowed-roots) location)
+  (assert (and (eq location :current) (borrowed-index roots)))
+  (aref (root-words roots) (borrowed-index roots)))
+(defmethod store-reference ((roots borrowed-roots) location value)
+  (assert (and (eq location :current) (borrowed-index roots)))
+  (setf (aref (root-words roots) (borrowed-index roots)) value))
+
+(defun run-case (kind borrowed-p)
+  (let* ((domain (make-local-domain)) (model (make-remembered-headered-memory domain 2048))
+         (source (make-bounded-bump-allocator model 0 1024 32
+                   :requests (make-quantized-requests 16 16 32)))
+         (destination (if (eq kind :cheney) (make-bump-allocator model 1024 2048
+                                            :requests (make-quantized-requests 16 16 32))
+                          (make-immix-allocator model 1024 2048 :block-size 256 :line-size 64)))
+         (family (if (eq kind :cheney) (make-cheney source destination)
+                     (let ((barrier (make-immix-line-barrier destination)))
+                       (bind-write-barrier model barrier)
+                       (make-genimmix source destination barrier))))
+         (object (allocate-node source #(nil -17)))
+         (words (vector object -71 object))
+         (bitmap (make-array 3 :element-type 'bit :initial-element 0))
+         (roots (if borrowed-p
+                    (make-instance 'borrowed-roots :domain domain :words words :bitmap bitmap :repeat 3)
+                    (make-mapped-roots domain words bitmap :repeat 3))))
+    (setf (sbit bitmap 0) 1 (sbit bitmap 1) 1)
+    (setf (reference-field model object 0) object)
+    (dotimes (pass 2)
+      (acquire-protection domain family)
+      (if (and (eq kind :genimmix) (= pass 1)) (collect-major family roots) (collect family roots))
+      (release-protection domain family)
+      (let ((moved (aref words 0)))
+        (when (zerop pass) (assert (/= moved object)))
+        (assert (= (reference-field model moved 0) moved))
+        (assert (= (reference-field model moved 1) -17))
+        (assert (= (aref words 1) -71))
+        ;; This bit-identical word is scalar according to the compiler map.
+        (assert (= (aref words 2) object))))
+    (when borrowed-p
+      (assert (handler-case (progn (load-reference roots :current) nil) (error () t))))
+    (setf (aref words 0) nil)
+    (acquire-protection domain family)
+    (if (eq kind :genimmix) (collect-major family roots) (collect family roots))
+    (release-protection domain family)
+    (assert (zerop (+ (allocated-count source) (allocated-count destination))))
+    t))
+
+(defun run ()
+  (dolist (kind '(:cheney :genimmix))
+    (dolist (borrowed-p '(nil t)) (run-case kind borrowed-p)))
+  t)

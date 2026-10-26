@@ -83,6 +83,50 @@ bytes. Their medians were 1.259 ms, 0.272 ms, and 2.259 us respectively, on the
 script's separate fixture geometries. This establishes a closed, allocation-free
 configured path for those cases; **it is not a native SICL or Mezzano binding**.
 
+## Per-collection pauses and reclamation
+
+Pause statistics from the direct-root timing run above, paired with a fresh,
+separate untimed extent-accounting pass (same eight calls and heap geometry):
+
+| Workload | Minor mean / p95 ms | Reclaimed KiB / minor | Promoted KiB / minor | Major mean ms | Reclaimed KiB / major |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| DIV2 | 0.384 / 0.478 | 30.501 | 1.499 | 4.182 | 520.350 |
+| DESTRU | 0.775 / 1.160 | 23.783 | 8.217 | 4.904 | 512.250 |
+| DERIV | 0.362 / 0.402 | 30.840 | 1.160 | 3.889 | 526.450 |
+
+There were 1,869 / 345 / 2,534 minors and five majors each. Major figures have
+only five samples. Every measured collection started with 32 KiB allocated in
+the nursery. Minor nursery survival was 4.69% / 25.68% / 3.62% by bytes. Minors
+reclaim no mature objects; promotion consumes mature space until a major.
+
+Major reclamation includes both generations in the 544 KiB combined heap:
+29.85 / 21.33 / 31.51 KiB of nursery garbage plus 490.50 / 490.93 / 494.94 KiB
+of mature garbage. Mature inventory after major collection averaged
+22.56 / 23.80 / 16.64 KiB. DESTRU additionally evacuated 13.13 KiB of surviving
+mature objects per major; moving those objects is not counted as reclamation.
+
+The mature reclamation phase alone cost approximately 0.570 / 0.557 / 0.552 ms
+per major in the detailed timing pass. These values include both mature sweeps,
+obtained by dividing total phase time by five majors, not by ten sweep calls.
+Tracing, placement proof, promotion, and root repair account for the rest of
+the major pause. Minor nursery reset is separate from mature sweeping.
+
+Accounting sums authoritative object extents before/after collection and
+records actual nursery-promotion and mature-evacuation bytes at `copy-object`.
+Nursery garbage = nursery-before minus promoted bytes; mature garbage =
+mature-before plus promoted bytes minus mature-after. Extents include object
+headers/alignment; this is memory recovered inside the arena, not RSS returned
+to the OS. No inventory traversal is added to a timing pass.
+
+The tool separately measures net reusable capacity as free mature lines plus
+the active bump suffix, together with recovered nursery space. This agrees with
+dead extents for these minors; DESTRU majors average 512.237 KiB rather than
+512.250 KiB because retained-line slack is not usable capacity. Aggregate free
+space does not guarantee that a particular contiguous allocation will fit.
+`tools/check-gc-accounting.lisp` verifies known-size dead objects, promotions,
+evacuation, and a fragmented case where 32 dead bytes recover only 16 usable
+bytes. The accounting pass asserts inventory counts and minor invariants.
+
 ## Run
 
 Register Clamsara and its patched dependencies as described in [maclina.md](maclina.md), then:
@@ -90,11 +134,15 @@ Register Clamsara and its patched dependencies as described in [maclina.md](macl
 ```sh
 sbcl --no-sysinit --no-userinit --script tools/maclina-gc-profile.lisp
 CLAMSARA_GC_COUNTS=1 CLAMSARA_GC_PROFILE=0 sbcl --no-sysinit --no-userinit --script tools/maclina-gc-profile.lisp
+CLAMSARA_GC_RECLAMATION=1 sbcl --no-sysinit --no-userinit --script tools/maclina-gc-profile.lisp
+sbcl --no-sysinit --no-userinit --script tools/check-gc-accounting.lisp
 CLAMSARA_GC_PROGRAM=div2 CLAMSARA_GC_NURSERY=131072 CLAMSARA_GC_PROFILE=0 sbcl --no-sysinit --no-userinit --script tools/maclina-gc-profile.lisp
 ```
 
 `CLAMSARA_GC_REPETITIONS` defaults to 8; `CLAMSARA_GC_MATURE` defaults to 524288
-bytes. The script is SBCL/Linux-specific and uses experimental profiler trace
+bytes. `CLAMSARA_GC_RECLAMATION=1` selects only the untimed accounting pass
+and disables CPU profiling; `CLAMSARA_GC_LIBRARY=1` loads definitions without
+running workloads. The script is SBCL/Linux-specific and uses experimental profiler trace
 accessors. It restores interposed functions on exit. The diagnostic itself does not change production collection behavior.
 
 ## Pause timings

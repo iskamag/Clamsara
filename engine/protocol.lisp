@@ -4,9 +4,10 @@
 ;;; classes and methods with Snowgrave; hosted dispatch is not that proof.
 
 (defclass protection-domain ()
-  ((owner :initform nil :accessor domain-owner)
+  ;; Authority tokens are opaque; lifecycle admission requires a T cell.
+  ((owner :type t :initform nil :accessor domain-owner)
    ;; Cold region owners only. Never queried by allocation or tracing.
-   (allocators :initform nil)))
+   (allocators :type list :initform nil)))
 
 (defclass local-domain (protection-domain) ())
 
@@ -36,7 +37,7 @@ must remain protected. Native hosts own their noninterruptible release."))
     (error "Allocation lacks authority for this protection domain")))
 
 (defclass object-model ()
-  ((domain :initarg :domain :reader model-domain)))
+  ((domain :type protection-domain :initarg :domain :reader model-domain)))
 
 (defgeneric allocation-quantum (model)
   (:documentation "Uniform power-of-two alignment and extent quantum.
@@ -100,7 +101,9 @@ providers may repeat a location, including after its value has been repaired."))
 ;;; These are cold bindings, not a runtime resource graph. Transient facts
 ;;; can be shared by serialized collectors; persistent facts require one user.
 (defclass collection-binding ()
-  ((first-user :initform nil) (shared :initform nil) (exclusive :initform nil)))
+  ((first-user :type (or null cons) :initform nil)
+   (shared :type boolean :initform nil)
+   (exclusive :type boolean :initform nil)))
 
 (defun check-collection-user (component collector &optional exclusive)
   (let ((first (slot-value component 'first-user)) (key (slot-value collector 'binding-key)))
@@ -117,11 +120,11 @@ providers may repeat a location, including after its value has been repaired."))
     (when exclusive (setf (slot-value component 'exclusive) t))))
 
 (defclass allocator (collection-binding)
-  ((model :initarg :model :reader allocator-model)
-   (base :initarg :base :reader allocator-base)
-   (limit :initarg :limit :reader allocator-limit)
-   (requests :initarg :requests :reader allocator-requests)
-   (count :initform 0 :reader allocated-count)))
+  ((model :type object-model :initarg :model :reader allocator-model)
+   (base :type (and fixnum (integer 0 *)) :initarg :base :reader allocator-base)
+   (limit :type (and fixnum (integer 1 *)) :initarg :limit :reader allocator-limit)
+   (requests :type request-language :initarg :requests :reader allocator-requests)
+   (count :type (and fixnum (integer 0 *)) :initform 0 :reader allocated-count)))
 
 (defun allocator-domain (allocator) (model-domain (allocator-model allocator)))
 
@@ -167,14 +170,15 @@ Successful initialization must preserve any newborn-state facts established here
 (defgeneric free-cell-next (model address))
 
 (defclass collector ()
-  ((domain :initarg :domain :reader collector-domain)
+  ((domain :type protection-domain :initarg :domain :reader collector-domain)
    ;; Immutable cold identity, without a backpointer retaining this collector
    ;; and its pending arrays through every allocator it has ever used.
-   (binding-key :initform (cons nil nil))
-   (phase :initform :idle :reader collector-phase)))
+   (binding-key :type cons :initform (cons nil nil))
+   ;; Lifecycle publication is admitted only for a stock cell of type T.
+   (phase :type t :initform :idle :reader collector-phase)))
 
 (defclass precise-collector (collector)
-  ((model :initarg :model :reader collector-model)))
+  ((model :type object-model :initarg :model :reader collector-model)))
 
 (defgeneric visitor-domain (visitor)
   (:documentation "Protection domain for this root/reference visitor. Borrowed
@@ -268,8 +272,8 @@ families implement this method without adopting precise-tracing state."))
   (setf (domain-owner domain) nil))
 
 (defclass vector-roots ()
-  ((values :initarg :values :reader root-values)
-   (domain :initarg :domain)))
+  ((values :type vector :initarg :values :reader root-values)
+   (domain :type protection-domain :initarg :domain)))
 
 (defun make-vector-roots (domain values)
   (make-instance 'vector-roots :domain domain :values (coerce values 'vector)))

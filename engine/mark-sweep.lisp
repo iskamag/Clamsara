@@ -1,7 +1,7 @@
 (in-package #:clamsara)
 
 (defclass mark-storage (collection-binding)
-  ((domain :initform nil)))
+  ((domain :type (or null protection-domain) :initform nil)))
 (defgeneric marked-p (storage address))
 (defgeneric first-mark-p (storage address)
   (:documentation "Mark ADDRESS and return true only on first discovery."))
@@ -17,7 +17,9 @@ formatting, including the free/uninitialized representation."))
 (defmethod birth-marks-cover-p ((storage mark-storage) (allocator allocator)) nil)
 
 (defclass bit-marks (mark-storage)
-  ((base :initarg :base) (stride :initarg :stride) (bits :initarg :bits)))
+  ((base :type (and fixnum (integer 0 *)) :initarg :base)
+   (stride :type (and fixnum (integer 1 *)) :initarg :stride)
+   (bits :type simple-bit-vector :initarg :bits)))
 
 (defgeneric make-bit-marks (allocator)
   (:documentation "Marks keyed by the allocator's actual start geometry."))
@@ -81,9 +83,9 @@ formatting, including the free/uninitialized representation."))
           (drain-pending marking))))))
 
 (defclass mark-sweep (precise-collector)
-  ((allocator :initarg :allocator :reader sweep-allocator)
-   (marks :initarg :marks :reader mark-storage-of)
-   (pending :initarg :pending :reader pending-storage-of)))
+  ((allocator :type allocator :initarg :allocator :reader sweep-allocator)
+   (marks :type mark-storage :initarg :marks :reader mark-storage-of)
+   (pending :type pending-storage :initarg :pending :reader pending-storage-of)))
 
 (defun make-mark-sweep (allocator &key (marks (make-bit-marks allocator))
                                      (pending (make-pending-storage allocator)))

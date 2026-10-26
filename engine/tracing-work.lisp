@@ -3,7 +3,9 @@
 ;;; A bounded work frontier, independent of the family's discovery facts and
 ;;; allocation inventory. The family admits provider coverage and owns marks.
 (defclass bounded-marking ()
-  ((work :initarg :work) (queued :initform 0) (rescan :initform nil)))
+  ((work :type pending-storage :initarg :work)
+   (queued :type (and fixnum (integer 0 *)) :initform 0)
+   (rescan :type boolean :initform nil)))
 
 (defgeneric rescan-marked-objects (marking)
   (:documentation "Scan every retained marked object in the protected population.

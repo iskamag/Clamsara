@@ -4,12 +4,14 @@
 ;;; Unlike region-age copying-generation, there is no survivor semispace or
 ;;; cell-count promotion contract. The allocator proves free RUN capacity.
 (defclass genimmix (precise-collector bounded-marking)
-  ((nursery :initarg :nursery :reader genimmix-nursery)
-   (mature :initarg :mature :reader genimmix-mature)
-   (barrier :initarg :barrier)
-   (mature-marks :initarg :mature-marks) (nursery-marks :initarg :nursery-marks)
-   (defragment :initarg :defragment)
-   (mode :initform :mark)))
+  ((nursery :type bounded-bump-allocator :initarg :nursery :reader genimmix-nursery)
+   (mature :type immix-allocator :initarg :mature :reader genimmix-mature)
+   (barrier :type dirty-object-barrier :initarg :barrier)
+   (mature-marks :type mark-storage :initarg :mature-marks)
+   (nursery-marks :type mark-storage :initarg :nursery-marks)
+   ;; This public option accepts generalized booleans.
+   (defragment :type t :initarg :defragment)
+   (mode :type (member :mark :minor-mark :minor :major) :initform :mark)))
 
 (defun make-genimmix (nursery mature barrier &key (work (make-pending-stack 64))
                                                (mature-marks (make-bit-marks mature))

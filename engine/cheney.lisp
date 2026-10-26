@@ -1,9 +1,9 @@
 (in-package #:clamsara)
 
 (defclass cheney (precise-collector)
-  ((source :initarg :source :reader cheney-source)
-   (destination :initarg :destination :reader cheney-destination)
-   (scan :initform 0 :reader cheney-scan)))
+  ((source :type bump-allocator :initarg :source :reader cheney-source)
+   (destination :type bump-allocator :initarg :destination :reader cheney-destination)
+   (scan :type (and fixnum (integer 0 *)) :initform 0 :reader cheney-scan)))
 
 (defun make-cheney (source destination)
   (let ((collector (make-instance 'cheney :model (allocator-model source)

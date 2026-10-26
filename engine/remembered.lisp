@@ -3,12 +3,12 @@
 ;;; One write ingress; exact-object epochs and coarse dirty evidence retain
 ;;; distinct contracts. Providers own indexing, enumeration and backing.
 (defclass remembering-model (object-model)
-  ((cards :initform nil)))
+  ((cards :type (or null write-barrier) :initform nil)))
 (defclass write-barrier ()
-  ((allocator :initarg :allocator :reader barrier-allocator)
-   (collector :initform nil)))
+  ((allocator :type allocator :initarg :allocator :reader barrier-allocator)
+   (collector :type (or null collector) :initform nil)))
 (defclass remembered-storage (write-barrier)
-  ((allocator :reader remembered-allocator)))
+  ((allocator :type allocator :reader remembered-allocator)))
 (defclass dirty-object-barrier (write-barrier) ())
 (defgeneric map-dirty-objects (barrier visitor)
   (:documentation "Scan current objects covering every store recorded since clear.
@@ -95,7 +95,8 @@ performed here. Collection consumes the evidence under the provider contract."))
     (remember-store (slot-value model 'cards) (reference-location-address model location))))
 
 (defclass object-cards (remembered-storage)
-  ((active :initarg :active) (incoming :initarg :incoming)))
+  ((active :type index-set :initarg :active)
+   (incoming :type index-set :initarg :incoming)))
 (defun make-object-cards (allocator)
   (require-access (allocator-domain allocator) nil)
   (unless (typep allocator 'pool-allocator) (error "Object cards require pool geometry"))

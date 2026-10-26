@@ -3,7 +3,8 @@
 ;;; One gray bit per actual pool cell, separate from liveness/age marks. The
 ;;; allocator geometry and model remain stable throughout this cold binding.
 (defclass pool-pending (pending-storage)
-  ((allocator :initarg :allocator) (gray :initarg :gray)))
+  ((allocator :type pool-allocator :initarg :allocator)
+   (gray :type index-set :initarg :gray)))
 
 (defun make-pool-pending (allocator)
   (unless (typep allocator 'pool-allocator)

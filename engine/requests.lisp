@@ -3,10 +3,10 @@
 ;;; One immutable cold owner supplies both request membership and inclusion.
 ;;; MAXIMUM is a finite upper bound, not a current-capacity reservation.
 (defclass request-language ()
-  ((maximum :initarg :maximum :reader request-maximum)))
+  ((maximum :type (and fixnum (integer 1 *)) :initarg :maximum :reader request-maximum)))
 (defclass quantized-requests (request-language)
-  ((quantum :initarg :quantum :reader request-quantum)
-   (minimum :initarg :minimum :reader request-minimum)))
+  ((quantum :type (and fixnum (integer 1 *)) :initarg :quantum :reader request-quantum)
+   (minimum :type (and fixnum (integer 1 *)) :initarg :minimum :reader request-minimum)))
 
 (defgeneric valid-request-p (language bytes)
   (:documentation "Pure membership in the immutable request language. Return

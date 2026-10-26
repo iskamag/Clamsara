@@ -130,7 +130,7 @@
   :components ((:file "test/engine") (:file "test/generations") (:file "test/generation-major")
                (:file "test/sticky") (:file "test/pending") (:file "test/generation-pending")
                (:file "test/requests") (:file "test/remembered") (:file "test/genimmix")
-               (:file "test/stream-roots"))
+               (:file "test/stream-roots") (:file "test/slot-types"))
   :perform (asdf:test-op (op system)
              (declare (ignore op system))
              (uiop:symbol-call '#:clamsara.engine-tests '#:run)
@@ -143,6 +143,7 @@
              (uiop:symbol-call '#:clamsara.engine-tests '#:run-remembered)
              (uiop:symbol-call '#:clamsara.engine-tests '#:run-genimmix)
              (uiop:symbol-call '#:clamsara.stream-roots-test '#:run)
+             (uiop:symbol-call '#:clamsara.engine-tests '#:run-slot-types)
              (format t "~&Clamsara streaming roots: bitmap, repeated locations, borrowed handles, moving repair PASS.~%")))
 
 (asdf:defsystem #:clamsara/storage-audit

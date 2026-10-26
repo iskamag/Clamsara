@@ -3,10 +3,16 @@
 ;;; Shared sparse sets of bounded nonnegative indices. One summary bit names
 ;;; each nonempty child word. All words fit fixnums, including update masks.
 (defconstant +index-word-bits+ (min 32 (integer-length most-positive-fixnum)))
+;; The word width follows the host fixnum range; its upgraded array element
+;; type is implementation-dependent, but the backing is always rank-one/simple.
 (defclass index-set-level ()
-  ((words :initarg :words) (parent :initform nil) (child :initarg :child)))
+  ((words :type (simple-array * (*)) :initarg :words)
+   (parent :type (or null index-set-level) :initform nil)
+   (child :type (or null index-set-level) :initarg :child)))
 (defclass index-set ()
-  ((capacity :initarg :capacity) (leaf :initarg :leaf) (root :initarg :root)))
+  ((capacity :type (and fixnum (integer 0 *)) :initarg :capacity)
+   (leaf :type index-set-level :initarg :leaf)
+   (root :type index-set-level :initarg :root)))
 
 (defun make-index-set (capacity)
   (unless (and (typep capacity 'fixnum) (<= 0 capacity))

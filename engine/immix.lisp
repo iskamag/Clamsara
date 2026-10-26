@@ -4,12 +4,15 @@
 ;;; Extents may cross lines but never blocks. Whole free line runs are leased
 ;;; to a bump cursor; unused suffixes return at the next protected sweep.
 (defclass immix-allocator (allocator)
-  ((grain :initarg :grain :reader immix-grain)
-   (line-size :initarg :line-size :reader immix-line-size)
-   (block-size :initarg :block-size :reader immix-block-size)
-   (starts :initarg :starts) (lines :initarg :lines) (live-lines :initarg :live-lines)
-   (candidates :initarg :candidates)
-   (cursor :initform 0) (end :initform 0)))
+  ((grain :type (and fixnum (integer 1 *)) :initarg :grain :reader immix-grain)
+   (line-size :type (and fixnum (integer 1 *)) :initarg :line-size :reader immix-line-size)
+   (block-size :type (and fixnum (integer 1 *)) :initarg :block-size :reader immix-block-size)
+   (starts :type simple-bit-vector :initarg :starts)
+   (lines :type simple-bit-vector :initarg :lines)
+   (live-lines :type simple-bit-vector :initarg :live-lines)
+   (candidates :type simple-bit-vector :initarg :candidates)
+   (cursor :type (and fixnum (integer 0 *)) :initform 0)
+   (end :type (and fixnum (integer 0 *)) :initform 0)))
 
 (defun make-immix-allocator (model base limit &key (grain (max 16 (allocation-quantum model)))
                                                  (line-size 256) (block-size 32768) requests)
@@ -212,7 +215,8 @@ Nursery allocations of GenImmix must be movable until their first promotion."))
 ;;; Region dirtiness is conservative; one epoch suffices when a successful
 ;;; minor retires the entire nursery. Both providers share the same protocol.
 (defclass immix-region-barrier (dirty-object-barrier)
-  ((dirty :initarg :dirty) (size :initarg :size)))
+  ((dirty :type simple-bit-vector :initarg :dirty)
+   (size :type (and fixnum (integer 1 *)) :initarg :size)))
 (defclass immix-block-barrier (immix-region-barrier) ())
 (defclass immix-line-barrier (immix-region-barrier) ())
 

@@ -4,14 +4,14 @@
 ;;; survivors enter survivor-to; previous survivor-from objects promote.
 
 (defclass copying-generation (precise-collector)
-  ((eden :initarg :eden :reader generation-eden)
-   (survivor :initarg :survivor :reader generation-survivor)
-   (spare :initarg :spare :reader generation-spare)
-   (mature :initarg :mature :reader generation-mature)
-   (cards :initarg :cards :reader generation-cards)
-   (pending :initarg :pending :reader generation-pending)
-   (scan :initform 0)
-   (scanning-mature :initform nil)))
+  ((eden :type bounded-bump-allocator :initarg :eden :reader generation-eden)
+   (survivor :type bounded-bump-allocator :initarg :survivor :reader generation-survivor)
+   (spare :type bounded-bump-allocator :initarg :spare :reader generation-spare)
+   (mature :type pool-allocator :initarg :mature :reader generation-mature)
+   (cards :type remembered-storage :initarg :cards :reader generation-cards)
+   (pending :type pending-storage :initarg :pending :reader generation-pending)
+   (scan :type (and fixnum (integer 0 *)) :initform 0)
+   (scanning-mature :type (or null (and fixnum (integer 0 *))) :initform nil)))
 
 (defun make-copying-generation (eden survivor spare mature cards
                                &key (pending (make-pending-storage mature)))

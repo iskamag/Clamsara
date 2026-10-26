@@ -3,15 +3,18 @@
 ;;; Full marking is a borrowed visitor, not another lifecycle collector. It
 ;;; never changes references or cards. The same held family owns all phases.
 (defclass generation-marking (bounded-marking)
-  ((family :initarg :family)
-   (eden-marks :initarg :eden-marks)
-   (survivor-a :initarg :survivor-a) (survivor-a-marks :initarg :survivor-a-marks)
-   (survivor-b :initarg :survivor-b) (survivor-b-marks :initarg :survivor-b-marks)
-   (mature-marks :initarg :mature-marks)
-   (old-live :initform 0) (survivor-live :initform 0)))
+  ((family :type full-copying-generation :initarg :family)
+   (eden-marks :type mark-storage :initarg :eden-marks)
+   (survivor-a :type bounded-bump-allocator :initarg :survivor-a)
+   (survivor-a-marks :type mark-storage :initarg :survivor-a-marks)
+   (survivor-b :type bounded-bump-allocator :initarg :survivor-b)
+   (survivor-b-marks :type mark-storage :initarg :survivor-b-marks)
+   (mature-marks :type mark-storage :initarg :mature-marks)
+   (old-live :type (and fixnum (integer 0 *)) :initform 0)
+   (survivor-live :type (and fixnum (integer 0 *)) :initform 0)))
 
 (defclass full-copying-generation (copying-generation)
-  ((marking :initarg :marking)))
+  ((marking :type generation-marking :initarg :marking)))
 
 (defun make-full-copying-generation (eden survivor spare mature cards
                                     &key pending marking-work (mature-marks (make-bit-marks mature)))

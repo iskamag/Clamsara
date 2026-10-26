@@ -3,9 +3,9 @@
 ;;; This family has no young region. At settled boundaries mark1 means old;
 ;;; allocator birth and actual pointer writes share sparse incoming evidence.
 (defclass sticky-pool-allocator (pool-allocator)
-  ((family :initform nil)))
+  ((family :type (or null sticky-mark-sweep) :initform nil)))
 (defclass sticky-mark-sweep (mark-sweep)
-  ((cards :initarg :cards :reader sticky-cards)))
+  ((cards :type remembered-storage :initarg :cards :reader sticky-cards)))
 
 (defun make-sticky-mark-sweep (allocator cards
                              &key (marks (make-bit-marks allocator))

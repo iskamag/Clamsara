@@ -4,7 +4,7 @@
 ;;; there is no per-object start, extent, or encoded-reference vector.
 
 (defclass bump-allocator (allocator)
-  ((cursor :initarg :cursor :reader bump-cursor)))
+  ((cursor :type (and fixnum (integer 0 *)) :initarg :cursor :reader bump-cursor)))
 
 (defun make-bump-allocator (model base limit &key requests)
   (admit-allocator
@@ -67,9 +67,9 @@
 ;;; can implement NEXT-ALLOCATED/RELEASE-OBJECT without inheriting this format.
 
 (defclass pool-allocator (allocator)
-  ((stride :initarg :stride :reader pool-stride)
-   (capacity :initarg :capacity :reader pool-capacity)
-   (free-head :initarg :free-head)))
+  ((stride :type (and fixnum (integer 1 *)) :initarg :stride :reader pool-stride)
+   (capacity :type (and fixnum (integer 1 *)) :initarg :capacity :reader pool-capacity)
+   (free-head :type (or null (and fixnum (integer 0 *))) :initarg :free-head)))
 
 (defmethod allocation-capacity ((allocator pool-allocator)) (pool-capacity allocator))
 

@@ -1,7 +1,7 @@
 (in-package #:clamsara)
 
 (defclass pending-storage ()
-  ((domain :initform nil)))
+  ((domain :type (or null protection-domain) :initform nil)))
 (defgeneric pending-capacity (storage)
   (:documentation "Maximum admitted number of simultaneously pending objects."))
 (defgeneric pending-covers-p (storage allocator)
@@ -30,7 +30,8 @@ smaller proven frontier may supply its own work storage explicitly."))
   (make-pending-stack (allocation-capacity allocator)))
 
 (defclass pending-stack (pending-storage)
-  ((values :initarg :values) (count :initform 0)))
+  ((values :type vector :initarg :values)
+   (count :type (and fixnum (integer 0 *)) :initform 0)))
 (defun make-pending-stack (capacity)
   (unless (and (typep capacity 'fixnum) (<= 0 capacity)) (error "Invalid pending capacity"))
   (make-instance 'pending-stack :values (make-array capacity :initial-element nil)))

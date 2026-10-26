@@ -15,9 +15,10 @@
 (defparameter +forwarded+ (make-symbol "FORWARDED-CELL"))
 
 (defclass word-memory (object-model)
-  ((words :initarg :words)
-   (copies :initform 0 :reader memory-copy-count)
-   (scans :initform 0 :reader memory-scan-count)))
+  ((words :type vector :initarg :words)
+   ;; Lifetime instrumentation is unbounded, unlike current live counts.
+   (copies :type (integer 0 *) :initform 0 :reader memory-copy-count)
+   (scans :type (integer 0 *) :initform 0 :reader memory-scan-count)))
 (defclass headered-memory (word-memory) ())
 (defclass pair-memory (word-memory) ())
 (defclass remembered-headered-memory (remembering-model headered-memory) ())

@@ -3,7 +3,9 @@
 ;;; Four fixed physical identities, never the family's rotating role slots.
 ;;; Young slices cover possible Q-aligned starts; mature uses actual cells.
 (defclass generation-pending-storage (pending-storage)
-  ((regions :initarg :regions) (offsets :initarg :offsets) (gray :initarg :gray)))
+  ((regions :type (simple-array t (4)) :initarg :regions)
+   (offsets :type (simple-array t (5)) :initarg :offsets)
+   (gray :type index-set :initarg :gray)))
 
 (defun generation-work-stride (allocator mature-p)
   (if mature-p (pool-stride allocator)

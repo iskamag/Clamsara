@@ -81,7 +81,7 @@
     (multiple-value-bind (address pointer) (reference-address model value)
       (when pointer
         (let* ((survivor-p (in-used-buffer-p survivor address))
-               (mature-p (and (<= (allocator-base mature) address) (< address (allocator-limit mature))))
+               (mature-p (in-allocator-p mature address))
                (marks (cond ((in-used-buffer-p (generation-eden family) address)
                             (slot-value marking 'eden-marks))
                            (survivor-p

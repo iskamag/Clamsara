@@ -48,10 +48,8 @@
                  (or (null (slot-value old-marks 'domain)) (eq domain (slot-value old-marks 'domain))))
       (error "Incompatible GenImmix nursery, mature storage, barrier, or tracing providers"))
     ;; No partial ownership publication if a component refuses admission.
-    (dolist (component (list nursery mature young-marks old-marks))
-      (check-collection-user component family t))
-    (dolist (component (list nursery mature young-marks old-marks))
-      (bind-collection-user component family t))
+    (bind-collection-users (list nursery mature young-marks old-marks) family t)
+    (clear-marks old-marks)
     (setf (slot-value barrier 'collector) family
           (slot-value work 'domain) domain
           (slot-value young-marks 'domain) domain (slot-value old-marks 'domain) domain)))
@@ -65,9 +63,7 @@
     (unless (evacuation-permitted-p model value) (error "Pinned nursery object cannot promote"))
     (multiple-value-bind (address present) (reserve (genimmix-mature family) bytes family)
       (unless present (error "Admitted GenImmix promotion exhausted"))
-      (copy-object model value address)
-      (install-forwarding model value address)
-      (rebuild-reference model value address))))
+      (values (evacuate-object model value address) address))))
 
 (defun trace-immix-mature (family value address)
   (let* ((model (collector-model family)) (mature (genimmix-mature family))
@@ -82,9 +78,7 @@
           ;; Opportunistic failure retains the source. It never invalidates
           ;; the whole collection and never consumes promotion capacity.
           (when present
-            (copy-object model value target)
-            (install-forwarding model value target)
-            (setf value (rebuild-reference model value target) address target))))
+            (setf value (evacuate-object model value target) address target))))
       (genimmix-mark family value address marks))
     value))
 
@@ -110,7 +104,7 @@
                     (trace-immix-mature family new (reference-address model new))
                     (genimmix-mark family new (reference-address model new)
                                    (slot-value family 'mature-marks))))))))
-        ((<= (allocator-base mature) address (1- (allocator-limit mature)))
+        ((in-allocator-p mature address)
          (ecase mode
            (:mark
             (unless (immix-current-start-p mature address) (error "Reference is not a current Immix start"))
@@ -148,27 +142,37 @@
         ;; The read-only pass is sufficient when nothing was promoted. There
         ;; are then no changed addresses to repair and no old-to-young edges
         ;; left live, even if the nursery contains unreachable allocations.
-        (when (plusp (promote-marked-nursery family))
-          (setf (slot-value family 'mode) :minor)
-          (clear-marks (slot-value family 'mature-marks))
-          (reset-marking-work family)
-          (map-root-references roots family)
-          (map-dirty-objects (slot-value family 'barrier) family)
-          (finish-marking-work family))
+        ;; MATURE-MARKS stays clean between collections so promoting minors
+        ;; clear only the promoted span rather than the entire mature bitmap.
+        (multiple-value-bind (promoted min-target max-target)
+            (promote-marked-nursery family)
+          (when (plusp promoted)
+            (setf (slot-value family 'mode) :minor)
+            (reset-marking-work family)
+            (map-root-references roots family)
+            (map-dirty-objects (slot-value family 'barrier) family)
+            (finish-marking-work family)
+            (clear-marks-range (slot-value family 'mature-marks) min-target max-target)))
         (finish-genimmix family))))
 
 (defun promote-marked-nursery (family)
   (let* ((nursery (genimmix-nursery family)) (model (collector-model family))
          (marks (slot-value family 'nursery-marks)) (cursor (allocator-base nursery))
-         (promoted 0))
+         (promoted 0) (min-target 0) (max-target 0))
+    (declare (type fixnum cursor promoted min-target max-target))
     (loop
       ;; Capture NEXT before forwarding destroys a headered source's extent.
       (multiple-value-bind (reference next present) (next-allocated nursery cursor)
-        (unless present (return promoted))
+        (unless present (return (values promoted min-target max-target)))
         (setf cursor next)
         (when (marked-p marks (reference-address model reference))
-          (promote-immix-object family reference)
-          (incf promoted))))))
+          (multiple-value-bind (rebuilt target) (promote-immix-object family reference)
+            (declare (ignore rebuilt) (type fixnum target))
+            (if (zerop promoted)
+                (setf min-target target max-target target)
+                (setf min-target (min min-target target)
+                      max-target (max max-target target)))
+            (incf promoted)))))))
 
 (defmethod collect-major-body ((family genimmix) roots)
   (let* ((mature (genimmix-mature family)) (marks (slot-value family 'mature-marks)))
@@ -186,16 +190,18 @@
     (reclaim-unmarked mature marks family)
     ;; Mandatory promotion completes before optional evacuation can consume a
     ;; destination. No fixed reserve or second nursery semispace is required.
-    (let ((promoted (promote-marked-nursery family)))
+    (let* ((promoted (promote-marked-nursery family))
+           (evacuating (and (slot-value family 'defragment)
+                            (plusp (select-evacuation-candidates mature family)))))
       ;; Without relocation, the first closure and sweep are already final.
       ;; Even an allocated nursery may contain only garbage. Repair is needed
-      ;; only after actual promotion or when optional mature movement is enabled.
-      (when (or (plusp promoted) (slot-value family 'defragment))
-        (when (slot-value family 'defragment) (select-evacuation-candidates mature family))
+      ;; only after actual promotion or when candidate blocks were selected.
+      (when (or (plusp promoted) evacuating)
         (clear-marks marks)
         (reset-marking-work family)
         (setf (slot-value family 'mode) :major)
         (map-root-references roots family)
         (finish-marking-work family)
         (reclaim-unmarked mature marks family)))
+    (clear-marks marks)
     (finish-genimmix family)))

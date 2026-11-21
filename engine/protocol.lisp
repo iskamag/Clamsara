@@ -119,6 +119,25 @@ providers may repeat a location, including after its value has been repaired."))
           ((not (eq first key)) (setf (slot-value component 'shared) t)))
     (when exclusive (setf (slot-value component 'exclusive) t))))
 
+(defun bind-collection-users (components collector &optional exclusive)
+  "Check every component before publishing any binding, preventing partial ownership."
+  (dolist (component components)
+    (check-collection-user component collector exclusive))
+  (dolist (component components)
+    (bind-collection-user component collector exclusive)))
+
+(defun exact-stride-index (address base stride)
+  "Return the exact fixnum quotient of (- ADDRESS BASE) by STRIDE without rational /."
+  (declare (type fixnum address base stride))
+  (multiple-value-bind (index remainder) (truncate (- address base) stride)
+    (unless (zerop remainder) (error "Unaligned address"))
+    index))
+
+(defun evacuate-object (model value target)
+  (copy-object model value target)
+  (install-forwarding model value target)
+  (rebuild-reference model value target))
+
 (defclass allocator (collection-binding)
   ((model :type object-model :initarg :model :reader allocator-model)
    (base :type (and fixnum (integer 0 *)) :initarg :base :reader allocator-base)
@@ -127,7 +146,14 @@ providers may repeat a location, including after its value has been repaired."))
    (count :type (and fixnum (integer 0 *)) :initform 0 :reader allocated-count)))
 
 (defun allocator-domain (allocator) (model-domain (allocator-model allocator)))
+(defun in-allocator-p (allocator address)
+  (declare (type fixnum address))
+  (and (<= (allocator-base allocator) address) (< address (allocator-limit allocator))))
+(defun allocator-slot-count (allocator stride)
+  (exact-stride-index (allocator-limit allocator) (allocator-base allocator) stride))
 
+(defgeneric allocator-start-stride (allocator)
+  (:documentation "Uniform byte stride between possible object starts in ALLOCATOR."))
 (defgeneric allocation-capacity (allocator)
   (:documentation "Upper bound on simultaneous allocations; used only to
 provision pending storage. It is not a second allocation inventory."))

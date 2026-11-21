@@ -33,7 +33,7 @@
 
 (defun store-index-word (level words word-index old new)
   "Publish one word; parents track only empty/nonempty transitions."
-  (declare (type index-set-level level) (type vector words) (type fixnum word-index old new))
+  (declare (type index-set-level level) (type (simple-array * (*)) words) (type fixnum word-index old new))
   (unless (= old new)
     (setf (aref words word-index) new)
     (when (not (eq (zerop old) (zerop new)))
@@ -45,16 +45,20 @@
   (multiple-value-bind (word-index bit-index) (floor index +index-word-bits+)
     (let* ((words (slot-value level 'words)) (old (aref words word-index))
            (mask (ash 1 bit-index)))
-      (declare (type fixnum old mask))
+      (declare (type (simple-array * (*)) words) (type fixnum old mask))
       (store-index-word level words word-index old
                         (if (= value 1) (logior old mask) (logand old (lognot mask)))))))
 
 (defun index-present-p (set index)
   (declare (type fixnum index))
   (multiple-value-bind (word bit) (floor index +index-word-bits+)
-    (logbitp bit (the fixnum (aref (slot-value (slot-value set 'leaf) 'words) word)))))
+    (let ((words (slot-value (slot-value set 'leaf) 'words)))
+      (declare (type (simple-array * (*)) words))
+      (logbitp bit (the fixnum (aref words word))))))
 (defun index-set-empty-p (set)
-  (zerop (the fixnum (aref (slot-value (slot-value set 'root) 'words) 0))))
+  (let ((words (slot-value (slot-value set 'root) 'words)))
+    (declare (type (simple-array * (*)) words))
+    (zerop (the fixnum (aref words 0)))))
 (defun write-index (set index value) (index-level-write (slot-value set 'leaf) index value))
 
 (defun first-index-word (set)
@@ -63,7 +67,7 @@
     (declare (type index-set-level level) (type fixnum word-index))
     (loop
       (let* ((words (slot-value level 'words)) (word (aref words word-index)))
-        (declare (type fixnum word))
+        (declare (type (simple-array * (*)) words) (type fixnum word))
         (when (zerop word) (return (values nil nil 0 0)))
         (let ((child (slot-value level 'child)))
           (unless child (return (values level words word-index word)))

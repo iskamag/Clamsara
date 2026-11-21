@@ -26,7 +26,7 @@
   (declare (ignore reference))
   (let ((allocator (slot-value storage 'allocator)))
     (write-index (slot-value storage 'gray)
-                 (/ (- address (allocator-base allocator)) (pool-stride allocator)) 1)))
+                 (exact-stride-index address (allocator-base allocator) (pool-stride allocator)) 1)))
 (defmethod pop-pending ((storage pool-pending))
   (multiple-value-bind (index present) (pop-first-index (slot-value storage 'gray))
     (if present

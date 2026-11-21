@@ -14,9 +14,23 @@
                                   (make-quantized-requests q q
                                     (- most-positive-fixnum (mod most-positive-fixnum q))))))))
 
+(defmethod allocator-start-stride ((allocator bump-allocator))
+  (allocation-quantum (allocator-model allocator)))
 (defmethod allocation-capacity ((allocator bump-allocator))
-  (/ (- (allocator-limit allocator) (allocator-base allocator))
-     (allocation-quantum (allocator-model allocator))))
+  (allocator-slot-count allocator (allocator-start-stride allocator)))
+
+(defun in-used-buffer-p (buffer address)
+  (declare (type fixnum address))
+  (and (<= (allocator-base buffer) address) (< address (bump-cursor buffer))))
+
+(defun next-bump-scan-object (collector buffer)
+  (let ((cursor (slot-value collector 'scan)) (model (collector-model collector)))
+    (declare (type fixnum cursor))
+    (if (< cursor (bump-cursor buffer))
+        (let ((reference (reference-at model cursor)))
+          (setf (slot-value collector 'scan) (+ cursor (object-span model reference)))
+          (values reference t))
+        (values nil nil))))
 
 (defmethod reserve ((allocator bump-allocator) bytes &optional owner)
   (require-access (allocator-domain allocator) owner)
@@ -71,6 +85,7 @@
    (capacity :type (and fixnum (integer 1 *)) :initarg :capacity :reader pool-capacity)
    (free-head :type (or null (and fixnum (integer 0 *))) :initarg :free-head)))
 
+(defmethod allocator-start-stride ((allocator pool-allocator)) (pool-stride allocator))
 (defmethod allocation-capacity ((allocator pool-allocator)) (pool-capacity allocator))
 
 (defmethod admit-allocator :before ((allocator pool-allocator))
@@ -88,7 +103,7 @@
     (error "Invalid pool cell geometry"))
   (let ((allocator
           (make-instance class :model model :base base :limit limit
-                         :stride stride :capacity (/ (- limit base) stride) :free-head base
+                         :stride stride :capacity (exact-stride-index limit base stride) :free-head base
                          :requests (or requests
                                        (make-quantized-requests (allocation-quantum model)
                                                                 (allocation-quantum model) stride)))))

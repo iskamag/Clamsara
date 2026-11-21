@@ -49,15 +49,9 @@
                  (eq t (pending-covers-p pending mature))
                  (or (null (slot-value pending 'domain)) (eq (slot-value pending 'domain) domain)))
       (error "Invalid survivor geometry or pending protection domain"))
-    (dolist (allocator (list eden survivor spare mature))
-      (check-collection-user allocator collector))
-    (dolist (allocator (list eden survivor spare mature))
-      (bind-collection-user allocator collector))
+    (bind-collection-users (list eden survivor spare mature) collector)
     (setf (slot-value pending 'domain) domain)
     (bind-remembered-user cards collector)))
-
-(defun in-used-buffer-p (buffer address)
-  (and (<= (allocator-base buffer) address) (< address (bump-cursor buffer))))
 
 (defun prepare-young-evacuation (collector promotion-bound)
   ;; Only the minor's complete-source bound or the major's just-proved live
@@ -91,27 +85,24 @@
                                (object-span model value) collector)
                     (unless present (error "Admitted young route exhausted"))
                     (when survivor-p (forget-reused-card (generation-cards collector) new))
-                    (copy-object model value new)
-                    (install-forwarding model value new)
-                    (when survivor-p
-                      (push-pending (generation-pending collector) (reference-at model new) new))
-                    (rebuild-reference model value new))))
+                    (let ((rebuilt (evacuate-object model value new)))
+                      (when survivor-p
+                        (push-pending (generation-pending collector) (reference-at model new) new))
+                      rebuilt))))
             value)))))
 
 (defmethod next-pending-object ((collector copying-generation))
-  (let ((cursor (slot-value collector 'scan)) (spare (generation-spare collector))
-        (model (collector-model collector)))
-    (if (< cursor (bump-cursor spare))
-        (let ((reference (reference-at model cursor)))
-          (setf (slot-value collector 'scan) (+ cursor (object-span model reference)))
-          (values reference t))
+  (multiple-value-bind (reference present)
+      (next-bump-scan-object collector (generation-spare collector))
+    (if present
+        (values reference t)
         (pop-pending (generation-pending collector)))))
 
 (defmethod scan-object :around ((collector copying-generation) reference)
   (let* ((address (reference-address (collector-model collector) reference))
          (mature (generation-mature collector))
          (old-context (slot-value collector 'scanning-mature))
-         (mature-p (and (<= (allocator-base mature) address) (< address (allocator-limit mature)))))
+         (mature-p (in-allocator-p mature address)))
     (setf (slot-value collector 'scanning-mature) (when mature-p address))
     (when mature-p (set-remembered (generation-cards collector) address 0))
     (unwind-protect (call-next-method)

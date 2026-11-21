@@ -1,16 +1,18 @@
 Clamsara is a composable garbage collection framework for Common Lisp.
 
-This branch contains the engine rewrite: direct Cheney copying and nonmoving
+`master` hosts the v18 composable engine: direct Cheney copying and nonmoving
 mark/sweep, region-age nursery minors with full collection when promotion
-capacity requires it, and sticky
-generations that retain survivors in place, authored as CLOS components.
-GenImmix now composes a copying nursery with block/line mature allocation,
-exact promotion planning, and opportunistic mature evacuation.
-The current contracts and remaining
-requirements are in [the paper source](paper-rewrite/clamsara-rewrite.tex).
-The required broader families are Claimore, GenImmix, Iso and G1; their
-acceptance cases and current gaps are explicit in the paper. Mezzano work is
-deferred. The two-percent memory requirement is not yet met by every profile.
+capacity requires it, sticky generations that retain survivors in place, and
+GenImmix composing a copying nursery with block/line mature allocation, exact
+promotion planning, and opportunistic mature evacuation — all authored as CLOS
+components designed for Snowgrave closed-unit specialization.
+
+Required target capabilities still to be built on this engine include Claimore,
+Iso, G1, weak references / ephemerons, concurrent collection, and Mezzano
+supervisor integration. These are core requirements of Clamsara (not out of
+scope); any place the current engine or protocols cannot yet host them is a gap
+to be fixed. The two-percent memory-overhead requirement is also not yet met by
+every profile.
 
 Register this checkout with ASDF, then load or test normally:
 

@@ -2,19 +2,17 @@
 
 `clamsara/maclina` runs Lisp programs with Clamsara-owned guest objects: conses,
 strings, symbols, packages, vectors, functions, captures, lexical cells, and
-literal modules. They live in an unsigned 64-bit word arena; GenImmix collects
-their payload and decides their lifetime under a serialized Threst hosted stop.
+literal modules. The objects live in an unsigned 64-bit word arena; GenImmix
+collects them under a serialized Threst stop.
 
-The language layer uses SICL-style portable facilities and small client
-protocols. Standard macros come from Common-macro-definitions, environments from
-Clostrum/Trucler, and SETF expansion from Extrinsicl's exported protocol.
+The language layer follows SICL's client-protocol approach.
 
 ## Run
 
 Apply [the Maclina patch](../tools/patches/maclina-execution-roots.patch) to a
-separate checkout based on `9694a60`, and register it before other Maclina
-sources. Register Common-macro-definitions, Extrinsicl, Clostrum, Trucler, and
-Threst with ASDF. Loading Clamsara leaves installed dependencies unchanged.
+checkout based on `9694a60`, and register it before other Maclina sources.
+Register Common-macro-definitions, Extrinsicl, Clostrum, Trucler, and
+Threst with ASDF.
 
 ```lisp
 (asdf:load-system :clamsara/maclina)
@@ -29,82 +27,82 @@ Threst with ASDF. Loading Clamsara leaves installed dependencies unchanged.
 (asdf:test-system :maclina/execution-roots/test)
 ```
 
-Call loaded definitions from forms read and evaluated in the same package. The
-default constructor uses GenImmix; the older cons-only fixtures are
+When calling loaded definitions, read and evaluate forms in the same package.
+The default constructor uses GenImmix. The older cons-only systems are
 `clamsara/maclina/cons-tests` and `clamsara/maclina/cons-gabriel`.
 
-## Ownership and protocols
+## Object model
 
-The arena stores tagged integer words, never host pointers. Fixnums, characters,
-NIL, and T are immediate. Host-held guest references are arena-plus-offset
-handles with no payload; a visited root location keeps the object alive.
+- Guest values are tagged 64-bit words. Fixnums, characters, NIL, and T are
+  immediate.
+- Host code sees a guest reference as an arena and an offset. It keeps the
+  object alive only while stored in a visited root.
+- Compiler, interpreter, and VM bookkeeping stay on the host.
+- APPLY borrows argument locations. List code that allocates runs in the guest
+  with repairable locals.
 
-The compiler, bytecode interpreter, immutable code templates, argument/root
-locations, and active control targets remain host infrastructure. Guest
-functions hold managed literal modules and capture vectors; native constant
-banks hold link descriptors. Compiler syntax enters through literal
-materialization, preserving sharing and cycles. PRINT streams from managed
-fields through a diagnostic printer.
+`clamsara/lisp-client` runs independently of the collector and Maclina. Its
+portable list routines compile into the guest environment. The adapter uses
+public Maclina and Clostrum protocols.
 
-[`clamsara/lisp-client`](../lisp/client.lisp) is collector- and
-Maclina-independent. Its [portable list routines](../lisp/cons.lisp) compile
-into the guest environment. The adapter relies on public compiler, execution,
-root-location, closure, lexical-cell, and Clostrum cell protocols. APPLY
-marshals borrowed argument locations, and allocation-capable list algorithms run
-in Maclina with repairable locals. Native callees get owned argument copies
-because an &REST list may escape. Scalar primitives accept only admitted
-immediates and reject unsupported boxed results.
+The adapter runs on host CLOS, outside the Mezzano supervisor.
 
-The adapter is host CLOS infrastructure, separate from Mezzano supervisor code.
+## What works
 
-## Verification
-
-The runner loads unchanged files from `bench/gabriel/reference` and calls the
-original TEST* entry points: **TAK, TAKR, TAKL, CTAK, STAK, DIV2, DESTRU,
-DERIV**. Results must match native Lisp and an independent host-cons client.
-Cons construction and CAR/CDR event counts and digests must also match. The
-host-cons client supplies the differential oracle.
-
-Runtime tests cover strings, arrays, symbols, captured cells, shared and cyclic
-literals, keywords, PROGV, cleanup, non-local exits, expired targets,
-host-payload rejection, and closure reclamation.
+- Eight of the nineteen bundled Gabriel programs run.
+- Strings, one-dimensional vectors, symbols, packages, captured cells, and
+  shared or cyclic literals.
+- Keyword arguments, PROGV, cleanup, non-local exits, and expired control
+  targets.
+- Guest PRINT through a diagnostic printer from managed fields.
 
 ## Limits
 
-Eight of nineteen bundled Gabriel programs work. Arithmetic is immediate-integer
-only. Boxed numbers, structures, specialized and multidimensional arrays,
-general sequence libraries, property lists, and guest macro-definition execution
-are unimplemented; unsupported operations signal errors. Arrays are
-one-dimensional general vectors; strings have their own managed representation.
+- Arithmetic uses immediate integers only.
+- Boxed numbers, structures, specialized or multidimensional arrays, general
+  sequence libraries, property lists, and guest macro definitions are
+  unimplemented; unsupported operations signal errors.
+- Strings have a managed representation; arrays are one-dimensional general
+  vectors.
 
-`evaluate` keeps returned values until the next evaluation or
-`release-results`. Reload references from guest variables or visited roots after
-collection. Raw references stay within their runtime. Execution, collection, and
-result operations need one exclusive caller with custody of shared host control
-objects. Heap and VM stack exhaustion signal errors.
+## Caller rules
+
+- `evaluate` keeps its results until the next evaluation or `release-results`.
+- After a collection, reload references from guest variables or visited roots.
+  A raw reference belongs to one runtime.
+- Execution, collection, and result operations need one exclusive caller with
+  custody of shared host controls.
+- Heap and VM stack exhaustion signal errors.
 
 ## Root enumeration
 
 `map-execution-roots` streams writable stack, argument, binding, activation, and
-client roots without a census, source index, or per-root objects. The Clamsara
-bridge borrows one source/location per callback; the designator is invalid
-afterwards.
+client roots directly, with no census or per-root objects. Each callback borrows
+one root location; its designator expires when the callback returns.
 
-Enumeration may repeat a location. Marking and forwarding must be idempotent on
-repaired values, so aliases need no duplicate search. Root storage and topology
-stay stable while stopped, and the visitor retains no borrowed designator. The
-same contract supports compiler trace maps without Maclina.
+- Locations may repeat; marking and forwarding must be idempotent on repaired
+  values.
+- Root storage and control topology stay stable while stopped.
+- The visitor must not keep a borrowed designator.
+- Compiler trace maps can be enumerated directly.
 
-Host modules, function templates, native closures, and native lexical cells have
-two traversal slots each. An intrusive FIFO walks shared and cyclic control
-graphs once, allocating nothing, and clears the slots on every exit. Users of
-shared host control objects must be stopped; overlapping custody is rejected.
+Host modules, templates, closures, and lexical cells have two traversal slots.
+A linked worklist walks shared and cyclic control graphs once without
+allocating, then clears the slots on exit. Users of shared host controls must
+be stopped; overlapping custody is rejected.
 
-A provider or visitor may fail after partial repair. Failure is final: the
-collector keeps its protection and refuses execution.
+A provider or visitor may fail after partial repair; the collector then keeps
+protection and refuses execution.
+
+## Verification
+
+The runner loads unchanged files from `bench/gabriel/reference` and calls the
+original TEST* entries: **TAK, TAKR, TAKL, CTAK, STAK, DIV2, DESTRU, DERIV**.
+Results must match native Lisp and an independent Maclina client backed by host
+conses. Cons construction and CAR/CDR event counts and digests must also match;
+that client is the differential oracle.
 
 Tests cover repeated locations, cycles, foreign custody, interrupted walks,
-visitor-failure recovery, and more than 131,072 roots, with a warmed
-zero-allocation walk on SBCL. `test/stream-roots.lisp` supplies a bitmap
-provider with stable and borrowed designators that also runs through Snowgrave
-and configured execution.
+visitor-failure recovery, and more than 131,072 roots. `test/stream-roots.lisp`
+provides the bitmap root fixture, also run through Snowgrave and configured
+execution.

@@ -72,5 +72,4 @@
         (setf (slot-value cards 'clamsara::incoming) (slot-value cards 'clamsara::active))
         (check (null (remembered-covers-p cards pool)))
         (rejects (bind-object-cards model cards))))
-    (format t "~&Clamsara independent remembered provider: ~D checks passed.~%" *checks*)
-    t))
+    (report "Clamsara independent remembered provider")))

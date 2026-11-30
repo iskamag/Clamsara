@@ -229,5 +229,4 @@
     (generation-request-routes)
     (generation-rotating-work-bound nil)
     (generation-rotating-work-bound t)
-    (format t "~&Clamsara request languages: ~D checks passed.~%" *checks*)
-    t))
+    (report "Clamsara request languages")))

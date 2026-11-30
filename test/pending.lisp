@@ -158,5 +158,4 @@
     (pending-stack-reset-discards)
     (pending-stack-adjustable-backing)
     (shared-index-provider-reset)
-    (format t "~&Clamsara pending providers: ~D checks passed.~%" *checks*)
-    t))
+    (report "Clamsara pending providers")))

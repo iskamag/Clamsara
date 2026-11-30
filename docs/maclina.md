@@ -28,8 +28,7 @@ Threst with ASDF.
 ```
 
 When calling loaded definitions, read and evaluate forms in the same package.
-The default constructor uses GenImmix. The older cons-only systems are
-`clamsara/maclina/cons-tests` and `clamsara/maclina/cons-gabriel`.
+The default constructor uses GenImmix.
 
 ## Object model
 

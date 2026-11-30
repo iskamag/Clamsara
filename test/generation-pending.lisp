@@ -125,5 +125,4 @@
     (major-capacity-refusal #'collect #'make-generation-pending)
     (generation-escalation-failure #'make-generation-pending)
     (major-failure-custody #'make-generation-pending)
-    (format t "~&Clamsara generation pending provider: ~D checks passed.~%" *checks*)
-    t))
+    (report "Clamsara generation pending provider")))

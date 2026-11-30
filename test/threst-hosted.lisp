@@ -1,13 +1,8 @@
 (defpackage #:clamsara.threst-hosted-tests
-  (:use #:cl #:clamsara #:clamsara.word-memory #:clamsara.threst-hosted)
+  (:use #:cl #:clamsara #:clamsara.word-memory #:clamsara.threst-hosted
+        #:clamsara.test-harness)
   (:export #:run))
 (in-package #:clamsara.threst-hosted-tests)
-
-(defvar *checks* 0)
-(defmacro check (form)
-  `(progn (incf *checks*) (unless ,form (error "Failed: ~S" ',form))))
-(defmacro rejects (&body body)
-  `(check (handler-case (progn ,@body nil) (error () t))))
 
 (defclass observed-domain (hosted-domain)
   ((maps :initform 0 :accessor root-maps)
@@ -450,5 +445,4 @@
     (borrowed-receipt-failures)
     (acquisition-failures)
     (provider-refusal)
-    (format t "~&Clamsara/Threst hosted: ~D checks passed.~%" *checks*)
-    t))
+    (report "Clamsara/Threst hosted")))

@@ -333,5 +333,4 @@
                                                  :words (make-array (/ bytes 8) :initial-element nil))))
     (sparse-card-oracle)
     (index-set-clear-oracle)
-    (format t "~&Clamsara region-age minors: ~D checks passed.~%" *checks*)
-    t))
+    (report "Clamsara region-age minors")))

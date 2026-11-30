@@ -77,23 +77,6 @@
              (declare (ignore operation component))
              (uiop:symbol-call '#:clamsara.guest-runtime-tests '#:run-gabriel)))
 
-(asdf:defsystem #:clamsara/maclina/cons-tests
-  :description "Earlier cons-only representation fixture, not the guest runtime"
-  :depends-on (#:clamsara/maclina/base)
-  :components ((:file "test/maclina"))
-  :perform (asdf:test-op (operation component)
-             (declare (ignore operation component))
-             (uiop:symbol-call '#:clamsara.maclina-tests '#:run)))
-
-(asdf:defsystem #:clamsara/maclina/cons-gabriel
-  :description "Earlier cons-only differential fixture"
-  :depends-on (#:clamsara/maclina/base)
-  :serial t
-  :components ((:file "test/lisp-client") (:file "test/maclina-gabriel"))
-  :perform (asdf:test-op (operation component)
-             (declare (ignore operation component))
-             (uiop:symbol-call '#:clamsara.maclina-gabriel-tests '#:run)))
-
 (asdf:defsystem #:clamsara/threst-hosted
   :description "Serialized Threst hosted-model protection and mutable roots"
   :depends-on (#:clamsara #:threst/hosted)
@@ -101,8 +84,12 @@
   :components ((:file "adapters/threst-hosted"))
   :in-order-to ((asdf:test-op (asdf:test-op #:clamsara/threst-hosted/tests))))
 
+(asdf:defsystem #:clamsara/test-harness
+  :description "Shared test check/reject harness"
+  :components ((:file "test/harness")))
+
 (asdf:defsystem #:clamsara/threst-hosted/tests
-  :depends-on (#:clamsara/threst-hosted #:clamsara/word-memory)
+  :depends-on (#:clamsara/threst-hosted #:clamsara/word-memory #:clamsara/test-harness)
   :serial t
   :components ((:file "test/threst-hosted")
                (:file "test/threst-hosted-suite-isolation"))
@@ -119,7 +106,7 @@
   :in-order-to ((asdf:test-op (asdf:test-op #:clamsara/threst-hosted-allocation/tests))))
 
 (asdf:defsystem #:clamsara/threst-hosted-allocation/tests
-  :depends-on (#:clamsara/threst-hosted-allocation)
+  :depends-on (#:clamsara/threst-hosted-allocation #:clamsara/test-harness)
   :serial t
   :components ((:file "test/threst-hosted-allocation"))
   :perform (asdf:test-op (op system)
@@ -127,7 +114,7 @@
              (uiop:symbol-call '#:clamsara.threst-hosted-allocation-tests '#:run)))
 
 (asdf:defsystem #:clamsara/tests
-  :depends-on (#:clamsara/word-memory)
+  :depends-on (#:clamsara/word-memory #:clamsara/test-harness)
   :serial t
   :components ((:file "test/engine") (:file "test/generations") (:file "test/generation-major")
                (:file "test/sticky") (:file "test/pending") (:file "test/generation-pending")
@@ -152,7 +139,8 @@
   :description "Cold physical-size accounting; SBCL adapter, no runtime dependency"
   :depends-on (#:clamsara)
   :serial t
-  :components ((:file "support/storage-audit")))
+  :components ((:file "support/storage-audit"))
+  :in-order-to ((asdf:test-op (asdf:test-op #:clamsara/storage-audit/tests))))
 
 (asdf:defsystem #:clamsara/storage-audit/tests
   :depends-on (#:clamsara/storage-audit)

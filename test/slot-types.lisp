@@ -36,5 +36,4 @@
         (genimmix-fixture :headered :defragment :enabled)
       (declare (ignore domain model nursery mature))
       (check (eq (slot-value family 'clamsara::defragment) :enabled)))
-    (format t "~&Clamsara slot type boundaries: ~D checks passed.~%" *checks*)
-    t))
+    (report "Clamsara slot type boundaries")))

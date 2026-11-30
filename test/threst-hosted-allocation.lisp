@@ -1,13 +1,8 @@
 (defpackage #:clamsara.threst-hosted-allocation-tests
-  (:use #:cl #:clamsara #:clamsara.word-memory #:clamsara.threst-hosted)
+  (:use #:cl #:clamsara #:clamsara.word-memory #:clamsara.threst-hosted
+        #:clamsara.test-harness)
   (:export #:run))
 (in-package #:clamsara.threst-hosted-allocation-tests)
-
-(defvar *checks* 0)
-(defmacro check (form)
-  `(progn (incf *checks*) (unless ,form (error "Failed: ~S" ',form))))
-(defmacro rejects (&body body)
-  `(check (handler-case (progn ,@body nil) (error () t))))
 
 (defclass observed-domain (allocation-domain) ((stops :initform 0 :accessor stops)))
 (defmethod acquire-protection :after ((domain observed-domain) (family collector))
@@ -399,5 +394,4 @@
     (mark-sweep-and-allocation-sample)
     (request-geometry)
     (composed-geometry-receipt)
-    (format t "~&Clamsara hosted refill: ~D checks passed.~%" *checks*)
-    t))
+    (report "Clamsara hosted refill")))

@@ -1,13 +1,8 @@
 ;;;; Ordinary hosted fixture lifetime; no native scheduler claim.
 (defpackage #:clamsara.threst-hosted-suite-isolation
-  (:use #:cl #:threst)
+  (:use #:cl #:threst #:clamsara.test-harness)
   (:export #:run))
 (in-package #:clamsara.threst-hosted-suite-isolation)
-
-(defvar *checks* 0)
-(defun check (truth)
-  (incf *checks*)
-  (unless truth (error "Adapter test-runner lifetime check ~D failed" *checks*)))
 
 (defun run ()
   (let ((*checks* 0)
@@ -48,5 +43,4 @@
           (declare (ignore unused))
           (check (eq :open (scheduler-status next)))
           (check (= (1+ identity) threst::*model-next-scheduler-id*)))))
-    (format t "~&Clamsara/Threst test-runner lifetime: ~D checks passed.~%" *checks*)
-    t))
+    (report "Clamsara/Threst test-runner lifetime")))

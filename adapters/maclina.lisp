@@ -109,10 +109,13 @@
                (multiple-value-setq (address present) (reserve (mutator-allocator family) 16))
                when present do (return)))
            (unless present (error "Guest Lisp heap exhausted"))
-           (mutator-store-reference memory (/ address 8) (aref inputs 0))
-           (mutator-store-reference memory (1+ (/ address 8)) (aref inputs 1))
-           (incf (slot-value client 'allocations))
-           (reference-at memory address))
+           ;; The pair layout stays inside the memory model; this constructor
+           ;; only supplies values through the model's barrier-aware fields.
+           (let ((pair (reference-at memory address)))
+             (setf (pair-field memory pair 0) (aref inputs 0)
+                   (pair-field memory pair 1) (aref inputs 1))
+             (incf (slot-value client 'allocations))
+             pair))
       ;; A failed stop retains the constructor roots with its quarantined
       ;; domain. Only an idle host has acknowledged release of that custody.
       (when (eq (hosted-state (collector-domain family)) :idle)

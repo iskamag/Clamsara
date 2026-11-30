@@ -27,7 +27,7 @@
 (defun make-memory (class domain bytes)
   (unless (and (typep bytes 'fixnum) (plusp bytes) (zerop (mod bytes 16)))
     (error "Memory size must be a positive multiple of 16 bytes"))
-  (make-instance class :domain domain :words (make-array (/ bytes 8) :initial-element nil)))
+  (make-instance class :domain domain :words (make-array (ash bytes -3) :initial-element nil)))
 (defun make-headered-memory (domain bytes) (make-memory 'headered-memory domain bytes))
 (defun make-pair-memory (domain bytes) (make-memory 'pair-memory domain bytes))
 (defun make-remembered-headered-memory (domain bytes) (make-memory 'remembered-headered-memory domain bytes))

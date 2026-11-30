@@ -11,3 +11,4 @@ bench/gabriel/results/
 __pycache__/
 /.worktrees/
 /.asdf-cache/
+.nobs

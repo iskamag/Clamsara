@@ -504,6 +504,52 @@
       (check (zerop (allocated-count mature)))
       (check (= (address-of model (allocate-two format mature -41 -42)) 0)))))
 
+(defun genimmix-major-light-repair ()
+  ;; A non-evacuating major with promotions must not re-trace and re-sweep the
+  ;; mature heap: the first closure is final, only forwarded sources need repair.
+  (flet ((fixture ()
+           (let* ((domain (make-local-domain))
+                  (model (generation-memory :headered domain 4352))
+                  (nursery (make-bounded-bump-allocator model 0 256 128
+                             :requests (make-quantized-requests 16 16 128)))
+                  (mature (make-immix-allocator model 256 4352
+                            :line-size 64 :block-size 256))
+                  (barrier (make-immix-line-barrier mature)))
+             (bind-write-barrier model barrier)
+             (values domain model nursery mature barrier))))
+    ;; No old-to-young store: one mark-phase scan per live object and one
+    ;; repair scan per promoted destination, with no second full trace.
+    (multiple-value-bind (domain model nursery mature barrier)
+        (fixture)
+      (let ((old (genimmix-node mature 64 nil -7))
+            (young (genimmix-node nursery 32 nil -9)))
+        (clear-dirty-objects barrier)
+        (let* ((family (make-genimmix nursery mature barrier :defragment nil))
+               (roots (make-vector-roots domain (vector old young))))
+          (run-major-protected family roots)
+          (check (= (memory-scan-count model) 3))
+          (check (= (allocated-count mature) 2))
+          (check (zerop (allocated-count nursery)))
+          (check (allocator-start-p mature (address-of model (aref (root-values roots) 1))))
+          (check (= (reference-field model old 1) -7)))))
+    ;; A remembered old-to-young store is the only remaining forwarded source
+    ;; in an old object; the repair pass must redirect it to the promotion.
+    (multiple-value-bind (domain model nursery mature barrier)
+        (fixture)
+      (let ((old (genimmix-node mature 64 nil -7))
+            (young (genimmix-node nursery 32 nil -9)))
+        (clear-dirty-objects barrier)
+        (setf (reference-field model old 0) young)
+        (let* ((family (make-genimmix nursery mature barrier :defragment nil))
+               (roots (make-vector-roots domain (vector old))))
+          (run-major-protected family roots)
+          (check (= (allocated-count mature) 2))
+          (let* ((target (reference-field model old 0))
+                 (address (address-of model target)))
+            (check (allocator-start-p mature address))
+            (check (= (reference-field model target 1) -9))
+            (check (= (reference-field model old 1) -7))))))))
+
 (defun genimmix-default-work-frontier ()
   ;; The default work provider has one gray bit per possible nursery or mature
   ;; start. A wide frontier must therefore scan each retained object exactly
@@ -830,6 +876,7 @@
     (genimmix-bump-suffix)
     (immix-hole-search)
     (genimmix-default-work-frontier)
+    (genimmix-major-light-repair)
     (immix-planner-contract)
     (immix-lines-and-failure)
     (genimmix-fragmented-refusal)

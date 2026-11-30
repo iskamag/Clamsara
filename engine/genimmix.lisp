@@ -197,15 +197,26 @@
     (let* ((promoted (promote-marked-nursery family))
            (evacuating (and (slot-value family 'defragment)
                             (plusp (select-evacuation-candidates mature family)))))
-      ;; Without relocation, the first closure and sweep are already final.
-      ;; Even an allocated nursery may contain only garbage. Repair is needed
-      ;; only after actual promotion or when candidate blocks were selected.
-      (when (or (plusp promoted) evacuating)
-        (clear-marks marks)
-        (reset-marking-work family)
-        (setf (slot-value family 'mode) :major)
-        (map-root-references roots family)
-        (finish-marking-work family)
-        (reclaim-unmarked mature marks family)))
+      (cond
+        ;; Moved old objects require every retained incoming edge to be traced
+        ;; again before their source blocks can be reclaimed.
+        (evacuating
+         (clear-marks marks)
+         (reset-marking-work family)
+         (setf (slot-value family 'mode) :major)
+         (map-root-references roots family)
+         (finish-marking-work family)
+         (reclaim-unmarked mature marks family))
+        ;; No old object moved, so the first closure and sweep remain final.
+        ;; Roots and dirty old objects are the only locations that can still
+        ;; hold a forwarded nursery source; draining repairs the promoted
+        ;; destinations' copied young fields. Re-marking the old heap and
+        ;; sweeping it a second time would prove nothing new.
+        ((plusp promoted)
+         (reset-marking-work family)
+         (setf (slot-value family 'mode) :major)
+         (map-root-references roots family)
+         (map-dirty-objects (slot-value family 'barrier) family)
+         (finish-marking-work family))))
     (clear-marks marks)
     (finish-genimmix family)))

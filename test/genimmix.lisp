@@ -586,6 +586,16 @@
         (setf (forbidden-address model) (address-of model dead))
         (run-protected family (make-vector-roots domain (vector)))
         (check (zerop (allocated-count mature)))
+        (check (zerop (allocated-count nursery)))))
+    ;; Major planning and promotion use the same packed enumeration.
+    (multiple-value-bind (domain model nursery mature family)
+        (fixture)
+      (let ((old (genimmix-node mature 64 nil -4))
+            (live (genimmix-node nursery 32 nil -5))
+            (dead (genimmix-node nursery 32 nil -6)))
+        (setf (forbidden-address model) (address-of model dead))
+        (run-major-protected family (make-vector-roots domain (vector old live)))
+        (check (= (allocated-count mature) 2))
         (check (zerop (allocated-count nursery)))))))
 
 (defun genimmix-default-work-frontier ()

@@ -54,7 +54,7 @@
     (set-remembered (sticky-cards family) address 1)))
 
 (defmethod prepare-collection ((family sticky-mark-sweep))
-  (let* ((cards (sticky-cards family)) (allocator (sweep-allocator family))
+  (let* ((cards (sticky-cards family))
          (model (collector-model family)) (marks (mark-storage-of family)))
     (unless (remembered-empty-p cards :incoming)
       (error "Sticky nursery epoch is unsettled"))

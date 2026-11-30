@@ -109,6 +109,7 @@
       (setf (slot-value collector 'scanning-mature) old-context))))
 
 (defmethod visit-reference ((collector copying-generation) owner location)
+  (declare (ignore owner location))
   (let ((new (call-next-method)) (source (slot-value collector 'scanning-mature)))
     (when source
       (multiple-value-bind (address pointer) (reference-address (collector-model collector) new)

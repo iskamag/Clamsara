@@ -8,6 +8,7 @@
 ;;; Cold SBCL diagnostic. Counts actual instance/slot-vector and array backing,
 ;;; not logical bit counts. It never runs in allocation or collection.
 (defun retained-bytes (&rest roots)
+  #-sbcl (declare (ignore roots))
   #-sbcl (error "Physical retained-size audit requires an implemented host adapter")
   #+sbcl
   (let ((seen (make-hash-table :test 'eq)) (bytes 0) (pending (copy-list roots)))

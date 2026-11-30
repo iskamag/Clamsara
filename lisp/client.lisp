@@ -12,6 +12,7 @@
 ;;; are compiled by EVALUATE-FORM so the execution implementation owns locals.
 (defclass client () ())
 (defmethod trucler:describe-variable :around ((client client) environment (name symbol))
+  (declare (ignore environment))
   (if (keywordp name)
       (make-instance 'trucler:constant-variable-description :name name :value name)
       (call-next-method)))

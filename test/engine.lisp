@@ -311,6 +311,7 @@
   (declare (ignore roots)) (incf (slot-value collector 'released)))
 (defclass failing-outer-family (test-region-family) ())
 (defmethod collect-body :around ((collector failing-outer-family) roots)
+  (declare (ignore roots))
   (call-next-method)
   (check (eq :running (collector-phase collector)))
   (rejects (release-protection (collector-domain collector) collector))
@@ -356,10 +357,12 @@
 
 (defclass failing-copy-memory (headered-memory) ())
 (defmethod copy-object :around ((model failing-copy-memory) reference destination)
+  (declare (ignore reference destination))
   (call-next-method)
   (error "Failure after physical copy"))
 (defclass failing-store-root (one-root) ())
 (defmethod store-reference :around ((root failing-store-root) location value)
+  (declare (ignore location value))
   (call-next-method)
   (error "Failure after root correction"))
 

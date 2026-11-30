@@ -43,8 +43,10 @@ refill with repaired input vectors and explicit publication into caller root
 cells. See [its contract and example](docs/hosted-allocation.md), then run
 `(asdf:test-system :clamsara/threst-hosted-allocation)`.
 
-Pool work defaults to compact gray storage. Full generation marking uses a
-bounded queue with explicit rescan on saturation. The optional
+Pool, generation, and GenImmix marking work defaults to compact gray storage
+covering every possible start, so ordinary traces never overflow. An explicitly
+smaller provider falls back to inventory rescans. GenImmix promotion and packed
+marks enumerate set start bits rather than every dead allocation. The optional
 `clamsara/storage-audit` system measures retained data on SBCL;
 `tools/engine-storage.lisp` reports auxiliary storage and reserve separately.
 `tools/genimmix-bench.lisp` measures GenImmix storage and warmed hosted majors.

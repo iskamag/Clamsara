@@ -22,8 +22,6 @@
 (defun make-bump-allocator (model base limit &key requests)
   (admit-allocator
    (make-instance 'bump-allocator :model model :base base :limit limit :cursor base
-                  :starts (make-array (exact-stride-index limit base (allocation-quantum model))
-                                      :element-type 'bit :initial-element 0)
                   :requests (or requests
                                 (let ((q (allocation-quantum model)))
                                   (make-quantized-requests q q
@@ -95,9 +93,6 @@
   (when (and requests (/= object-limit (request-maximum requests)))
     (error "Object limit must be the request language's canonical maximum"))
   (let ((allocator (make-instance class :model model :base base :limit limit
-                                  :starts (make-array (exact-stride-index limit base
-                                                                         (allocation-quantum model))
-                                                      :element-type 'bit :initial-element 0)
                                   :cursor base :requests (or requests
                                                             (make-quantized-requests
                                                              (allocation-quantum model) (allocation-quantum model)

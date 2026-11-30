@@ -41,10 +41,13 @@
   (dotimes (i 2) (vm:visit-root visitor (constant-names client) i))
   (loop for root across (package-roots client) do (vm:visit-root visitor root 0)))
 
+(defun hosted-idle-p (client)
+  "True only after the host acknowledged release of a successful collection."
+  (eq (hosted-state (collector-domain (adapter:runtime-family client))) :idle))
 (defun call-with-roots (client roots thunk)
   (push roots (guest-roots client))
   (unwind-protect (funcall thunk roots)
-    (when (eq (hosted-state (collector-domain (adapter:runtime-family client))) :idle)
+    (when (hosted-idle-p client)
       (setf (guest-roots client) (delete roots (guest-roots client) :test #'eq :count 1)))))
 
 (defun guest-kind (client object)
@@ -89,8 +92,7 @@
            (setf (field client result 16) (aref roots 0)
                  (field client result 24) (aref roots 1))
            result)
-      (when (eq (hosted-state (collector-domain (adapter:runtime-family client))) :idle)
-        (fill roots nil)))))
+      (when (hosted-idle-p client) (fill roots nil)))))
 (defmethod language:cons-value-p ((client guest-runtime) value)
   (eql (guest-kind client value) gm:+cons+))
 (defun check-kind (client value kind)

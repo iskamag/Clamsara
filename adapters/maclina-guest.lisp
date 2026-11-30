@@ -59,7 +59,7 @@
 (defmethod language:call-with-evaluation ((client guest-runtime) thunk)
   (let ((roots (guest-roots client)) (context (literal-context client)))
     (unwind-protect (funcall thunk)
-      (when (eq (hosted-state (collector-domain (adapter:runtime-family client))) :idle)
+      (when (hosted-idle-p client)
         (setf (guest-roots client) roots (literal-context client) context)))))
 (defmethod maclina.compile:call-with-literal-context ((client guest-runtime) module thunk)
   (let* ((cell (vector nil)) (memo (make-array 16 :adjustable t :fill-pointer 0))

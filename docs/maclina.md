@@ -74,20 +74,10 @@ Cons construction and CAR/CDR read/write event counts and rolling digests must
 also agree, so returning NIL alone cannot pass the allocation-heavy programs.
 The host-cons execution is an oracle, not backing for the managed execution.
 
-Observed with a 32,768-byte nursery and 131,072-byte mature space:
-
-| Program | Managed allocations during TEST* | Minors | Majors |
-| --- | ---: | ---: | ---: |
-| DIV2 | 240,003 | 232 | 3 |
-| DESTRU | 44,828 | 41 | 3 |
-| DERIV | 325,003 | 314 | 3 |
-
-Allocation counts include three managed entry/module/literal-vector records.
-Collection counts include setup and automatic refill collections, before a
-separate final explicit major. The runtime tests additionally check mutable
-strings, arrays, symbol identity, captured cells, shared/cyclic literals,
-keyword arguments, PROGV, cleanup, nonlocal exits, expired control targets,
-host-payload rejection and reclamation after dropping closure graphs.
+The runtime tests additionally check mutable strings, arrays, symbol identity,
+captured cells, shared/cyclic literals, keyword arguments, PROGV, cleanup,
+nonlocal exits, expired control targets, host-payload rejection and reclamation
+after dropping closure graphs.
 
 ## Limits
 
@@ -105,75 +95,18 @@ references. Execution, collection and result operations require one exclusive
 caller, including custody of shared host control objects. Heap and VM stack
 capacity exhaustion signal errors; there is no root-census capacity.
 
-## Hosted performance sample
+## Hosted execution bounds
 
-Run `sbcl --no-sysinit --no-userinit --script tools/maclina-performance.lisp`
-with the dependencies registered. This SBCL-specific harness uses three warmed
-samples, disables audit observers, and invokes the original TEST* functions
-directly, excluding source loading and compilation. Native samples average
-100 calls; each VM sample measures one call. Collection-body timing includes
-root traversal but excludes the surrounding hosted stop/release protocol.
-
-Measured on a Ryzen 5 3600 with SBCL 2.6.9.254.build/mop-bitvector.7-21a2311d7,
-using runtime commit `ba5a6f2`. Median milliseconds per TEST* call:
-
-| Program | Native SBCL | Host-backed Maclina | Clamsara, 128 KiB mature | Clamsara, default 512 KiB mature | Default collection bodies |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| DIV2 | 1.27 | 194 | 1,036 | 1,059 | 411 |
-| DESTRU | 0.39 | 276 | 687 | 773 | 152 |
-| DERIV | 0.92 | 502 | 1,773 | 1,857 | 502 |
-
-Both managed configurations use a 32 KiB nursery. Default-heap samples ranged
-1,055–1,121 ms, 709–779 ms, and 1,822–1,868 ms respectively. The larger mature
-space did not improve these measurements. This compares complete hosted
-execution paths, not isolated collector throughput or native compiled clients.
-
-The default managed runs allocated approximately 116, 137 and 247 MiB of host
-infrastructure per call, respectively; host GC consumed about 5, 6 and 10 ms.
-These host allocations are separate from managed guest payloads. The harness
-reports them explicitly: this adapter is not an allocation-free execution path.
-
-
-## Allocation investigation
-
-The initial host-allocation totals above were dominated by avoidable temporary
-call bookkeeping. Every bytecode invocation allocated an activation vector and
-root-list cells; VM calls built argument lists; the managed primitive adapter
-built result-validation lists/closures; managed CONS built a separate host
-root vector, closure and registration cell.
-
-The VM now borrows dynamically scoped argument/frame storage, with the same
-writable root protocol. Native callees receive owned argument copies because
-APPLY may let an &REST list escape. Managed primitives use a named result
-validator with transient MV storage, and CONS reuses the adapter's existing
-constructor roots. Unsupported guest values are still checked.
-
-Using the same warmed harness, default heap and machine, host MiB per TEST*:
-
-| Program | Before | After | Reduction | After elapsed ms |
-| --- | ---: | ---: | ---: | ---: |
-| DIV2 | 116.28 | 11.40 | 90.2% | 1,075 |
-| DESTRU | 136.66 | 12.96 | 90.5% | 724 |
-| DERIV | 246.71 | 37.53 | 84.8% | 1,750 |
-
-Elapsed time improved much less than allocation; DIV2 was effectively flat.
-The remaining allocation profile is mainly VM return-value lists and native
-argument marshaling, plus some temporary word boxing. These hosted numbers do
-not establish an allocation-free runtime. Dynamic-extent storage still consumes
-host stack space; implementations may choose not to stack-allocate it.
-
-After warm-up, nine additional DERIV calls, with result release and full guest
-and host collections between batches, left both host dynamic-space usage and
-guest live-object count unchanged (57,884,016 bytes and 355 objects). Compiler
-program/module/symbol table sizes also stayed fixed. This checks repeated
-execution of already-loaded code, not unbounded compilation of new forms.
+The VM borrows dynamically scoped argument/frame storage with the same writable
+root protocol. Native callees receive owned argument copies because APPLY may
+let an &REST list escape. Managed primitives use a named result validator with
+transient MV storage, and CONS reuses the adapter's existing constructor roots.
+Unsupported guest values are still checked. Dynamic-extent storage still
+consumes host stack space; implementations may choose not to stack-allocate it.
 
 Regression checks cover escaping native &REST lists, zero/multiple return
 values, rejected boxed results, moving roots and all eight Gabriel programs.
-On this SBCL, a warmed 10,000-iteration immediate loop and 10,000 managed CONS
-allocations each reported zero host bytes; the tests allow 128 KiB for runtime
-noise while rejecting the former per-call churn.
-
+Allocation tests reject per-call churn while allowing bounded runtime noise.
 
 ## Direct root enumeration
 
@@ -211,6 +144,5 @@ scalar words resembling pointers are excluded by the map. The same provider
 runs through Snowgrave closure and configured execution. This is a protocol
 fixture, not a native SICL or Mezzano binding.
 
-For measurements, see the [isolated GC profile](maclina-gc-profile.md).
-`CLAMSARA_PERF_PROFILE=cpu` adds separate sampled runs to the general workload
-harness. Its `:roots-ms` is already included in `:collector-ms`.
+Measurement notes and recorded run data live in the untracked `agent-board/`
+working area; this document describes behaviour, not a particular machine.

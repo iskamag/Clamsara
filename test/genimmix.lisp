@@ -584,7 +584,7 @@
         (fixture)
       (let ((dead (genimmix-node nursery 32 nil -3)))
         (setf (forbidden-address model) (address-of model dead))
-              (run-protected family (make-vector-roots domain (vector)))
+        (run-protected family (make-vector-roots domain (vector)))
         (check (zerop (allocated-count mature)))
         (check (zerop (allocated-count nursery)))))))
 

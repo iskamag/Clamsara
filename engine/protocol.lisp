@@ -193,7 +193,14 @@ fitting block-bounded run. It never silently rounds requests or spans blocks."))
 reference,next-cursor,present-p. Start at its base; removing the current object
 is permitted. No collector-owned copy of the inventory is required."))
 (defgeneric release-object (allocator reference owner)
-  (:documentation "Return an unmarked current allocation to this allocator."))
+  (:documentation "Return an unmarked current allocation to this allocator.
+Only allocators whose ALLOCATOR-RECLAIMABLE-P proof is T may be swept one
+object at a time; batch-reclaiming allocators use their own operation."))
+(defgeneric allocator-reclaimable-p (allocator)
+  (:documentation "Cold exact-T proof that MARK-SWEEP can reclaim individual
+current allocations from ALLOCATOR, either through RELEASE-OBJECT or a
+family-specific reclamation operation. Unknown allocators refuse by default."))
+(defmethod allocator-reclaimable-p ((allocator allocator)) nil)
 (defgeneric prepare-pool-reservation (allocator address owner)
   (:documentation "Prepare a known free cell before unlinking/count publication.
 Do not allocate, reenter allocation, change head/count/links or the free-cell representation.
@@ -287,20 +294,35 @@ first discovery; the shared visitor does not impose marks or forwarding."))
 retains protection; failure poisons the collector, with no heap rollback."
   (run-collection collector roots #'collect-body))
 
+(defgeneric major-collection-supported-p (collector)
+  (:documentation "Cold proof that COLLECT-MAJOR is a defined family operation.
+The default is true because the default COLLECT-MAJOR-BODY performs the
+family's ordinary collection. A family that only collects minors must refuse
+both this proof and COLLECT-MAJOR-BODY."))
+(defmethod major-collection-supported-p ((collector collector)) t)
+
 (defun collect-major (collector roots)
-  "Run the family's full/major operation under the same lifecycle and owner."
+  "Run the family's full/major operation under the same lifecycle and owner.
+Refusal happens before the lifecycle publishes :RUNNING."
+  (unless (major-collection-supported-p collector)
+    (error "This collector family has no major collection"))
   (run-collection collector roots #'collect-major-body))
 
 (defgeneric collect-major-body (collector roots)
   (:documentation "Full-collection extension point, invoked only by
 the family operation under held protection and phase :RUNNING. COLLECT-MAJOR
-selects it explicitly; a full-capable family may select it before minor work."))
+selects it explicitly; a full-capable family may select it before minor work.
+The default is the family's ordinary collection; a family with a distinct full
+operation specializes this method."))
 
 (defgeneric collect-body (collector roots)
   (:documentation "Family extension point, called only by COLLECT under held
 protection with phase :RUNNING. The complete effective invocation, including
 outer qualifiers, must return before COLLECT publishes :COMPLETE. Nontracing
 families implement this method without adopting precise-tracing state."))
+
+(defmethod collect-major-body ((collector collector) roots)
+  (collect-body collector roots))
 
 (defmethod collect-body ((collector precise-collector) roots)
   (prepare-collection collector)

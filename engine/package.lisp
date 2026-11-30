@@ -6,6 +6,7 @@
    #:acquire-protection #:release-protection #:require-protection
    #:collector #:precise-collector #:collector-model #:collector-domain #:collector-phase
    #:validate-binding #:collect #:collect-body #:collect-major #:collect-major-body
+   #:major-collection-supported-p
    #:visitor-domain #:trace-reference #:next-pending-object
    #:prepare-collection #:finish-collection #:drain-pending
    ;; Physical representation; locations are borrowed, never retained.
@@ -22,7 +23,7 @@
    #:valid-request-p #:requests-aligned-p #:requests-cover-p #:allocator-requests
    #:allocation-route-covers-p
    #:allocation-request-valid-p #:reserve #:next-allocated #:allocator-start-p
-   #:release-object #:prepare-pool-reservation
+   #:release-object #:allocator-reclaimable-p #:prepare-pool-reservation
    #:free-cell-minimum-span #:initialize-free-cell #:free-cell-p #:free-cell-next
    #:bump-allocator #:make-bump-allocator #:bump-cursor #:reset-bump
    #:bounded-bump-allocator #:make-bounded-bump-allocator

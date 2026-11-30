@@ -16,6 +16,8 @@
 (defclass full-copying-generation (copying-generation)
   ((marking :type generation-marking :initarg :marking)))
 
+(defmethod major-collection-supported-p ((family full-copying-generation)) t)
+
 (defun generation-major-old-live (family) (slot-value (slot-value family 'marking) 'old-live))
 (defun generation-major-survivor-live (family) (slot-value (slot-value family 'marking) 'survivor-live))
 
@@ -140,10 +142,10 @@
 
 (defmethod collect-body ((family full-copying-generation) roots)
   ;; Choose before the minor rotates cards or changes any heap/root location.
-  ;; A major proves the live promotion bound and reclaims dead mature cells;
-  ;; it cannot recover from a partially executed minor.
-  (let ((mature (generation-mature family)))
-    (if (>= (- (pool-capacity mature) (allocated-count mature))
-            (allocated-count (generation-survivor family)))
-        (call-next-method)
-        (collect-major-body family roots))))
+  ;; A minor must prove both mature cells and pending work for its complete
+  ;; survivor bound; a major proves the live promotion bound and reclaims dead
+  ;; mature cells. It cannot recover from a partially executed minor.
+  (if (promotion-capacity-covers-p family
+                                   (allocated-count (generation-survivor family)))
+      (call-next-method)
+      (collect-major-body family roots)))

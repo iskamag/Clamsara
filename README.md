@@ -43,7 +43,7 @@ refill with repaired input vectors and explicit publication into caller root
 cells. See [its contract and example](docs/hosted-allocation.md), then run
 `(asdf:test-system :clamsara/threst-hosted-allocation)`.
 
-Pool, generation, and GenImmix marking work defaults to compact gray storage
+Pool, Immix, generation, and GenImmix marking work default to compact gray storage
 covering every possible start, so ordinary traces never overflow. An explicitly
 smaller provider falls back to inventory rescans. GenImmix promotion and packed
 marks enumerate set start bits rather than every dead allocation. The optional

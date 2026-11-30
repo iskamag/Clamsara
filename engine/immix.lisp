@@ -41,6 +41,10 @@
 (defmethod allocator-start-stride ((allocator immix-allocator)) (immix-grain allocator))
 (defmethod allocation-capacity ((allocator immix-allocator))
   (length (slot-value allocator 'starts)))
+(defmethod allocator-reclaimable-p ((allocator immix-allocator)) t)
+(defmethod make-pending-storage ((allocator immix-allocator))
+  ;; One gray bit per possible start, not a host vector of NIL entries.
+  (make-region-pending (vector allocator)))
 
 (defun immix-start-index (allocator address)
   (exact-stride-index address (allocator-base allocator) (immix-grain allocator)))

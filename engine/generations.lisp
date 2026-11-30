@@ -3,14 +3,13 @@
 ;;; This family uses region age, not a universal object-age field: Eden
 ;;; survivors enter survivor-to; previous survivor-from objects promote.
 
-(defclass copying-generation (precise-collector)
+(defclass copying-generation (precise-collector bump-scanning)
   ((eden :type bounded-bump-allocator :initarg :eden :reader generation-eden)
    (survivor :type bounded-bump-allocator :initarg :survivor :reader generation-survivor)
    (spare :type bounded-bump-allocator :initarg :spare :reader generation-spare)
    (mature :type pool-allocator :initarg :mature :reader generation-mature)
    (cards :type remembered-storage :initarg :cards :reader generation-cards)
    (pending :type pending-storage :initarg :pending :reader generation-pending)
-   (scan :type (and fixnum (integer 0 *)) :initform 0)
    (scanning-mature :type (or null (and fixnum (integer 0 *))) :initform nil)))
 
 (defun check-copying-generation (collector)
@@ -57,24 +56,34 @@
     (bind-copying-generation collector)
     collector))
 
+(defun promotion-capacity-covers-p (collector bound)
+  "Both mature cells and promotion work can hold BOUND survivor promotions."
+  (let ((mature (generation-mature collector)))
+    (and (>= (- (pool-capacity mature) (allocated-count mature)) bound)
+         (>= (pending-capacity (generation-pending collector)) bound))))
+
 (defun prepare-young-evacuation (collector promotion-bound)
   ;; Only the minor's complete-source bound or the major's just-proved live
   ;; count may enter here. This is not a public caller-supplied budget API.
-  (let ((spare (generation-spare collector)) (mature (generation-mature collector)))
+  (let ((spare (generation-spare collector)))
     ;; These bounds are route-specific. Eden never consumes promotion cells;
     ;; prior survivors never consume survivor-to bytes in this family.
     (unless (and (empty-bump-p spare)
-                 (>= (- (pool-capacity mature) (allocated-count mature)) promotion-bound)
-                 (>= (pending-capacity (generation-pending collector)) promotion-bound)
+                 (promotion-capacity-covers-p collector promotion-bound)
                  (remembered-empty-p (generation-cards collector) :incoming))
       (error "Minor collection lacks empty survivor space or promotion capacity"))
     (rotate-remembered (generation-cards collector))
     (reset-pending (generation-pending collector))
-    (setf (slot-value collector 'scan) (allocator-base spare)
+    (setf (scan-cursor collector) (allocator-base spare)
           (slot-value collector 'scanning-mature) nil)))
 
 (defmethod prepare-collection ((collector copying-generation))
   (prepare-young-evacuation collector (allocated-count (generation-survivor collector))))
+
+(defmethod major-collection-supported-p ((collector copying-generation)) nil)
+(defmethod collect-major-body ((collector copying-generation) roots)
+  (declare (ignore roots))
+  (error "The minor-only copying generation has no major collection"))
 
 (defmethod trace-reference ((collector copying-generation) value)
   (let ((model (collector-model collector)))

@@ -40,12 +40,19 @@
   (and (= (bump-cursor allocator) (allocator-base allocator))
        (zerop (allocated-count allocator))))
 
+;;; Copying families share one dense destination cursor. Keeping it in a mixin
+;;; gives the common scanner a declared slot rather than a cross-file name.
+(defclass bump-scanning ()
+  ((scan :type (and fixnum (integer 0 *)) :initform 0)))
+(defun scan-cursor (collector) (slot-value collector 'scan))
+(defun (setf scan-cursor) (value collector) (setf (slot-value collector 'scan) value))
+
 (defun next-bump-scan-object (collector buffer)
-  (let ((cursor (slot-value collector 'scan)) (model (collector-model collector)))
+  (let ((cursor (scan-cursor collector)) (model (collector-model collector)))
     (declare (type fixnum cursor))
     (if (< cursor (bump-cursor buffer))
         (let ((reference (reference-at model cursor)))
-          (setf (slot-value collector 'scan) (+ cursor (object-span model reference)))
+          (setf (scan-cursor collector) (+ cursor (object-span model reference)))
           (values reference t))
         (values nil nil))))
 
@@ -113,6 +120,7 @@
 
 (defmethod allocator-start-stride ((allocator pool-allocator)) (pool-stride allocator))
 (defmethod allocation-capacity ((allocator pool-allocator)) (pool-capacity allocator))
+(defmethod allocator-reclaimable-p ((allocator pool-allocator)) t)
 
 (defmethod admit-allocator :before ((allocator pool-allocator))
   (unless (and (slot-boundp allocator 'requests)

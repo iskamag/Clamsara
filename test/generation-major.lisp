@@ -210,6 +210,34 @@
         (check (= (memory-copy-count model) 1))
         (release-protection domain family)))))
 
+(defun generation-pending-escalation (format)
+  ;; A minor must cover both mature cells and promotion work. A tighter pending
+  ;; provider escalates to a major instead of failing the admitted minor.
+  (multiple-value-bind (domain model eden survivor spare mature)
+      (generation-fixture format :mature-cells 3)
+    (let* ((live (allocate-two format survivor nil -11))
+           (dead (allocate-two format survivor nil -22))
+           (old (allocate-two format mature nil -33))
+           (cards (make-object-cards mature)))
+      (declare (ignore dead))
+      (setf (reference-field model old 0) live)
+      (bind-object-cards model cards)
+      (let* ((family (make-full-copying-generation eden survivor spare mature cards
+                                                   :pending (make-pending-stack 1)))
+             (roots (make-vector-roots domain (vector old)))
+             (copies (memory-copy-count model)))
+        (check (= 2 (allocated-count survivor)))
+        (check (= 2 (- (pool-capacity mature) (allocated-count mature))))
+        (check (= 1 (pending-capacity (generation-pending family))))
+        (run-protected family roots)
+        (check (eq :complete (collector-phase family)))
+        (check (null (domain-owner domain)))
+        (check (= 1 (- (memory-copy-count model) copies)))
+        (check (= 2 (allocated-count mature)))
+        (let ((promoted (reference-field model old 0)))
+          (check (null (reference-field model promoted 0)))
+          (check (= -11 (reference-field model promoted 1))))))))
+
 (defun generation-escalation-failure (&optional pending-maker)
   (multiple-value-bind (domain model eden survivor spare mature)
       (generation-fixture :headered :mature-cells 1)
@@ -490,6 +518,7 @@
       (major-exact-route-bound format)
       (major-exact-route-bound format #'run-protected)
       (generation-escalation format)
+      (generation-pending-escalation format)
       (dolist (work '(1 64)) (major-layered-frontier format work)))
     (major-cross-generation :headered
                             (lambda (format domain bytes)

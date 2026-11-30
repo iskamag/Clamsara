@@ -263,6 +263,24 @@
         (pop-one)
         (matches)))))
 
+(defun minor-only-major-refusal ()
+  ;; A major request on a minor-only family refuses before :RUNNING, and the
+  ;; collector can still perform its ordinary operation and release normally.
+  (multiple-value-bind (domain model eden survivor spare mature)
+      (generation-fixture :headered :mature-cells 2)
+    (let ((cards (make-object-cards mature)))
+      (bind-object-cards model cards)
+      (let* ((family (make-copying-generation eden survivor spare mature cards))
+             (roots (make-vector-roots domain #())))
+        (acquire-protection domain family)
+        (rejects (collect-major family roots))
+        (check (eq :idle (collector-phase family)))
+        (check (eq family (domain-owner domain)))
+        (collect family roots)
+        (release-protection domain family)
+        (check (eq :complete (collector-phase family)))
+        (check (null (domain-owner domain)))))))
+
 (defun run-generations ()
   (let ((*checks* 0))
     (dolist (format '(:headered :pair))
@@ -272,6 +290,7 @@
     (generation-refusals)
     (generation-cold-binding)
     (generation-barrier-attachment)
+    (minor-only-major-refusal)
     (generation-multiple-minors :headered
                                 (lambda (format domain bytes)
                                   (declare (ignore format))

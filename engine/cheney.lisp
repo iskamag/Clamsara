@@ -1,9 +1,8 @@
 (in-package #:clamsara)
 
-(defclass cheney (precise-collector)
+(defclass cheney (precise-collector bump-scanning)
   ((source :type bump-allocator :initarg :source :reader cheney-source)
-   (destination :type bump-allocator :initarg :destination :reader cheney-destination)
-   (scan :type (and fixnum (integer 0 *)) :initform 0)))
+   (destination :type bump-allocator :initarg :destination :reader cheney-destination)))
 
 (defun make-cheney (source destination &key (class 'cheney))
   (let ((collector (make-instance class :model (allocator-model source)
@@ -28,7 +27,7 @@
     (unless (empty-bump-p destination) (error "Cheney destination is not empty"))
     ;; The entire source interval fits. No inventory scan or per-object
     ;; reservation estimate is needed; copying preserves the dense format.
-    (setf (slot-value collector 'scan) (allocator-base destination))))
+    (setf (scan-cursor collector) (allocator-base destination))))
 
 (defmethod trace-reference ((collector cheney) value)
   (let ((model (collector-model collector)) (source (cheney-source collector)))

@@ -19,9 +19,10 @@
 (defun make-full-copying-generation (eden survivor spare mature cards
                                     &key pending marking-work (mature-marks (make-bit-marks mature)))
   ;; Promotion and full marking have different frontiers. The minor queues
-  ;; mature destinations only; the major has a bounded queue plus a rescan.
-  ;; Explicit legacy PENDING remains usable for both phases, serialized.
-  (let* ((work (or marking-work pending (make-pending-stack 64)))
+  ;; mature destinations only; the major's gray set spans every physical young
+  ;; and mature start, so no discovery overflows it. Explicit legacy PENDING
+  ;; remains usable for both phases, serialized.
+  (let* ((work (or marking-work pending (make-generation-pending eden survivor spare mature)))
          (family (make-instance 'full-copying-generation :domain (allocator-domain eden)
                                  :model (allocator-model eden) :eden eden :survivor survivor
                                  :spare spare :mature mature :cards cards

@@ -504,6 +504,41 @@
       (check (zerop (allocated-count mature)))
       (check (= (address-of model (allocate-two format mature -41 -42)) 0)))))
 
+(defun genimmix-default-work-frontier ()
+  ;; The default work provider has one gray bit per possible nursery or mature
+  ;; start. A wide frontier must therefore scan each retained object exactly
+  ;; once per tracing phase instead of rescanning the marked population.
+  (let* ((domain (make-local-domain)) (model (generation-memory :headered domain 8192))
+         (nursery (make-bounded-bump-allocator model 0 4096 1024
+                    :requests (make-quantized-requests 16 16 1024)))
+         (mature (make-immix-allocator model 4096 8192 :line-size 64 :block-size 1024))
+         (barrier (make-immix-line-barrier mature))
+         (family (progn (bind-write-barrier model barrier)
+                        ;; Skip the pre-attachment dirty seeding so the scan
+                        ;; count isolates the two tracing phases.
+                        (clear-dirty-objects barrier)
+                        (make-genimmix nursery mature barrier :defragment nil)))
+         (work (slot-value family 'clamsara::work)))
+    (check (eq t (pending-covers-p work nursery)))
+    (check (eq t (pending-covers-p work mature)))
+    (check (= (pending-capacity work) 768)) ; nursery 4096/8 + mature 4096/16
+    (let ((head nil))
+      (dotimes (index 100)
+        (let ((node (allocate-node nursery (vector head) (vector index))))
+          (setf head node)))
+      (let ((roots (make-vector-roots domain (vector head))))
+        (run-protected family roots)
+        ;; One mark-phase scan and one repair-phase scan per promoted object.
+        (check (= (memory-scan-count model) 200))
+        (check (= (allocated-count mature) 100))
+        (check (zerop (allocated-count nursery)))
+        (let ((reference (aref (root-values roots) 0)) (seen 0))
+          (loop while reference do
+            (incf seen)
+            (check (allocator-start-p mature (address-of model reference)))
+            (setf reference (reference-field model reference 0)))
+          (check (= seen 100)))))))
+
 (defun immix-hole-search ()
   ;; Exhaust two-block line maps and candidate subsets, with requests at and
   ;; across each line boundary. The independent scalar oracle checks first fit,
@@ -794,6 +829,7 @@
     (genimmix-automatic-major)
     (genimmix-bump-suffix)
     (immix-hole-search)
+    (genimmix-default-work-frontier)
     (immix-planner-contract)
     (immix-lines-and-failure)
     (genimmix-fragmented-refusal)

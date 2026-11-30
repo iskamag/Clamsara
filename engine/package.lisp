@@ -38,6 +38,7 @@
    #:make-pending-storage #:pending-stack #:make-pending-stack
    #:pool-pending #:make-pool-pending
    #:generation-pending-storage #:make-generation-pending
+   #:region-pending-storage #:make-region-pending
    #:mark-storage-of #:pending-storage-of
    #:remembering-model #:object-cards #:make-object-cards #:bind-object-cards
    #:remembered-storage #:remembered-allocator #:remembered-covers-p
@@ -60,6 +61,6 @@
    #:immix-block-barrier #:make-immix-block-barrier
    #:immix-line-barrier #:make-immix-line-barrier
    #:select-evacuation-candidates #:evacuation-candidate-p #:evacuation-permitted-p
-   #:genimmix #:make-genimmix #:genimmix-nursery #:genimmix-mature
+   #:genimmix #:make-genimmix #:genimmix-nursery #:genimmix-mature #:make-immix-pending
    ;; Hosted roots. A native host supplies its own root enumerator.
    #:vector-roots #:make-vector-roots #:root-values))

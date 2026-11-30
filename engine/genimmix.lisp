@@ -13,7 +13,11 @@
    (defragment :type t :initarg :defragment)
    (mode :type (member :mark :minor-mark :minor :major) :initform :mark)))
 
-(defun make-genimmix (nursery mature barrier &key (work (make-pending-stack 64))
+(defun make-immix-pending (nursery mature)
+  "Exact-capacity work provider: one gray bit per possible Immix or nursery start."
+  (make-region-pending (vector nursery mature)))
+
+(defun make-genimmix (nursery mature barrier &key (work (make-immix-pending nursery mature))
                                                (mature-marks (make-bit-marks mature))
                                                (nursery-marks (make-bit-marks nursery))
                                                (defragment t))

@@ -43,12 +43,12 @@
 (defun immix-block-index (allocator address)
   (floor (- address (allocator-base allocator)) (immix-block-size allocator)))
 (defun immix-current-start-p (allocator address)
-  (let ((base (allocator-base allocator)) (limit (allocator-limit allocator))
-        (grain (immix-grain allocator)))
-    (declare (type fixnum address base limit grain))
-    (and (<= base address) (< address limit)
-         (multiple-value-bind (index remainder) (truncate (- address base) grain)
-           (and (zerop remainder) (= 1 (sbit (slot-value allocator 'starts) index)))))))
+  (stride-start-p (slot-value allocator 'starts)
+                  (allocator-base allocator) (allocator-limit allocator)
+                  (immix-grain allocator) address))
+
+(defmethod allocator-start-p ((allocator immix-allocator) address)
+  (immix-current-start-p allocator address))
 
 (defun immix-hole (allocator lines bytes candidates)
   ;; Read-only search: failure changes neither inventory nor allocation cursor.

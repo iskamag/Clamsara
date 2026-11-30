@@ -1,14 +1,29 @@
 (in-package #:clamsara)
 
-;;; A dense interval is its own inventory. The model can advance through it;
-;;; there is no per-object start, extent, or encoded-reference vector.
+;;; A dense interval is its own scan inventory; the model advances through it.
+;;; A packed start bitmap answers stale-handle membership exactly, because an
+;;; address reused as another object's interior must not pass as a start.
 
 (defclass bump-allocator (allocator)
-  ((cursor :type (and fixnum (integer 0 *)) :initarg :cursor :reader bump-cursor)))
+  ((cursor :type (and fixnum (integer 0 *)) :initarg :cursor :reader bump-cursor)
+   (starts :type simple-bit-vector :initarg :starts)))
+
+(defmethod admit-allocator :before ((allocator bump-allocator))
+  ;; Direct construction may omit the bitmap; admission is the cold boundary
+  ;; that establishes it. Invalid geometry still fails its own extent check.
+  (unless (slot-boundp allocator 'starts)
+    (let ((base (allocator-base allocator)) (limit (allocator-limit allocator)))
+      (when (and (typep base 'fixnum) (typep limit 'fixnum) (< base limit))
+        (setf (slot-value allocator 'starts)
+              (make-array (allocator-slot-count allocator
+                                                (allocation-quantum (allocator-model allocator)))
+                          :element-type 'bit :initial-element 0))))))
 
 (defun make-bump-allocator (model base limit &key requests)
   (admit-allocator
    (make-instance 'bump-allocator :model model :base base :limit limit :cursor base
+                  :starts (make-array (exact-stride-index limit base (allocation-quantum model))
+                                      :element-type 'bit :initial-element 0)
                   :requests (or requests
                                 (let ((q (allocation-quantum model)))
                                   (make-quantized-requests q q
@@ -38,6 +53,9 @@
   (let ((start (bump-cursor allocator)))
     (if (<= bytes (- (allocator-limit allocator) start))
         (progn
+          (setf (sbit (slot-value allocator 'starts)
+                      (exact-stride-index start (allocator-base allocator)
+                                          (allocation-quantum (allocator-model allocator)))) 1)
           (incf (slot-value allocator 'cursor) bytes)
           (incf (slot-value allocator 'count))
           (values start t))
@@ -50,10 +68,16 @@
         (values reference (+ cursor (object-span model reference)) t))
       (values nil cursor nil)))
 
+(defmethod allocator-start-p ((allocator bump-allocator) address)
+  (stride-start-p (slot-value allocator 'starts)
+                  (allocator-base allocator) (allocator-limit allocator)
+                  (allocation-quantum (allocator-model allocator)) address))
+
 (defun reset-bump (allocator owner)
   "Bulk retirement after the last source reference has been repaired."
   (require-access (allocator-domain allocator) owner)
   (retire-region (allocator-model allocator) (allocator-base allocator) (bump-cursor allocator))
+  (fill (slot-value allocator 'starts) 0)
   (setf (slot-value allocator 'cursor) (allocator-base allocator)
         (slot-value allocator 'count) 0))
 
@@ -67,6 +91,9 @@
   (when (and requests (/= object-limit (request-maximum requests)))
     (error "Object limit must be the request language's canonical maximum"))
   (let ((allocator (make-instance class :model model :base base :limit limit
+                                  :starts (make-array (exact-stride-index limit base
+                                                                         (allocation-quantum model))
+                                                      :element-type 'bit :initial-element 0)
                                   :cursor base :requests (or requests
                                                             (make-quantized-requests
                                                              (allocation-quantum model) (allocation-quantum model)
@@ -129,6 +156,11 @@
           (incf (slot-value allocator 'count))
           (values address t))
         (values nil nil))))
+
+(defmethod allocator-start-p ((allocator pool-allocator) address)
+  (and (in-allocator-p allocator address)
+       (zerop (mod (- address (allocator-base allocator)) (pool-stride allocator)))
+       (not (free-cell-p (allocator-model allocator) address))))
 
 (defmethod next-allocated ((allocator pool-allocator) cursor)
   (let ((model (allocator-model allocator)) (stride (pool-stride allocator)))

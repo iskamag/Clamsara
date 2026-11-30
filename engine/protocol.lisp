@@ -133,6 +133,13 @@ providers may repeat a location, including after its value has been repaired."))
     (unless (zerop remainder) (error "Unaligned address"))
     index))
 
+(defun stride-start-p (starts base limit stride address)
+  "Exact start membership in a packed start bitmap, without decoding payload."
+  (declare (type simple-bit-vector starts) (type fixnum base limit stride address))
+  (and (<= base address) (< address limit)
+       (multiple-value-bind (index remainder) (truncate (- address base) stride)
+         (and (zerop remainder) (= 1 (sbit starts index))))))
+
 (defun evacuate-object (model value target)
   (copy-object model value target)
   (install-forwarding model value target)
@@ -151,6 +158,11 @@ providers may repeat a location, including after its value has been repaired."))
   (and (<= (allocator-base allocator) address) (< address (allocator-limit allocator))))
 (defun allocator-slot-count (allocator stride)
   (exact-stride-index (allocator-limit allocator) (allocator-base allocator) stride))
+
+(defgeneric allocator-start-p (allocator address)
+  (:documentation "Exact current-allocation start membership for a known model
+address. A recycled extent's interior address is not a start, and freed cells
+are absent. Query-only; never mutates inventory or allocation state."))
 
 (defgeneric allocator-start-stride (allocator)
   (:documentation "Uniform byte stride between possible object starts in ALLOCATOR."))

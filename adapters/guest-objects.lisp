@@ -160,15 +160,15 @@
                     (field client (aref cell 0) 16) (aref roots 0))))))
       (aref cell 0))))
 (defun current-object-p (client object)
-  (when (gm:guest-reference-p object)
-    (let ((family (adapter:runtime-family client)))
-      (some (lambda (allocator)
-              (loop with cursor = (allocator-base allocator) do
-                (multiple-value-bind (reference next present) (next-allocated allocator cursor)
-                  (unless present (return nil))
-                  (when (eq reference object) (return t))
-                  (setf cursor next))))
-            (list (genimmix-nursery family) (genimmix-mature family))))))
+  ;; Exact O(1) inventory membership: the allocator's own start bitmap rejects
+  ;; stale handles that now name another object's interior.
+  (let ((memory (adapter:runtime-memory client)))
+    (when (and (gm:guest-reference-p object) (eq (gm:reference-memory object) memory))
+      (multiple-value-bind (address pointer) (reference-address memory object)
+        (when pointer
+          (let ((family (adapter:runtime-family client)))
+            (or (allocator-start-p (genimmix-nursery family) address)
+                (allocator-start-p (genimmix-mature family) address))))))))
 (defun import-symbol (client symbol)
   (when (or (null symbol) (eq symbol t)) (return-from import-symbol symbol))
   (let* ((index (or (gethash symbol (source-symbols client))

@@ -21,7 +21,7 @@
    #:request-minimum #:request-maximum #:request-quantum
    #:valid-request-p #:requests-aligned-p #:requests-cover-p #:allocator-requests
    #:allocation-route-covers-p
-   #:allocation-request-valid-p #:reserve #:next-allocated
+   #:allocation-request-valid-p #:reserve #:next-allocated #:allocator-start-p
    #:release-object #:prepare-pool-reservation
    #:free-cell-minimum-span #:initialize-free-cell #:free-cell-p #:free-cell-next
    #:bump-allocator #:make-bump-allocator #:bump-cursor #:reset-bump

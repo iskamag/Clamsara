@@ -519,6 +519,51 @@
       (check (eq t (allocation-request-valid-p allocator 16)))
       (check (null (allocation-request-valid-p allocator 40))))))
 
+(defun current-start-inventory ()
+  ;; Bump: exact starts, interior and free-suffix addresses refuse, and reset
+  ;; retires the whole inventory.
+  (let* ((domain (make-local-domain)) (memory (make-headered-memory domain 256))
+         (bump (make-bump-allocator memory 0 256))
+         (node (allocate-node bump #())))
+    (multiple-value-bind (address pointer) (reference-address memory node)
+      (check pointer) (check (allocator-start-p bump address)))
+    (check (not (allocator-start-p bump (+ (address-of memory node) 8))))
+    (check (not (allocator-start-p bump (+ (address-of memory node) 16))))
+    (check (not (allocator-start-p bump 1)))
+    (reset-bump bump nil)
+    (check (not (allocator-start-p bump (address-of memory node))))
+    ;; A reused offset that is now an interior address must not pass.
+    (allocate-node bump #() #(1 2 3))
+    (check (allocator-start-p bump 0))
+    (check (not (allocator-start-p bump 8)))
+    (check (not (allocator-start-p bump 16))))
+  ;; Pool: a free or unaligned cell is not a start; release retires it. The
+  ;; client formats the reserved cell, replacing the free-cell representation.
+  (let* ((domain (make-local-domain)) (memory (make-headered-memory domain 256))
+         (pool (make-pool-allocator memory 0 128 32))
+         (node (allocate-node pool #() #(1 2))))
+    (check (allocator-start-p pool 0))
+    (check (= (address-of memory node) 0))
+    (check (not (allocator-start-p pool 32)))
+    (check (not (allocator-start-p pool 8)))
+    (let ((token (cons :release :authority)))
+      (acquire-protection domain token)
+      (release-object pool node token)
+      (setf (domain-owner domain) nil))
+    (check (not (allocator-start-p pool 0))))
+  ;; Immix: packed starts in a leased line run; interiors and unused suffix
+  ;; lines refuse.
+  (let* ((domain (make-local-domain)) (memory (make-headered-memory domain 512))
+         (immix (make-immix-allocator memory 0 512 :grain 8 :line-size 64 :block-size 512)))
+    (check (= 0 (reserve immix 16)))
+    (check (= 16 (reserve immix 32)))
+    (check (allocator-start-p immix 0))
+    (check (allocator-start-p immix 16))
+    (check (not (allocator-start-p immix 8)))
+    (check (not (allocator-start-p immix 32)))
+    (check (not (allocator-start-p immix 512)))
+    (check (immix-current-start-p immix 16))))
+
 (defun run ()
   (setf *checks* 0)
   (dolist (format '(:headered :pair))
@@ -536,5 +581,6 @@
   (external-protection)
   (allocation-request-geometry)
   (request-receipt-composition)
+  (current-start-inventory)
   (format t "~&Clamsara engine: ~D checks passed.~%" *checks*)
   t)

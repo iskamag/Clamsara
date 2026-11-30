@@ -37,13 +37,18 @@
   (dolist (shape '((8 0 64) (8 -8 64) (0 8 64) (3 3 63) (8 12 64)
                    (8 16 15) (8 8 63) (8 8 :unknown)))
     (let* ((domain (make-local-domain)) (model (make-headered-memory domain 256))
-           (language (make-instance 'quantized-requests :quantum (first shape)
-                                     :minimum (second shape) :maximum (third shape)))
-           (valid (make-quantized-requests 8 8 64)))
-      (check (null (requests-aligned-p language 8)))
-      (check (null (requests-cover-p valid language 64)))
-      (check (null (requests-cover-p language valid 64)))
-      (rejects (make-bump-allocator model 0 64 :requests language))
+           (valid (make-quantized-requests 8 8 64))
+           ;; Direct construction of a malformed language: hosts with enforced
+           ;; slot types refuse the instance itself, which is also a refusal.
+           (language (handler-case
+                         (make-instance 'quantized-requests :quantum (first shape)
+                                        :minimum (second shape) :maximum (third shape))
+                       (error () nil))))
+      (when language
+        (check (null (requests-aligned-p language 8)))
+        (check (null (requests-cover-p valid language 64)))
+        (check (null (requests-cover-p language valid 64)))
+        (rejects (make-bump-allocator model 0 64 :requests language)))
       (check (null (domain-owner domain)))
       (check (typep (make-bump-allocator model 0 64) 'bump-allocator))))
   (let* ((domain (make-local-domain)) (model (make-headered-memory domain 2048))

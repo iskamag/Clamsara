@@ -61,8 +61,7 @@
     (unless (evacuation-permitted-p model value) (error "Pinned nursery object cannot promote"))
     (multiple-value-bind (address present) (reserve (genimmix-mature family) bytes family)
       (unless present (error "Admitted GenImmix promotion exhausted"))
-      (begin-collection-mutation family)
-      (values (evacuate-object model value address) address))))
+      (values (evacuate-object model value address family) address))))
 
 (defun trace-immix-mature (family value address)
   (let* ((model (collector-model family)) (mature (genimmix-mature family))
@@ -77,8 +76,7 @@
           ;; Opportunistic failure retains the source. It never invalidates
           ;; the whole collection and never consumes promotion capacity.
           (when present
-            (begin-collection-mutation family)
-            (setf value (evacuate-object model value target) address target))))
+            (setf value (evacuate-object model value target family) address target))))
       (genimmix-mark family value address marks))
     value))
 
@@ -123,9 +121,11 @@
 
 (defun finish-genimmix (family)
   ;; Every nursery survivor is now mature; no old-to-young edge remains.
-  (begin-collection-mutation family)
   (reset-bump (genimmix-nursery family) family)
   (clear-dirty-objects (genimmix-barrier family)))
+
+(defmethod finish-collection ((family genimmix))
+  (finish-genimmix family))
 
 (defmethod collect-body ((family genimmix) roots)
   ;; Read-only young closure uses old dirty objects as incoming roots. Exact
@@ -154,7 +154,7 @@
             (map-dirty-objects (genimmix-barrier family) family)
             (finish-marking-work family)
             (clear-marks-range (genimmix-mature-marks family) min-target max-target)))
-        (finish-genimmix family))))
+        (finish-collection family))))
 
 (defun promote-marked-nursery (family)
   (let* ((nursery (genimmix-nursery family))
@@ -217,4 +217,4 @@
          (map-dirty-objects (genimmix-barrier family) family)
          (finish-marking-work family))))
     (clear-marks marks)
-    (finish-genimmix family)))
+    (finish-collection family)))

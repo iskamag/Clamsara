@@ -106,7 +106,7 @@
                     (unless present (error "Admitted young route exhausted"))
                     (begin-collection-mutation collector)
                     (when survivor-p (forget-reused-card (generation-cards collector) new))
-                    (let ((rebuilt (evacuate-object model value new)))
+                    (let ((rebuilt (evacuate-object model value new collector)))
                       (when survivor-p
                         (push-pending (generation-pending collector) (reference-at model new) new))
                       rebuilt))))
@@ -159,7 +159,6 @@
   (finish-collection collector))
 
 (defmethod finish-collection ((collector copying-generation))
-  (begin-collection-mutation collector)
   (let ((old-survivor (generation-survivor collector)))
     (reset-bump (generation-eden collector) collector)
     (reset-bump old-survivor collector)

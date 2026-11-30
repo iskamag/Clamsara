@@ -145,11 +145,6 @@ providers may repeat a location, including after its value has been repaired."))
        (multiple-value-bind (index remainder) (truncate (- address base) stride)
          (and (zerop remainder) (= 1 (sbit starts index))))))
 
-(defun evacuate-object (model value target)
-  (copy-object model value target)
-  (install-forwarding model value target)
-  (rebuild-reference model value target))
-
 (defclass allocator (collection-binding)
   ((model :type object-model :initarg :model :reader allocator-model)
    (base :type (and fixnum (integer 0 *)) :initarg :base :reader allocator-base)
@@ -276,6 +271,18 @@ failure is terminal because the heap or collector state cannot be replayed."
 BEGIN-COLLECTION-MUTATION. The heap is intact. Implementations must not mutate
 the heap and must leave the collector ready for a retry."))
 (defmethod abort-collection ((collector collector)) nil)
+
+(defmethod finish-collection :before ((collector collector))
+  ;; Reclamation is the shared finish boundary unless tracing already crossed it.
+  (begin-collection-mutation collector))
+
+(defun evacuate-object (model value target collector)
+  "Copy, forward and rebuild one evacuation; this is the first irreversible
+change on every copying route."
+  (begin-collection-mutation collector)
+  (copy-object model value target)
+  (install-forwarding model value target)
+  (rebuild-reference model value target))
 
 (defmethod visit-reference ((collector precise-collector) owner location)
   (let* ((old (load-reference owner location))

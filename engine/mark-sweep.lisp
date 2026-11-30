@@ -173,12 +173,4 @@ Providers may sweep individual objects or reclaim lines in one batch."))
           (unless (marked-p marks address) (release-object allocator reference owner)))))))
 
 (defmethod finish-collection ((collector mark-sweep))
-  (begin-collection-mutation collector)
   (reclaim-unmarked (sweep-allocator collector) (mark-storage-of collector) collector))
-
-(defmethod collect-body ((collector mark-sweep) roots)
-  ;; Marking and pending work are restartable; reclamation is the mutation.
-  (prepare-collection collector)
-  (map-root-references roots collector)
-  (drain-pending collector)
-  (finish-collection collector))

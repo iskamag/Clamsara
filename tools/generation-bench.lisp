@@ -9,13 +9,6 @@
   (collect collector roots)
   (release-protection (collector-domain collector) collector))
 
-(defun card-payload-bytes (cards)
-  (let ((words 0))
-    (dolist (set (list (slot-value cards 'clamsara::active) (slot-value cards 'clamsara::incoming)))
-      (loop for level = (slot-value set 'clamsara::leaf) then (slot-value level 'clamsara::parent)
-            while level do (incf words (length (slot-value level 'clamsara::words)))))
-    (* words (/ clamsara::+index-word-bits+ 8))))
-
 (defun bench (cells dirty-p rounds)
   (let* ((domain (make-local-domain))
          (model (make-remembered-headered-memory domain (+ 4096 (* cells 64))))
@@ -43,10 +36,10 @@
         (let ((seconds (/ (- (get-internal-real-time) start)
                           (float internal-time-units-per-second 1d0)))
               (bytes (- #+sbcl (sb-ext:get-bytes-consed) #-sbcl 0 before)))
-          (format t "~&cells=~D dirty=~S rounds=~D us/minor=~,3F host-bytes/minor=~,2F scans/minor=~D copies/minor=~D card-payload-bytes=~D~%"
+          (format t "~&cells=~D dirty=~S rounds=~D us/minor=~,3F host-bytes/minor=~,2F scans/minor=~D copies/minor=~D~%"
                   cells dirty-p rounds (* 1000000 (/ seconds rounds)) (/ bytes rounds)
                   (/ (- (memory-scan-count model) scans) rounds)
-                  (/ (- (memory-copy-count model) copies) rounds) (card-payload-bytes cards)))))))
+                  (/ (- (memory-copy-count model) copies) rounds)))))))
 
 (dolist (dirty-p '(nil t))
   (dolist (cells '(128 8192 131072)) (bench cells dirty-p 20000)))

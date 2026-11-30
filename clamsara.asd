@@ -139,7 +139,7 @@
   :description "Cold physical-size accounting; SBCL adapter, no runtime dependency"
   :depends-on (#:clamsara)
   :serial t
-  :components ((:file "support/storage-audit"))
+  :components ((:file "tools/storage-audit"))
   :in-order-to ((asdf:test-op (asdf:test-op #:clamsara/storage-audit/tests))))
 
 (asdf:defsystem #:clamsara/storage-audit/tests

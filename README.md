@@ -53,8 +53,9 @@ Pool, Immix, generation, and GenImmix marking work default to compact gray stora
 covering every possible start, so ordinary traces never overflow. An explicitly
 smaller provider falls back to inventory rescans. GenImmix promotion and packed
 marks enumerate set start bits rather than every dead allocation. The optional
-`clamsara/storage-audit` system measures retained data on SBCL;
-`tools/engine-storage.lisp` reports auxiliary storage and reserve separately.
+`clamsara/storage-audit` system (`tools/storage-audit.lisp`) measures retained
+data on SBCL; `tools/engine-storage.lisp` reports auxiliary storage and reserve
+separately.
 `tools/genimmix-bench.lisp` measures GenImmix storage and warmed hosted majors.
 A heap-backed pending stack is not machine-stack allocation.
 

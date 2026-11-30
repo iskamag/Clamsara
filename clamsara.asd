@@ -52,8 +52,7 @@
   :description "Public execution/root bridge and portable Lisp client integration"
   :depends-on (#:clamsara/threst-hosted #:maclina/compile #:maclina/vm-cross #:clostrum-basic #:clamsara/lisp-client)
   :serial t
-  :components ((:file "adapters/maclina-memory") (:file "adapters/maclina")
-               (:file "examples/maclina-runtime")))
+  :components ((:file "adapters/maclina-memory") (:file "adapters/maclina")))
 
 (asdf:defsystem #:clamsara/maclina
   :description "Maclina execution with Clamsara-owned guest objects"

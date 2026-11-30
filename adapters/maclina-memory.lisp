@@ -1,6 +1,6 @@
 (defpackage #:clamsara.maclina
   (:use #:cl #:clamsara #:clamsara.threst-hosted)
-  (:export #:make-runtime #:make-cons-runtime #:make-client #:runtime #:lisp-domain #:evaluate #:load-program #:collect-runtime
+  (:export #:make-runtime #:make-client #:runtime #:lisp-domain #:evaluate #:load-program #:collect-runtime
            #:runtime-family #:runtime-memory #:allocation-count #:copy-count
            #:minor-count #:major-count #:release-results))
 (in-package #:clamsara.maclina)

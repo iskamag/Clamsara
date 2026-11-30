@@ -7,6 +7,12 @@ GenImmix composing a copying nursery with block/line mature allocation, exact
 promotion planning, and opportunistic mature evacuation — all authored as CLOS
 components designed for Snowgrave closed-unit specialization.
 
+A collection that fails before its first irreversible change restores the
+collector's previous phase; the error is ordinary and the collector may be
+retried or released. A failure after that point leaves the collector `:failed`
+and the domain held; the host must discard the heap and call
+`abandon-protection`, not resume it.
+
 Required target capabilities still to be built on this engine include Claimore,
 Iso, G1, weak references / ephemerons, concurrent collection, and Mezzano
 supervisor integration. These are core requirements of Clamsara (not out of

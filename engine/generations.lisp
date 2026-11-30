@@ -10,6 +10,7 @@
    (mature :type pool-allocator :initarg :mature :reader generation-mature)
    (cards :type remembered-storage :initarg :cards :reader generation-cards)
    (pending :type pending-storage :initarg :pending :reader generation-pending)
+   (cards-rotated :type boolean :initform nil)
    (scanning-mature :type (or null (and fixnum (integer 0 *))) :initform nil)))
 
 (defun check-copying-generation (collector)
@@ -73,6 +74,7 @@
                  (remembered-empty-p (generation-cards collector) :incoming))
       (error "Minor collection lacks empty survivor space or promotion capacity"))
     (rotate-remembered (generation-cards collector))
+    (setf (slot-value collector 'cards-rotated) t)
     (reset-pending (generation-pending collector))
     (setf (scan-cursor collector) (allocator-base spare)
           (slot-value collector 'scanning-mature) nil)))
@@ -84,6 +86,11 @@
 (defmethod collect-major-body ((collector copying-generation) roots)
   (declare (ignore roots))
   (error "The minor-only copying generation has no major collection"))
+
+(defmethod abort-collection ((collector copying-generation))
+  (when (slot-value collector 'cards-rotated)
+    (restore-remembered (generation-cards collector))
+    (setf (slot-value collector 'cards-rotated) nil)))
 
 (defmethod trace-reference ((collector copying-generation) value)
   (let ((model (collector-model collector)))
@@ -97,6 +104,7 @@
                       (reserve (if eden-p (generation-spare collector) (generation-mature collector))
                                (object-span model value) collector)
                     (unless present (error "Admitted young route exhausted"))
+                    (begin-collection-mutation collector)
                     (when survivor-p (forget-reused-card (generation-cards collector) new))
                     (let ((rebuilt (evacuate-object model value new)))
                       (when survivor-p
@@ -143,14 +151,18 @@
   (prepare-collection collector)
   (map-root-references roots collector)
   ;; No promoted object is scanned/remembered until this old population pass
-  ;; ends. Clearing a reused cell's card prevents stale free-cell membership.
+  ;; ends. Consuming the incoming epoch is irreversible, so errors from here
+  ;; are terminal even before the first copy.
+  (begin-collection-mutation collector)
   (scan-remembered-objects collector)
   (drain-pending collector)
   (finish-collection collector))
 
 (defmethod finish-collection ((collector copying-generation))
+  (begin-collection-mutation collector)
   (let ((old-survivor (generation-survivor collector)))
     (reset-bump (generation-eden collector) collector)
     (reset-bump old-survivor collector)
     (setf (slot-value collector 'survivor) (generation-spare collector)
-          (slot-value collector 'spare) old-survivor)))
+          (slot-value collector 'spare) old-survivor
+          (slot-value collector 'cards-rotated) nil)))

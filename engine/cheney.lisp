@@ -40,6 +40,7 @@
                   (multiple-value-bind (target present)
                       (reserve (cheney-destination collector) span collector)
                     (unless present (error "Admitted Cheney destination exhausted"))
+                    (begin-collection-mutation collector)
                     (evacuate-object model value target)))))
           value))))
 
@@ -47,6 +48,7 @@
   (next-bump-scan-object collector (cheney-destination collector)))
 
 (defmethod finish-collection ((collector cheney))
+  (begin-collection-mutation collector)
   (let ((old-source (cheney-source collector)))
     (reset-bump old-source collector)
     (setf (slot-value collector 'source) (cheney-destination collector)

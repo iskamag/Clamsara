@@ -61,6 +61,7 @@
     (unless (evacuation-permitted-p model value) (error "Pinned nursery object cannot promote"))
     (multiple-value-bind (address present) (reserve (genimmix-mature family) bytes family)
       (unless present (error "Admitted GenImmix promotion exhausted"))
+      (begin-collection-mutation family)
       (values (evacuate-object model value address) address))))
 
 (defun trace-immix-mature (family value address)
@@ -76,6 +77,7 @@
           ;; Opportunistic failure retains the source. It never invalidates
           ;; the whole collection and never consumes promotion capacity.
           (when present
+            (begin-collection-mutation family)
             (setf value (evacuate-object model value target) address target))))
       (genimmix-mark family value address marks))
     value))
@@ -121,6 +123,7 @@
 
 (defun finish-genimmix (family)
   ;; Every nursery survivor is now mature; no old-to-young edge remains.
+  (begin-collection-mutation family)
   (reset-bump (genimmix-nursery family) family)
   (clear-dirty-objects (genimmix-barrier family)))
 
@@ -185,6 +188,7 @@
     (unless (immix-promotion-fits-p mature (genimmix-nursery family)
                                     (genimmix-nursery-marks family) family marks)
       (error "Live GenImmix promotion does not fit the available line runs"))
+    (begin-collection-mutation family)
     (reclaim-unmarked mature marks family)
     ;; Mandatory promotion completes before optional evacuation can consume a
     ;; destination. No fixed reserve or second nursery semispace is required.

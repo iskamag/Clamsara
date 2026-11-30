@@ -131,6 +131,7 @@
     (unless (>= (- (pool-capacity (generation-mature family)) (slot-value marking 'old-live))
                 (slot-value marking 'survivor-live))
       (error "The live mature and promoting populations exceed mature capacity"))
+    (begin-collection-mutation family)
     (reclaim-unmarked (generation-mature family) (slot-value marking 'mature-marks) family)
     ;; After sweeping, only live old sources can supply incoming roots. The
     ;; exact live-S proof replaces the minor's conservative gross-S bound.

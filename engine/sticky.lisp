@@ -58,6 +58,8 @@
     (unless (remembered-empty-p cards :incoming)
       (error "Sticky nursery epoch is unsettled"))
     (prepare-marking family nil)
+    ;; Card epochs are consumed below; an error after this point is terminal.
+    (begin-collection-mutation family)
     ;; Complete the entry-age partition BEFORE any new mark. Old dirty
     ;; sources seed work once; young birth candidates remain for sweep.
     (loop
@@ -81,6 +83,9 @@
   (let ((cards (sticky-cards family)))
     (unless (remembered-empty-p cards :incoming)
       (error "Sticky nursery epoch is unsettled"))
+    ;; Clearing age marks is irreversible: a minor's entry-age partition
+    ;; depends on them. Any later failure must be terminal.
+    (begin-collection-mutation family)
     (prepare-marking family t)
     ;; The full proof ignores dirty/birth sources, including old garbage.
     (map-root-references roots family)

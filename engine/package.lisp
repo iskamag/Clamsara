@@ -3,10 +3,10 @@
   (:export
    ;; Cold construction and explicit host protection.
    #:protection-domain #:make-local-domain #:domain-owner
-   #:acquire-protection #:release-protection #:require-protection
+   #:acquire-protection #:release-protection #:abandon-protection #:require-protection
    #:collector #:precise-collector #:collector-model #:collector-domain #:collector-phase
    #:validate-binding #:collect #:collect-body #:collect-major #:collect-major-body
-   #:major-collection-supported-p
+   #:major-collection-supported-p #:begin-collection-mutation #:abort-collection
    #:visitor-domain #:trace-reference #:next-pending-object
    #:prepare-collection #:finish-collection #:drain-pending
    ;; Physical representation; locations are borrowed, never retained.
@@ -44,7 +44,7 @@
    #:remembering-model #:object-cards #:make-object-cards #:bind-object-cards
    #:remembered-storage #:remembered-allocator #:remembered-covers-p
    #:set-remembered #:remembered-empty-p #:next-remembered #:clear-remembered
-   #:rotate-remembered #:remember-store
+   #:rotate-remembered #:restore-remembered #:remember-store
    #:remembered-p #:copying-generation #:make-copying-generation
    #:generation-eden #:generation-survivor #:generation-spare #:generation-mature
    #:generation-cards #:generation-pending

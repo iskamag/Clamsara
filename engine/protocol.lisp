@@ -19,8 +19,13 @@
   (:documentation "Stop the domain before returning. OWNER is non-NIL.
 Failure must leave the domain protected or restore its previous state."))
 (defgeneric release-protection (domain owner)
-  (:documentation "Resume a successfully collected domain. A failed collector
-must remain protected. Native hosts own their noninterruptible release."))
+  (:documentation "Resume a domain whose heap is untouched or successfully
+collected. A collector that failed after heap mutation must remain protected
+until the host abandons the domain. Native hosts own their release."))
+(defgeneric abandon-protection (domain owner)
+  (:documentation "Release a domain whose heap is being discarded after a
+terminal collection failure. Only a :FAILED collector is abandonable; the heap
+must not be used again. Native hosts own their noninterruptible release."))
 
 (defmethod acquire-protection ((domain local-domain) owner)
   (unless (and owner (null (domain-owner domain)))
@@ -219,7 +224,8 @@ Successful initialization must preserve any newborn-state facts established here
    ;; Immutable cold identity, without a backpointer retaining this collector
    ;; and its pending arrays through every allocator it has ever used.
    (binding-key :type cons :initform (cons nil nil))
-   ;; Lifecycle publication is admitted only for a stock cell of type T.
+   ;; Lifecycle publication is admitted only for a stock cell of type T:
+   ;; :IDLE, :RUNNING (pre-mutation), :MUTATING, :COMPLETE or :FAILED.
    (phase :type t :initform :idle :reader collector-phase)))
 
 (defclass precise-collector (collector)
@@ -257,10 +263,26 @@ first discovery; the shared visitor does not impose marks or forwarding."))
 (defgeneric next-pending-object (collector)
   (:documentation "Return a current retained object, present-p, or NIL,NIL."))
 
+(defun begin-collection-mutation (collector)
+  "Mark the first irreversible change of the current collection. From here a
+failure is terminal because the heap or collector state cannot be replayed."
+  (case (collector-phase collector)
+    (:running (setf (slot-value collector 'phase) :mutating))
+    (:mutating nil)
+    (t (error "Collection mutation started outside a collection"))))
+
+(defgeneric abort-collection (collector)
+  (:documentation "Restore collector-local state after an error before
+BEGIN-COLLECTION-MUTATION. The heap is intact. Implementations must not mutate
+the heap and must leave the collector ready for a retry."))
+(defmethod abort-collection ((collector collector)) nil)
+
 (defmethod visit-reference ((collector precise-collector) owner location)
   (let* ((old (load-reference owner location))
          (new (trace-reference collector old)))
-    (unless (eql old new) (store-reference owner location new))
+    (unless (eql old new)
+      (begin-collection-mutation collector)
+      (store-reference owner location new))
     new))
 
 (defgeneric scan-object (collector reference)
@@ -277,21 +299,30 @@ first discovery; the shared visitor does not impose marks or forwarding."))
 (defun run-collection (collector roots body)
   "The common whole-invocation boundary for fixed named family operations."
   (require-protection (collector-domain collector) collector)
-  (unless (member (collector-phase collector) '(:idle :complete))
-    (error "Collector is active or failed"))
-  (let ((complete nil))
-    (setf (slot-value collector 'phase) :running)
-    (unwind-protect
-         (progn
-           (funcall body collector roots)
-           (setf (slot-value collector 'phase) :complete
-                 complete t)
-           (values))
-      (unless complete (setf (slot-value collector 'phase) :failed)))))
+  (let ((previous (collector-phase collector)))
+    (unless (member previous '(:idle :complete))
+      (error "Collector is active or failed"))
+    (let ((complete nil))
+      (setf (slot-value collector 'phase) :running)
+      (unwind-protect
+           (progn
+             (funcall body collector roots)
+             (setf (slot-value collector 'phase) :complete
+                   complete t)
+             (values))
+        (unless complete
+          (if (eq (collector-phase collector) :mutating)
+              (setf (slot-value collector 'phase) :failed)
+              (handler-case
+                  (progn (abort-collection collector)
+                         (setf (slot-value collector 'phase) previous))
+                (error () (setf (slot-value collector 'phase) :failed)))))))))
 
 (defun collect (collector roots)
   "Run the normal family operation under caller-held protection. Success
-retains protection; failure poisons the collector, with no heap rollback."
+retains protection. A failure before the first mutation restores the previous
+phase and may be retried or released; a failure after mutation poisons the
+collector, with no heap rollback."
   (run-collection collector roots #'collect-body))
 
 (defgeneric major-collection-supported-p (collector)
@@ -313,13 +344,16 @@ Refusal happens before the lifecycle publishes :RUNNING."
 the family operation under held protection and phase :RUNNING. COLLECT-MAJOR
 selects it explicitly; a full-capable family may select it before minor work.
 The default is the family's ordinary collection; a family with a distinct full
-operation specializes this method."))
+operation specializes this method. Families must call
+BEGIN-COLLECTION-MUTATION before their first irreversible change."))
 
 (defgeneric collect-body (collector roots)
   (:documentation "Family extension point, called only by COLLECT under held
 protection with phase :RUNNING. The complete effective invocation, including
 outer qualifiers, must return before COLLECT publishes :COMPLETE. Nontracing
-families implement this method without adopting precise-tracing state."))
+families implement this method without adopting precise-tracing state.
+Families must call BEGIN-COLLECTION-MUTATION before their first irreversible
+change."))
 
 (defmethod collect-major-body ((collector collector) roots)
   (collect-body collector roots))
@@ -332,8 +366,14 @@ families implement this method without adopting precise-tracing state."))
 
 (defmethod release-protection ((domain local-domain) (owner collector))
   (require-protection domain owner)
-  (unless (eq (collector-phase owner) :complete)
-    (error "Only a successful collection may release its protection"))
+  (unless (member (collector-phase owner) '(:idle :complete))
+    (error "Only an untouched or successfully collected domain may release its protection"))
+  (setf (domain-owner domain) nil))
+
+(defmethod abandon-protection ((domain local-domain) (owner collector))
+  (require-protection domain owner)
+  (unless (eq (collector-phase owner) :failed)
+    (error "Only a terminal collection failure may abandon its protection"))
   (setf (domain-owner domain) nil))
 
 (defclass vector-roots ()

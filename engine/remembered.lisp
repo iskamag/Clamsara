@@ -43,6 +43,9 @@ Enumeration visits each remaining entry once; no order is promised."))
 (defgeneric rotate-remembered (storage)
   (:documentation "Exchange active and incoming; incoming must be empty.
 Afterwards incoming is the frozen entry population and active is empty."))
+(defgeneric restore-remembered (storage)
+  (:documentation "Undo ROTATE-REMEMBERED after an aborted preparation. Active
+must be empty; no new evidence may have been recorded."))
 (defgeneric remember-store (storage location-address)
   (:documentation "Before a mutator store, record the barrier-specific evidence for this
 location if it belongs to the covered allocator. Exact-object providers own
@@ -129,6 +132,10 @@ performed here. Collection consumes the evidence under the provider contract."))
   (clear-index-set (card-epoch storage epoch)))
 (defmethod rotate-remembered ((storage object-cards))
   (unless (remembered-empty-p storage :incoming) (error "Remembered epoch is unsettled"))
+  (rotatef (slot-value storage 'active) (slot-value storage 'incoming)))
+(defmethod restore-remembered ((storage object-cards))
+  (unless (remembered-empty-p storage :active)
+    (error "Remembered storage has active evidence"))
   (rotatef (slot-value storage 'active) (slot-value storage 'incoming)))
 (defmethod remember-store ((storage object-cards) address)
   (let ((allocator (remembered-allocator storage)))

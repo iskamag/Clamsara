@@ -1,9 +1,8 @@
 # Serialized hosted allocation
 
-`clamsara/threst-hosted-allocation` combines the existing word formats and
-Threst hosted model. One exclusive event-driving caller owns the entire
-allocation, collection, release, formatting and root-publication interval.
-It supplies no native safepoint, rootmap, residency or supervisor admission.
+`clamsara/threst-hosted-allocation` adds allocation refill to the Threst hosted
+model using Clamsara's word formats. One exclusive event-driven caller owns
+allocation, collection, release, formatting, and root publication.
 
 ```lisp
 (asdf:load-system :clamsara/threst-hosted-allocation)
@@ -21,81 +20,78 @@ It supplies no native safepoint, rootmap, residency or supervisor admission.
           (clamsara.threst-hosted:allocation-roots context)) 0))
 ```
 
-Cold construction binds one context per `allocation-domain`, one family and a
+## Caller roots
+
+Cold construction binds one context to an `allocation-domain`, a family, and a
 persistent simple-vector caller root bank. `allocation-roots` returns its
-canonical `vector-roots` owner; use `root-values` to read repaired caller roots.
-Every domain collection enumerates that bank alongside the actual authenticated
-Threst actor selection. Caller roots belong to this additional host provider;
-Threst's selection is not changed to include them. Actual model actor roots
-retain their unsigned 16-bit constraint; the caller bank uses word-format values.
+canonical `vector-roots`; `root-values` reads the repaired roots. Each domain
+collection enumerates the bank as an additional host provider alongside the
+authenticated Threst actor selection. Actor roots stay unsigned 16-bit; the bank
+uses word-format values.
 
-Both constructors take an explicit output index in that bank. They publish the
-completed object into the slot before returning reference,T. The old slot value
-remains rooted until successful replacement. Clear an old value explicitly when
-it is dead and should be reclaimable. An output slot may also be an input slot:
-all object fields are initialized before that input is replaced.
+## Allocation
 
-`allocate-hosted-pair` consumes a mutable simple vector with two reference cells.
-`allocate-hosted-node` consumes a mutable simple vector of references and an
-optional separate stable simple vector of nonreference payload words. A nonempty
-payload cannot be the input vector or caller bank. Keep input lengths/storage
-stable and do not mutate them during the call. Moving collection repairs the
-actual input cells in place, including when allocation finally returns OOM.
-Reload every caller live reference from its actual root after possible
-collection; old lexical scalar copies are not roots. The ordinary low-level
-`allocate-pair` and `allocate-node` remain noncollecting formatters.
+Both constructors take an output index in the bank and publish the finished
+object there before returning `reference, T`. The previous value stays rooted
+until replacement succeeds; clear it explicitly once it is dead. An output slot
+may also be an input slot, since fields are initialized before the input is
+replaced.
 
-The ordinary fast path calls those formatters directly without publishing an
-input provider. A capacity miss precedes reservation publication, so the host
-can borrow the construction inputs, run the existing complete collection entry,
-then retry with repaired values and the family's current allocator. Cheney uses
-its source after exchange; region-age allocation uses Eden. Sticky collection
-permits one normal attempt and, if its retry still misses, one full attempt.
-Other supplied families permit one normal collection; the full region-age
-family already chooses major internally when promotion capacity requires it.
-All reservations and initialization use ordinary mutator authority and the
-actual public write barrier. The exported `mutator-allocator` pure query selects
-the current route; `allocation-refill-actions` is a cold extension returning
-exactly `(:normal)` or `(:normal :major)`.
+`allocate-hosted-pair` takes a mutable simple vector of two references.
+`allocate-hosted-node` takes a mutable reference vector and an optional stable
+vector of non-reference payload words. A non-empty payload must use separate
+storage from the inputs and bank, and input lengths and storage must stay stable
+during the call.
 
-Core `allocation-request-valid-p` is a pure, exact T/NIL geometry query also
-used by `reserve`. It does not test free capacity: a request larger than a plain
-bump region can still have valid geometry and produce bounded OOM. Pool stride
-and bounded-buffer object limits are request geometry. A normal false preflight
-signals an invalid request with the domain still idle and no reservation; an
-unknown receipt or provider exit under the interval quarantines it.
+Moving collection repairs the input cells in place, including on OOM. Reload
+live references from their roots after any collection; only published roots keep
+values alive. The low-level `allocate-pair` and `allocate-node` format without
+collecting; the hosted constructors add refill and root publication.
 
-After these finite actions, NIL,NIL means live-capacity OOM. The domain remains
-idle, the caller bank and input vector retain all repairs, and the output slot
-still holds its previous object with any root repair applied. A provider error,
-unknown collection receipt or nonlocal exit instead quarantines the domain,
-retaining input custody and published
-inventory. An output store that writes and then fails can leave the output slot
-changed. There is no rollback or administrative recovery. An already released
-Threst generation remains released after an outer failure. Serialized exclusion
-must continue; this profile supplies no fence around arbitrary raw scheduler
-calls.
+## Refill and failure
 
-Run `(asdf:test-system :clamsara/threst-hosted-allocation)`. Its hosted controls
-cover moving arguments, aliases/cycles, input-bank/output aliases, repeated
-semispace exchange, sticky minor/full fallback, generation major escalation,
-bounded OOM and failures across formatting, publication and collection release.
-The warmed pair fast-path allocation sample is an SBCL observation, not native
-or first-call evidence. This optional system adds no dependency to core Clamsara.
+The fast path calls the formatters directly. On a capacity miss, the host
+borrows the inputs, runs one complete collection, and retries with repaired
+values and the current allocator. Cheney uses its source after exchange;
+region-age uses Eden. Sticky tries one normal collection, then one full
+collection if needed. Other families get one normal collection; full region-age
+chooses a major when promotion capacity requires it. Reservations and
+initialization use ordinary mutator authority and the public write barrier.
 
-For a sustained region-age workload, register this checkout and Threst with
-ASDF, then run:
+`mutator-allocator` is a pure query for the current route.
+`allocation-refill-actions` returns exactly `(:normal)` or `(:normal :major)`.
+
+Core `allocation-request-valid-p` is a pure, exact `T`/`NIL` geometry query,
+also used by `reserve`. It checks request geometry only; free-capacity
+exhaustion appears later as bounded OOM. Pool stride and bounded-buffer limits
+count as geometry. A false result leaves the domain idle and unreserved; an
+unknown receipt or provider exit quarantines it.
+
+`NIL, NIL` means live-capacity OOM. The domain stays idle; the bank and inputs
+keep their repairs; the output slot keeps its previous object with any root
+repair applied. A provider error, unknown collection receipt, or non-local exit
+quarantines the domain and retains its inputs and published inventory.
+
+A store that writes then fails can change the output slot. Failure is final: the
+domain quarantines, and a released Threst generation stays released. The caller
+must keep serialized exclusion around all scheduler calls.
+
+## Tests and workload
+
+Run `(asdf:test-system :clamsara/threst-hosted-allocation)`. Tests cover moving
+arguments, aliasing, semispace exchange, sticky fallback, major escalation,
+bounded OOM, and injected failures.
+
+For a sustained region-age workload, register this checkout and Threst, then
+run:
 
 ```sh
 sbcl --no-sysinit --no-userinit --script tools/generation-workload.lisp
 ```
 
-It allocates 20,001 objects in each of the pair and headered word formats,
-maintaining a 24-element sliding list through a long-lived mutable anchor.
-Allocation pressure drives all collections during the loop; the runner requires
-both minors and automatic majors and checks every list value after each allocation.
-The final explicit majors must retain exactly 25 objects, then reclaim everything
-after the workload releases its roots. The reported heap bytes count the managed
-address range, not host memory or collector metadata. This runs the hosted refill,
-root repair, and write barrier paths; it is not a Maclina program. For source
-program execution, use the separate [Maclina client](maclina.md).
+It allocates 20,001 objects in each word format, keeping a 24-element sliding
+list behind a long-lived mutable anchor. Allocation pressure drives every
+collection; the runner requires minors and automatic majors and checks each list
+value after allocation. Final explicit majors retain 25 objects, then reclaim
+all after the roots are released. Heap bytes measure the managed address range.
+For source execution, see the [Maclina client](maclina.md).

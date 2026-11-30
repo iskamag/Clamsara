@@ -27,6 +27,8 @@
       (check-admitted-allocator collector buffer 'bounded-bump-allocator))
     (check-admitted-allocator collector mature 'pool-allocator)
     (check-pending-role collector pending (list mature))
+    (dolist (component (list eden survivor spare mature))
+      (check-collection-user component collector))
     (unless (and (= (- (allocator-limit survivor) (allocator-base survivor))
                     (- (allocator-limit spare) (allocator-base spare)))
                  (eq t (allocation-route-covers-p eden survivor))
@@ -35,8 +37,7 @@
                  (eq t (allocation-route-covers-p spare mature))
                  (>= (- (allocator-limit spare) (allocator-base spare))
                      (- (allocator-limit eden) (allocator-base eden))))
-      (error "Invalid survivor geometry")))
-  collector)
+      (error "Invalid survivor geometry"))))
 
 (defun bind-copying-generation (collector)
   (let ((domain (collector-domain collector)))
@@ -44,13 +45,11 @@
                                  (generation-spare collector) (generation-mature collector))
                            collector)
     (setf (slot-value (generation-pending collector) 'domain) domain)
-    (bind-remembered-user (generation-cards collector) collector))
-  collector)
+    (bind-remembered-user (generation-cards collector) collector)))
 
 (defun make-copying-generation (eden survivor spare mature cards
-                               &key (pending (make-pending-storage mature))
-                                 (class 'copying-generation))
-  (let ((collector (make-instance class :domain (allocator-domain eden)
+                               &key (pending (make-pending-storage mature)))
+  (let ((collector (make-instance 'copying-generation :domain (allocator-domain eden)
                                   :model (allocator-model eden) :eden eden :survivor survivor
                                   :spare spare :mature mature :cards cards :pending pending)))
     (validate-binding collector)

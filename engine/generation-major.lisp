@@ -28,13 +28,12 @@
       (slot-value marking 'survivor-a-marks)
       (slot-value marking 'survivor-b-marks)))
 
-(defun check-full-generation (family)
-  (let* ((marking (slot-value family 'marking))
+(defun initialize-full-generation (family)
+  (let* ((marking (slot-value family 'marking)) (domain (collector-domain family))
          (a (slot-value marking 'survivor-a)) (b (slot-value marking 'survivor-b))
          (work (slot-value marking 'work)))
     (check-pending-role family work
-                        (list (generation-eden family) a b (generation-mature family))
-                        :minimum 0)
+                        (list (generation-eden family) a b (generation-mature family)))
     (unless (and (eq (slot-value marking 'family) family)
                  (or (and (eq a (generation-survivor family)) (eq b (generation-spare family)))
                      (and (eq b (generation-survivor family)) (eq a (generation-spare family)))))
@@ -44,27 +43,20 @@
     (check-mark-storage family (slot-value marking 'survivor-b-marks) b)
     (check-mark-storage family (slot-value marking 'mature-marks) (generation-mature family))
     (dolist (marks (generation-mark-providers marking))
-      (check-collection-user marks family)))
-  family)
-
-(defun bind-full-generation (family)
-  (let ((marking (slot-value family 'marking)) (domain (collector-domain family)))
+      (check-collection-user marks family))
     (setf (slot-value (slot-value marking 'work) 'domain) domain)
     (dolist (marks (generation-mark-providers marking))
       (bind-collection-user marks family)
-      (setf (slot-value marks 'domain) domain)))
-  family)
+      (setf (slot-value marks 'domain) domain))))
 
 (defun make-full-copying-generation (eden survivor spare mature cards
-                                    &key pending marking-work
-                                      (mature-marks (make-bit-marks mature))
-                                      (class 'full-copying-generation))
+                                    &key pending marking-work (mature-marks (make-bit-marks mature)))
   ;; Promotion and full marking have different frontiers. The minor queues
   ;; mature destinations only; the major's gray set spans every physical young
   ;; and mature start, so no discovery overflows it. Explicit legacy PENDING
   ;; remains usable for both phases, serialized.
   (let* ((work (or marking-work pending (make-generation-pending eden survivor spare mature)))
-         (family (make-instance class :domain (allocator-domain eden)
+         (family (make-instance 'full-copying-generation :domain (allocator-domain eden)
                                  :model (allocator-model eden) :eden eden :survivor survivor
                                  :spare spare :mature mature :cards cards
                                  :pending (or pending (make-pool-pending mature)))))
@@ -76,9 +68,8 @@
                          :mature-marks mature-marks))
     (validate-binding family)
     (check-copying-generation family)
-    (check-full-generation family)
+    (initialize-full-generation family)
     (bind-copying-generation family)
-    (bind-full-generation family)
     family))
 
 (defmethod visitor-domain ((marking generation-marking))

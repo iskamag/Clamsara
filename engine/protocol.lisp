@@ -224,28 +224,22 @@ phase visitors need not adopt a collector's lifecycle or authority fields."))
 (defmethod visitor-domain ((collector collector)) (collector-domain collector))
 
 (defun validate-binding (collector)
-  "Cold lifecycle admission shared by every collector.
-Family factories validate their explicit roles and publish claims separately."
-  (let ((domain (slot-value collector 'domain)))
-    (unless (typep domain 'protection-domain)
-      (error "A collector requires a protection domain"))
+  "Cold lifecycle admission shared by every collector."
+  (let ((domain (collector-domain collector)))
+    (unless (typep domain 'protection-domain) (error "Collector requires a protection domain"))
     (require-stock-cell collector 'phase)
-    (require-stock-cell domain 'owner))
-  (when (typep collector 'precise-collector)
-    (unless (eq (collector-domain collector)
-                (model-domain (collector-model collector)))
-      (error "Collector and object model belong to different domains")))
-  collector)
+    (require-stock-cell domain 'owner)
+    (when (typep collector 'precise-collector)
+      (unless (eq domain (model-domain (collector-model collector)))
+        (error "Collector and object model belong to different domains")))))
 
 (defun check-admitted-allocator (collector allocator &optional (class 'allocator))
-  "Cold role admission: ALLOCATOR must be the collector model's admitted CLASS."
   (let ((domain (collector-domain collector)))
     (unless (and (typep allocator class)
                  (eq (collector-model collector) (allocator-model allocator))
                  (eq domain (allocator-domain allocator))
                  (member allocator (slot-value domain 'allocators)))
-      (error "Allocator is not an admitted ~S of this collector" class)))
-  allocator)
+      (error "Allocator is not an admitted ~S of this collector" class))))
 
 (defgeneric prepare-collection (collector))
 (defgeneric finish-collection (collector))

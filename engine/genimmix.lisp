@@ -18,11 +18,16 @@
   "Exact-capacity work provider: one gray bit per possible Immix or nursery start."
   (make-region-pending (vector nursery mature)))
 
-(defun check-genimmix (family)
-  (let* ((nursery (genimmix-nursery family)) (mature (genimmix-mature family))
-         (model (collector-model family))
-         (barrier (genimmix-barrier family)) (work (slot-value family 'work))
-         (young-marks (genimmix-nursery-marks family)) (old-marks (genimmix-mature-marks family)))
+(defun make-genimmix (nursery mature barrier &key (work (make-immix-pending nursery mature))
+                                               (mature-marks (make-bit-marks mature))
+                                               (nursery-marks (make-bit-marks nursery))
+                                               (defragment t))
+  (let* ((family (make-instance 'genimmix :domain (allocator-domain nursery)
+                                :model (allocator-model nursery) :nursery nursery :mature mature
+                                :barrier barrier :work work :mature-marks mature-marks
+                                :nursery-marks nursery-marks :defragment defragment))
+         (model (collector-model family)) (domain (collector-domain family)))
+    (validate-binding family)
     (check-admitted-allocator family nursery 'bounded-bump-allocator)
     (check-admitted-allocator family mature 'immix-allocator)
     (unless (and (typep model 'remembering-model)
@@ -34,40 +39,17 @@
                      (eq family (slot-value barrier 'collector))))
       (error "Incompatible GenImmix nursery, mature storage, barrier, or tracing providers"))
     (check-pending-role family work (list nursery mature) :minimum 1)
-    (check-mark-storage family young-marks nursery)
-    (check-mark-storage family old-marks mature)
-    (unless (or (not (genimmix-defragment family))
-                (eq t (moving-marks-cover-p old-marks mature)))
-      (error "GenImmix defragmentation requires movable mature marks")))
-  family)
-
-(defun bind-genimmix (family)
-  (let ((domain (collector-domain family))
-        (barrier (genimmix-barrier family)) (work (slot-value family 'work))
-        (young-marks (genimmix-nursery-marks family))
-        (old-marks (genimmix-mature-marks family)))
+    (check-mark-storage family nursery-marks nursery)
+    (check-mark-storage family mature-marks mature)
+    (unless (or (not defragment) (eq t (moving-marks-cover-p mature-marks mature)))
+      (error "GenImmix defragmentation requires movable mature marks"))
     ;; No partial ownership publication if a component refuses admission.
-    (bind-collection-users (list (genimmix-nursery family) (genimmix-mature family)
-                                 young-marks old-marks)
-                           family t)
-    (clear-marks old-marks)
+    (bind-collection-users (list nursery mature nursery-marks mature-marks) family t)
+    (clear-marks mature-marks)
     (setf (slot-value barrier 'collector) family
           (slot-value work 'domain) domain
-          (slot-value young-marks 'domain) domain (slot-value old-marks 'domain) domain))
-  family)
-
-(defun make-genimmix (nursery mature barrier &key (work (make-immix-pending nursery mature))
-                                               (mature-marks (make-bit-marks mature))
-                                               (nursery-marks (make-bit-marks nursery))
-                                               (defragment t)
-                                               (class 'genimmix))
-  (let ((family (make-instance class :domain (allocator-domain nursery)
-                               :model (allocator-model nursery) :nursery nursery :mature mature
-                               :barrier barrier :work work :mature-marks mature-marks
-                               :nursery-marks nursery-marks :defragment defragment)))
-    (validate-binding family)
-    (check-genimmix family)
-    (bind-genimmix family)
+          (slot-value nursery-marks 'domain) domain
+          (slot-value mature-marks 'domain) domain)
     family))
 
 (defun genimmix-mark (family value address marks)

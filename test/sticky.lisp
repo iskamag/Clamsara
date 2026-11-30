@@ -41,8 +41,7 @@
       (check (marked-p (mark-storage-of family) (address-of model a)))
       ;; Revalidation must preserve the old population instead of restarting
       ;; the nursery. No roots or dirty objects: no object scans or inventory.
-      (clamsara::check-sticky family)
-      (clamsara::bind-sticky family)
+      (clamsara::initialize-sticky family)
       (setf (aref (root-values roots) 0) nil)
       (let ((scans (memory-scan-count model)))
         (run-protected family roots)

@@ -223,18 +223,29 @@ Successful initialization must preserve any newborn-state facts established here
 phase visitors need not adopt a collector's lifecycle or authority fields."))
 (defmethod visitor-domain ((collector collector)) (collector-domain collector))
 
-(defgeneric validate-binding (collector)
-  (:documentation "Cold validation of this family's explicit component roles.
-This is extensible CLOS construction, not a runtime algorithm selector."))
-(defmethod validate-binding ((collector collector))
-  (unless (typep (collector-domain collector) 'protection-domain)
-    (error "A collector requires a protection domain"))
-  (require-stock-cell collector 'phase)
-  (require-stock-cell (collector-domain collector) 'owner))
-(defmethod validate-binding :after ((collector precise-collector))
-  (unless (eq (collector-domain collector)
-              (model-domain (collector-model collector)))
-    (error "Collector and object model belong to different domains")))
+(defun validate-binding (collector)
+  "Cold lifecycle admission shared by every collector.
+Family factories validate their explicit roles and publish claims separately."
+  (let ((domain (slot-value collector 'domain)))
+    (unless (typep domain 'protection-domain)
+      (error "A collector requires a protection domain"))
+    (require-stock-cell collector 'phase)
+    (require-stock-cell domain 'owner))
+  (when (typep collector 'precise-collector)
+    (unless (eq (collector-domain collector)
+                (model-domain (collector-model collector)))
+      (error "Collector and object model belong to different domains")))
+  collector)
+
+(defun check-admitted-allocator (collector allocator &optional (class 'allocator))
+  "Cold role admission: ALLOCATOR must be the collector model's admitted CLASS."
+  (let ((domain (collector-domain collector)))
+    (unless (and (typep allocator class)
+                 (eq (collector-model collector) (allocator-model allocator))
+                 (eq domain (allocator-domain allocator))
+                 (member allocator (slot-value domain 'allocators)))
+      (error "Allocator is not an admitted ~S of this collector" class)))
+  allocator)
 
 (defgeneric prepare-collection (collector))
 (defgeneric finish-collection (collector))

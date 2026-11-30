@@ -99,35 +99,47 @@ dead object."))
       ;; DRAIN-PENDING never enters overflow recovery recursively.
       (drain-pending marking))))
 
+(defun check-mark-storage (collector storage allocator)
+  "Cold role admission for STORAGE covering ALLOCATOR of COLLECTOR."
+  (let ((domain (collector-domain collector)))
+    (unless (and (typep storage 'mark-storage)
+                 (marks-cover-p storage allocator)
+                 (or (null (slot-value storage 'domain))
+                     (eq domain (slot-value storage 'domain))))
+      (error "Mark storage lacks coverage or shares another protection domain")))
+  storage)
+
 (defclass mark-sweep (precise-collector)
   ((allocator :type allocator :initarg :allocator :reader sweep-allocator)
    (marks :type mark-storage :initarg :marks :reader mark-storage-of)
    (pending :type pending-storage :initarg :pending :reader pending-storage-of)))
 
+(defun check-mark-sweep (collector)
+  (let ((allocator (sweep-allocator collector)))
+    (check-admitted-allocator collector allocator)
+    (check-mark-storage collector (mark-storage-of collector) allocator)
+    (check-pending-role collector (pending-storage-of collector) (list allocator)
+                        :minimum (allocated-count allocator)))
+  collector)
+
+(defun bind-mark-sweep (collector)
+  (let ((domain (collector-domain collector))
+        (marks (mark-storage-of collector)))
+    (bind-collection-users (list (sweep-allocator collector) marks) collector)
+    (setf (slot-value marks 'domain) domain
+          (slot-value (pending-storage-of collector) 'domain) domain))
+  collector)
+
 (defun make-mark-sweep (allocator &key (marks (make-bit-marks allocator))
-                                     (pending (make-pending-storage allocator)))
-  (let ((collector (make-instance 'mark-sweep :model (allocator-model allocator)
+                                     (pending (make-pending-storage allocator))
+                                     (class 'mark-sweep))
+  (let ((collector (make-instance class :model (allocator-model allocator)
                                   :domain (allocator-domain allocator)
                                   :allocator allocator :marks marks :pending pending)))
     (validate-binding collector)
+    (check-mark-sweep collector)
+    (bind-mark-sweep collector)
     collector))
-
-(defmethod validate-binding :after ((collector mark-sweep))
-  (let ((marks (mark-storage-of collector)) (pending (pending-storage-of collector))
-        (domain (collector-domain collector)))
-    (unless (and (eq (collector-model collector) (allocator-model (sweep-allocator collector)))
-                 (member (sweep-allocator collector) (slot-value domain 'allocators))
-                 (marks-cover-p marks (sweep-allocator collector))
-                 (typep pending 'pending-storage)
-                 (eq t (pending-covers-p pending (sweep-allocator collector)))
-                 (>= (pending-capacity pending) (allocated-count (sweep-allocator collector)))
-                 (or (null (slot-value marks 'domain)) (eq (slot-value marks 'domain) domain))
-                 (or (null (slot-value pending 'domain)) (eq (slot-value pending 'domain) domain)))
-      (error "Mark or pending storage lacks coverage or shares another protection domain"))
-    ;; These two explicit mutable owners require protection. No reflected
-    ;; inventory of the collector's reachable CLOS objects is involved.
-    (bind-collection-users (list (sweep-allocator collector) marks) collector)
-    (setf (slot-value marks 'domain) domain (slot-value pending 'domain) domain)))
 
 (defun prepare-marking (collector clear)
   ;; Allocation since cold construction can increase the live bound.

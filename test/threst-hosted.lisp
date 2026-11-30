@@ -62,9 +62,7 @@
          (source (make-bump-allocator memory 0 128))
          (destination (make-bump-allocator memory 256 384))
          (node (allocate-node source #(nil nil) #(41)))
-         (family (make-instance family-class :domain domain :model memory
-                                :source source :destination destination)))
-    (validate-binding family)
+         (family (make-cheney source destination :class family-class)))
     (add-root domain node)
     (values domain memory source family)))
 

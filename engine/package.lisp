@@ -28,7 +28,7 @@
    #:bounded-bump-allocator #:make-bounded-bump-allocator
    #:pool-allocator #:make-pool-allocator #:pool-stride #:pool-capacity
    ;; Exact family state, rather than a universal context or object index.
-   #:cheney #:make-cheney #:cheney-source #:cheney-destination #:cheney-scan
+   #:cheney #:make-cheney #:cheney-source #:cheney-destination
    #:mark-sweep #:make-mark-sweep #:sweep-allocator
    #:mark-storage #:marked-p #:first-mark-p #:clear-marks #:clear-object-mark #:bit-marks
    #:map-marked-objects

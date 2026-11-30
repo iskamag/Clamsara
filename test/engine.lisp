@@ -390,12 +390,17 @@
 (defun explicit-bindings ()
   (let* ((domain (make-local-domain)) (model (make-headered-memory domain 512))
          (other (make-headered-memory domain 512))
-         (a (make-bump-allocator model 0 64)) (b (make-bump-allocator model 128 192))
+         (b (make-bump-allocator model 128 192))
+         (foreign (make-bump-allocator other 0 64))
          (pool (make-pool-allocator model 256 512 64)))
-    (rejects (validate-binding (make-instance 'cheney :domain domain :model other :source a :destination b)))
-    (rejects (validate-binding (make-instance 'mark-sweep :domain domain :model other
-                                             :allocator pool :marks (make-bit-marks pool)
-                                             :pending (make-pending-stack 4))))
+    ;; A destination from another model is refused before any claim.
+    (rejects (make-cheney foreign b))
+    (check (null (slot-value foreign 'clamsara::first-user)))
+    (check (null (slot-value b 'clamsara::first-user)))
+    (rejects (clamsara::check-mark-sweep
+              (make-instance 'mark-sweep :domain domain :model other
+                             :allocator pool :marks (make-bit-marks pool)
+                             :pending (make-pending-stack 4))))
     ;; Header marks must admit both the masked physical ABI and clear geometry.
     (rejects (make-mark-sweep pool :marks (make-instance 'test-header-marks :model model :base 256 :limit 512))))
   (let* ((domain (make-local-domain))

@@ -550,6 +550,44 @@
             (check (= (reference-field model target 1) -9))
             (check (= (reference-field model old 1) -7))))))))
 
+(defclass decode-audit-memory (remembered-headered-memory)
+  ((forbidden :initform nil :accessor forbidden-address)))
+
+(defmethod object-span :around ((memory decode-audit-memory) reference)
+  ;; A provider-level tripwire: reading a dead allocation's layout is a bug.
+  (when (eql (logand reference -8) (forbidden-address memory))
+    (error "Decoded a forbidden dead nursery object"))
+  (call-next-method))
+
+(defun audit-memory-maker (format domain bytes)
+  (declare (ignore format))
+  (make-instance 'decode-audit-memory :domain domain
+                 :words (make-array (ash bytes -3) :initial-element nil)))
+
+(defun genimmix-dead-payload-never-decoded ()
+  ;; Promotion planning and execution enumerate packed survivor marks. Neither
+  ;; may decode a dead allocation's extent, whether one or zero survive.
+  (flet ((fixture ()
+           (genimmix-fixture :headered :blocks 8 :defragment nil
+                             :memory-maker #'audit-memory-maker)))
+    (multiple-value-bind (domain model nursery mature family)
+        (fixture)
+      (let ((live (genimmix-node nursery 32 nil -1))
+            (dead (genimmix-node nursery 32 nil -2)))
+        (setf (forbidden-address model) (address-of model dead))
+        (run-protected family (make-vector-roots domain (vector live)))
+        (check (= (allocated-count mature) 1))
+        (check (zerop (allocated-count nursery)))
+        (check (= (address-of model live) 0))))
+    ;; Zero survivors: the whole nursery is garbage and must not be decoded.
+    (multiple-value-bind (domain model nursery mature family)
+        (fixture)
+      (let ((dead (genimmix-node nursery 32 nil -3)))
+        (setf (forbidden-address model) (address-of model dead))
+              (run-protected family (make-vector-roots domain (vector)))
+        (check (zerop (allocated-count mature)))
+        (check (zerop (allocated-count nursery)))))))
+
 (defun genimmix-default-work-frontier ()
   ;; The default work provider has one gray bit per possible nursery or mature
   ;; start. A wide frontier must therefore scan each retained object exactly
@@ -876,6 +914,7 @@
     (genimmix-bump-suffix)
     (immix-hole-search)
     (genimmix-default-work-frontier)
+    (genimmix-dead-payload-never-decoded)
     (genimmix-major-light-repair)
     (immix-planner-contract)
     (immix-lines-and-failure)

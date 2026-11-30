@@ -66,18 +66,38 @@ formatting, including the free/uninitialized representation."))
 (defmethod birth-marks-cover-p ((storage bit-marks) (allocator pool-allocator))
   (marks-cover-p storage allocator))
 
-(defun rescan-marked-region (marking allocator marks)
+(defgeneric map-marked-objects (storage allocator function)
+  (:documentation "Visit reference,address for every marked current allocation
+of ALLOCATOR once, in allocator inventory order. STORAGE must cover ALLOCATOR
+and protected inventory must be stable. The generic provider advances through
+the inventory; a packed provider enumerates set marks without decoding every
+dead object."))
+(defmethod map-marked-objects ((storage mark-storage) (allocator allocator) function)
   (let ((cursor (allocator-base allocator)) (model (allocator-model allocator)))
     (loop
       (multiple-value-bind (reference next present) (next-allocated allocator cursor)
         (unless present (return))
         (setf cursor next)
-        (when (marked-p marks (reference-address model reference))
-          (scan-object marking reference)
-          ;; Reuse the bounded frontier during recovery, instead of leaving
-          ;; it full for the rest of the inventory pass. This is iterative:
-          ;; DRAIN-PENDING never enters overflow recovery recursively.
-          (drain-pending marking))))))
+        (let ((address (reference-address model reference)))
+          (when (marked-p storage address) (funcall function reference address)))))))
+(defmethod map-marked-objects ((storage bit-marks) (allocator allocator) function)
+  (let ((base (allocator-base allocator)) (model (allocator-model allocator))
+        (stride (slot-value storage 'stride)) (bits (slot-value storage 'bits)))
+    (declare (type fixnum base stride) (type simple-bit-vector bits))
+    (loop for index = (position 1 bits) then (position 1 bits :start (1+ index))
+          while index do
+      (let ((address (+ base (* index stride))))
+        (funcall function (reference-at model address) address)))))
+
+(defun rescan-marked-region (marking allocator marks)
+  (map-marked-objects marks allocator
+    (lambda (reference address)
+      (declare (ignore address))
+      (scan-object marking reference)
+      ;; Reuse the bounded frontier during recovery, instead of leaving it
+      ;; full for the rest of the inventory pass. This is iterative:
+      ;; DRAIN-PENDING never enters overflow recovery recursively.
+      (drain-pending marking))))
 
 (defclass mark-sweep (precise-collector)
   ((allocator :type allocator :initarg :allocator :reader sweep-allocator)

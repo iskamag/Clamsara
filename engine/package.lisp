@@ -31,6 +31,7 @@
    #:cheney #:make-cheney #:cheney-source #:cheney-destination #:cheney-scan
    #:mark-sweep #:make-mark-sweep #:sweep-allocator
    #:mark-storage #:marked-p #:first-mark-p #:clear-marks #:clear-object-mark #:bit-marks
+   #:map-marked-objects
    #:make-bit-marks #:marks-cover-p #:birth-marks-cover-p
    #:pending-storage #:pending-capacity #:pending-covers-p
    #:reset-pending #:push-pending #:pop-pending

@@ -156,23 +156,23 @@
         (finish-genimmix family))))
 
 (defun promote-marked-nursery (family)
-  (let* ((nursery (genimmix-nursery family)) (model (collector-model family))
-         (marks (slot-value family 'nursery-marks)) (cursor (allocator-base nursery))
+  (let* ((nursery (genimmix-nursery family))
+         (marks (slot-value family 'nursery-marks))
          (promoted 0) (min-target 0) (max-target 0))
-    (declare (type fixnum cursor promoted min-target max-target))
-    (loop
-      ;; Capture NEXT before forwarding destroys a headered source's extent.
-      (multiple-value-bind (reference next present) (next-allocated nursery cursor)
-        (unless present (return (values promoted min-target max-target)))
-        (setf cursor next)
-        (when (marked-p marks (reference-address model reference))
-          (multiple-value-bind (rebuilt target) (promote-immix-object family reference)
-            (declare (ignore rebuilt) (type fixnum target))
-            (if (zerop promoted)
-                (setf min-target target max-target target)
-                (setf min-target (min min-target target)
-                      max-target (max max-target target)))
-            (incf promoted)))))))
+    (declare (type fixnum promoted min-target max-target))
+    ;; Packed marks replace decoding every dead nursery allocation twice. Each
+    ;; source is forwarded after its start is read, and objects never overlap.
+    (map-marked-objects marks nursery
+      (lambda (reference address)
+        (declare (ignore address))
+        (multiple-value-bind (rebuilt target) (promote-immix-object family reference)
+          (declare (ignore rebuilt) (type fixnum target))
+          (if (zerop promoted)
+              (setf min-target target max-target target)
+              (setf min-target (min min-target target)
+                    max-target (max max-target target)))
+          (incf promoted))))
+    (values promoted min-target max-target)))
 
 (defmethod collect-major-body ((family genimmix) roots)
   (let* ((mature (genimmix-mature family)) (marks (slot-value family 'mature-marks)))

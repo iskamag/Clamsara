@@ -529,10 +529,23 @@
           (let ((selection (unless (= excluded 4) candidates)))
             (dolist (bytes '(16 64 80 128 144 192 208 256 272))
               (multiple-value-bind (start end) (expected bytes selection)
-                (multiple-value-bind (actual-start actual-end)
-                    (clamsara::immix-hole allocator lines bytes selection)
+                (multiple-value-bind (actual-start actual-end hint hint-bytes)
+                    (clamsara::immix-hole allocator lines bytes selection 0 0)
                   (check (eql start actual-start))
-                  (check (eql end actual-end)))))))
+                  (check (eql end actual-end))
+                  ;; A hint records where an equal-or-larger search may resume;
+                  ;; reusing it must preserve first fit or immediate failure.
+                  (multiple-value-bind (again-start again-end)
+                      (clamsara::immix-hole allocator lines bytes selection hint hint-bytes)
+                    (check (eql start again-start))
+                    (check (eql end again-end)))
+                  ;; A smaller request ignores the larger search's hint.
+                  (when (> bytes 16)
+                    (multiple-value-bind (small small-end)
+                        (clamsara::immix-hole allocator lines 16 selection hint hint-bytes)
+                      (multiple-value-bind (oracle oracle-end) (expected 16 selection)
+                        (check (eql oracle small))
+                        (check (eql oracle-end small-end))))))))))
         (dotimes (i 8) (check (= (sbit lines i) (ldb (byte 1 i) pattern))))))))
 
 (defun immix-planner-contract ()

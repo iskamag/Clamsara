@@ -39,6 +39,15 @@
 (defun generation-major-old-live (family) (slot-value (slot-value family 'marking) 'old-live))
 (defun generation-major-survivor-live (family) (slot-value (slot-value family 'marking) 'survivor-live))
 
+(defun generation-mark-providers (marking)
+  (list (slot-value marking 'eden-marks) (slot-value marking 'survivor-a-marks)
+        (slot-value marking 'survivor-b-marks) (slot-value marking 'mature-marks)))
+(defun generation-survivor-marks (marking)
+  ;; The family rotates which physical region is the current survivor.
+  (if (eq (generation-survivor (slot-value marking 'family)) (slot-value marking 'survivor-a))
+      (slot-value marking 'survivor-a-marks)
+      (slot-value marking 'survivor-b-marks)))
+
 (defmethod validate-binding :before ((family full-copying-generation))
   (let* ((marking (slot-value family 'marking)) (domain (collector-domain family))
          (a (slot-value marking 'survivor-a)) (b (slot-value marking 'survivor-b))
@@ -61,15 +70,13 @@
       (check-marks (slot-value marking 'survivor-a-marks) a)
       (check-marks (slot-value marking 'survivor-b-marks) b)
       (check-marks (slot-value marking 'mature-marks) (generation-mature family)))
-    (dolist (marks (list (slot-value marking 'eden-marks) (slot-value marking 'survivor-a-marks)
-                        (slot-value marking 'survivor-b-marks) (slot-value marking 'mature-marks)))
+    (dolist (marks (generation-mark-providers marking))
       (check-collection-user marks family))))
 
 (defmethod validate-binding :after ((family full-copying-generation))
   (let ((marking (slot-value family 'marking)) (domain (collector-domain family)))
     (setf (slot-value (slot-value marking 'work) 'domain) domain)
-    (dolist (marks (list (slot-value marking 'eden-marks) (slot-value marking 'survivor-a-marks)
-                        (slot-value marking 'survivor-b-marks) (slot-value marking 'mature-marks)))
+    (dolist (marks (generation-mark-providers marking))
       (bind-collection-user marks family)
       (setf (slot-value marks 'domain) domain))))
 
@@ -85,10 +92,7 @@
                (mature-p (in-allocator-p mature address))
                (marks (cond ((in-used-buffer-p (generation-eden family) address)
                             (slot-value marking 'eden-marks))
-                           (survivor-p
-                            (if (eq survivor (slot-value marking 'survivor-a))
-                                (slot-value marking 'survivor-a-marks)
-                                (slot-value marking 'survivor-b-marks)))
+                           (survivor-p (generation-survivor-marks marking))
                            (mature-p
                             (slot-value marking 'mature-marks)))))
           (when (and marks (first-mark-p marks address))
@@ -110,23 +114,17 @@
   (let* ((marking (slot-value family 'marking)) (spare (generation-spare family))
          (work (slot-value marking 'work)))
     (unless (and (plusp (pending-capacity work))
-                 (= (bump-cursor spare) (allocator-base spare)) (zerop (allocated-count spare))
+                 (empty-bump-p spare)
                  (remembered-empty-p (generation-cards family) :incoming))
       (error "Major collection lacks work capacity or a settled young epoch"))
-    (clear-marks (slot-value marking 'eden-marks))
-    (clear-marks (slot-value marking 'survivor-a-marks))
-    (clear-marks (slot-value marking 'survivor-b-marks))
-    (clear-marks (slot-value marking 'mature-marks))
+    (dolist (marks (generation-mark-providers marking)) (clear-marks marks))
     (reset-marking-work marking)
     (setf (slot-value marking 'old-live) 0 (slot-value marking 'survivor-live) 0)))
 
 (defmethod rescan-marked-objects ((marking generation-marking))
   (let* ((family (slot-value marking 'family)) (survivor (generation-survivor family)))
     (rescan-marked-region marking (generation-eden family) (slot-value marking 'eden-marks))
-    (rescan-marked-region marking survivor
-                         (if (eq survivor (slot-value marking 'survivor-a))
-                             (slot-value marking 'survivor-a-marks)
-                             (slot-value marking 'survivor-b-marks)))
+    (rescan-marked-region marking survivor (generation-survivor-marks marking))
     (rescan-marked-region marking (generation-mature family) (slot-value marking 'mature-marks))))
 
 (defmethod collect-major-body ((family full-copying-generation) roots)

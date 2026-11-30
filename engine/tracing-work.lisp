@@ -36,8 +36,9 @@ work closes. Overflow defers scanning; it does not undo or complete the mark."
 (defun finish-marking-work (marking)
   "Close queued and deferred tracing before reclamation or source retirement.
 Termination requires a finite protected population and monotonic first marks.
-A deferred pass is requested only by a new discovery; worst-case rescanning
-can be quadratic. No work array is grown and no recursive trace is used."
+Stock families bind work storage for every possible start, so this drains once;
+an explicitly smaller provider defers overflowing discoveries to inventory
+rescans. No work array is grown and no recursive trace is used."
   (loop
     (drain-pending marking)
     (unless (slot-value marking 'rescan) (return))

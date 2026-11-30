@@ -21,7 +21,11 @@
                       (:stack (make-pending-stack (+ (allocation-capacity eden)
                                                      (allocation-capacity a)
                                                      (allocation-capacity mature))))))
-           (family (make-full-copying-generation eden a b mature cards :pending pending))
+           ;; BOUNDED is the former sixty-four entry work stack; STACK passes
+           ;; its large stack for both phases, and GRAY shares one exact set.
+           (marking-work (if (eq mode :bounded) (make-pending-stack 64) nil))
+           (family (make-full-copying-generation eden a b mature cards
+                                                :pending pending :marking-work marking-work))
            (roots (make-vector-roots domain (vector nil)))
            (total (retained-bytes family roots))
            (backing (* 4 region-bytes)) (auxiliary (- total backing)))

@@ -37,6 +37,10 @@
 (defun in-used-buffer-p (buffer address)
   (declare (type fixnum address))
   (and (<= (allocator-base buffer) address) (< address (bump-cursor buffer))))
+(defun empty-bump-p (allocator)
+  "No allocation has been published since construction or the last reset."
+  (and (= (bump-cursor allocator) (allocator-base allocator))
+       (zerop (allocated-count allocator))))
 
 (defun next-bump-scan-object (collector buffer)
   (let ((cursor (slot-value collector 'scan)) (model (collector-model collector)))

@@ -59,7 +59,7 @@
   (let ((spare (generation-spare collector)) (mature (generation-mature collector)))
     ;; These bounds are route-specific. Eden never consumes promotion cells;
     ;; prior survivors never consume survivor-to bytes in this family.
-    (unless (and (= (bump-cursor spare) (allocator-base spare)) (zerop (allocated-count spare))
+    (unless (and (empty-bump-p spare)
                  (>= (- (pool-capacity mature) (allocated-count mature)) promotion-bound)
                  (>= (pending-capacity (generation-pending collector)) promotion-bound)
                  (remembered-empty-p (generation-cards collector) :incoming))

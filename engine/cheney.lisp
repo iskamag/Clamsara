@@ -31,9 +31,7 @@
 
 (defmethod prepare-collection ((collector cheney))
   (let ((destination (cheney-destination collector)))
-    (unless (and (= (bump-cursor destination) (allocator-base destination))
-                 (zerop (allocated-count destination)))
-      (error "Cheney destination is not empty"))
+    (unless (empty-bump-p destination) (error "Cheney destination is not empty"))
     ;; The entire source interval fits. No inventory scan or per-object
     ;; reservation estimate is needed; copying preserves the dense format.
     (setf (slot-value collector 'scan) (allocator-base destination))))

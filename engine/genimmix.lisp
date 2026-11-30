@@ -165,8 +165,8 @@
          (marks (genimmix-nursery-marks family))
          (promoted 0) (min-target 0) (max-target 0))
     (declare (type fixnum promoted min-target max-target))
-    ;; Packed marks replace decoding every dead nursery allocation twice. Each
-    ;; source is forwarded after its start is read, and objects never overlap.
+    ;; Packed marks replace decoding every dead nursery allocation twice.
+    ;; Ascending set-bit order equals nursery allocation order.
     (map-marked-objects marks nursery
       (lambda (reference address)
         (declare (ignore address))

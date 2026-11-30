@@ -27,6 +27,8 @@
   (declare (type fixnum address)) (ash address -4))
 
 (defun make-lisp-memory (domain bytes)
+  (unless (and (typep bytes '(integer 16)) (zerop (mod bytes 16)))
+    (error "Lisp arena size must be a positive multiple of 16"))
   (let ((memory (make-instance 'lisp-memory :domain domain
                    :words (make-array (word-index bytes) :initial-element nil)
                    :references (make-array (reference-index bytes)))))

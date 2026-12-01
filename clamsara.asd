@@ -59,6 +59,36 @@
   :serial t
   :components ((:file "engine/concurrency")))
 
+(asdf:defsystem #:clamsara/regions
+  :description "O(1) shift-indexed dynamic equal-size region space with two-tier RSets and dual mark bitmaps"
+  :depends-on (#:clamsara)
+  :serial t
+  :components ((:file "engine/regions-package")
+               (:file "engine/regions")))
+
+(asdf:defsystem #:clamsara/g1
+  :description "Garbage-First (G1) region-based collector with SATB concurrent marking, humongous objects, and mixed evacuation"
+  :depends-on (#:clamsara #:clamsara/regions)
+  :serial t
+  :components ((:file "engine/g1-package")
+               (:file "engine/g1")))
+
+(asdf:defsystem #:clamsara/iso
+  :description "Iso actor-isolated heaps with Strong DLG eager publication composed over G1"
+  :depends-on (#:clamsara #:clamsara/regions #:clamsara/concurrency #:clamsara/g1)
+  :serial t
+  :components ((:file "engine/iso-package")
+               (:file "engine/iso"))
+  :in-order-to ((asdf:test-op (asdf:test-op #:clamsara/iso/tests))))
+
+(asdf:defsystem #:clamsara/iso/tests
+  :depends-on (#:clamsara/iso #:clamsara/raw-word-model #:clamsara/memory-sim #:clamsara/test-harness)
+  :serial t
+  :components ((:file "test/iso-g1"))
+  :perform (asdf:test-op (op system)
+             (declare (ignore op system))
+             (uiop:symbol-call '#:clamsara.iso-g1-tests '#:run)))
+
 (asdf:defsystem #:clamsara/raw-word-model
   :description "Pure 64-bit tagged-word object model over clamsara/memory-protocol"
   :depends-on (#:clamsara #:clamsara/memory-protocol #:clamsara/concurrency)

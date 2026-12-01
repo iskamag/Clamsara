@@ -203,3 +203,8 @@ Providers may sweep individual objects or reclaim lines in one batch."))
 
 (defmethod finish-collection ((collector mark-sweep))
   (reclaim-unmarked (sweep-allocator collector) (mark-storage-of collector) collector))
+
+(defmethod collector-contains-start-p ((collector mark-sweep) address)
+  (allocator-start-p (sweep-allocator collector) address))
+(defmethod collector-live-count ((collector mark-sweep))
+  (allocated-count (sweep-allocator collector)))

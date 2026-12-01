@@ -1,0 +1,27 @@
+(defpackage #:clamsara.regions
+  (:use #:cl #:clamsara)
+  (:export
+   #:heap-region #:region-index #:region-base #:region-limit #:region-cursor
+   #:region-tams #:region-prev-tams #:region-role #:region-owner-actor
+   #:region-age #:region-humongous-span #:region-live-bytes #:region-marked-bytes
+   #:region-allocated-objects #:region-public-count
+   #:region-in-cset-p #:region-evac-failed-p #:region-starts #:region-public-bits
+   #:region-rset-coarse-p #:region-rset-count
+   #:region-space #:make-region-space
+   #:region-space-size #:region-space-shift #:region-space-mask #:region-space-invert-mask
+   #:region-space-grain #:region-space-grain-shift #:region-space-grain-mask
+   #:region-space-card-size #:region-space-card-shift #:region-space-cards-per-region
+   #:region-space-regions #:region-space-count #:region-space-free-count
+   #:region-space-humongous-threshold
+   #:region-space-prev-marks #:region-space-next-marks
+   #:region-index-of #:region-of #:same-region-p #:card-index-of #:grain-index-of
+   #:region-start-index #:region-start-p #:region-set-start #:region-clear-start
+   #:region-object-public-p #:region-mark-public
+   #:region-rset-add-card #:region-rset-clear #:region-rset-empty-p
+   #:map-region-rset-objects
+   #:acquire-free-region #:acquire-humongous-regions #:release-region
+   #:region-reserve #:region-bump-available
+   #:map-region-objects #:map-region-card-objects
+   #:next-mark-bit-p #:set-next-mark-bit #:prev-mark-bit-p
+   #:clear-next-marks #:clear-region-marks #:swap-region-mark-bitmaps))
+(in-package #:clamsara.regions)

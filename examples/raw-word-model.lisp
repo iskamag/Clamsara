@@ -114,7 +114,7 @@
         (values (logand header +raw-addr-mask+) t)
         (values nil nil))))
 
-(defun try-install-forwarding (model reference destination)
+(defmethod try-install-forwarding ((model raw-word-model) reference destination)
   "Atomically install a single-word tagged forwarding pointer via :ACQ-REL CAS.
 Returns (VALUES winner-destination won-p): if another worker already forwarded
 REFERENCE, returns the winning destination and NIL."

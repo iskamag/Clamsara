@@ -16,6 +16,7 @@
    #:epoch-domain #:scoped-protection-domain #:make-scoped-protection-domain
    #:domain-active-stop-count #:domain-active-stops
    #:acquire-scoped-protection #:release-scoped-protection #:require-scoped-protection
+   #:entity-stopped-p #:require-entity-access
    #:domain-continue-service-admitted-p #:require-continue-service
    #:current-epoch #:enter-epoch #:leave-epoch #:actor-epoch
    #:epoch-quiescent-p #:advance-and-await-epoch
@@ -208,7 +209,7 @@ READ-BARRIER is supplied, a failed CAS still heals a forwarded observed value.")
              (declare (ignore old-addr))
              (when ptr (satb-record satb-buffer old satb-flush))))
          (when barrier
-           (remember-store barrier addr))
+           (record-reference-store barrier model location old new))
          (values old t))
         (t
          (values (if (typep read-barrier 'healing-read-barrier)
@@ -483,6 +484,38 @@ Returns (VALUES start T) on fast-path hit, or (VALUES NIL NIL) on TLAB miss."
     (error 'protection-contract-error :domain domain
            :message "Caller does not hold an active protection stop"))
   owner)
+
+(defmethod domain-protection-held-p ((domain scoped-protection-domain) owner)
+  (and owner (not (null (find-stop-slot domain owner)))))
+
+(defmethod domain-access-permitted-p ((domain scoped-protection-domain) owner)
+  (if (null owner)
+      ;; Mutators outside a global :ALL stop may proceed; per-entity stops are
+      ;; enforced via REQUIRE-ENTITY-ACCESS so unrelated Iso actors keep running!
+      (null (domain-owner domain))
+      (not (null (find-stop-slot domain owner)))))
+
+(defun entity-stopped-p (domain entity-id)
+  "Return T iff ENTITY-ID is currently paused by an :ALL or (:ENTITIES ...) stop."
+  (let ((owners (slot-value domain 'stop-owners))
+        (scopes (slot-value domain 'stop-scopes)))
+    (declare (type simple-vector owners scopes))
+    (dotimes (i (length owners) nil)
+      (when (svref owners i)
+        (let ((scope (svref scopes i)))
+          (cond ((eq scope :all) (return t))
+                ((and (consp scope) (eq (first scope) :entities))
+                 (let ((ids (second scope)))
+                   (dotimes (j (length ids))
+                     (when (eql entity-id (aref ids j))
+                       (return-from entity-stopped-p t)))))))))))
+
+(defun require-entity-access (domain entity-id)
+  "Verify ENTITY-ID is not currently stopped on DOMAIN."
+  (when (entity-stopped-p domain entity-id)
+    (error 'protection-contract-error :domain domain
+           :message "Entity is currently stopped by an active protection scope"))
+  entity-id)
 
 (defmethod release-scoped-protection ((domain scoped-protection-domain) owner)
   (let ((slot (find-stop-slot domain owner)))

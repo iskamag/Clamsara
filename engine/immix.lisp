@@ -357,12 +357,6 @@ Batch reclamation resets candidates. Policy may select none."))
         (setf (sbit candidates block) (if pick 1 0))
         (when pick (incf selected))))))
 
-(defgeneric evacuation-permitted-p (model reference)
-  (:documentation "Protected mature-object mobility predicate; NIL pins in place.
-Nursery allocations of GenImmix must be movable until their first promotion."))
-(defmethod evacuation-permitted-p ((model object-model) reference)
-  (declare (ignore reference)) t)
-
 ;;; Region dirtiness is conservative; one epoch suffices when a successful
 ;;; minor retires the entire nursery. Both providers share the same protocol.
 (defclass immix-region-barrier (dirty-object-barrier)

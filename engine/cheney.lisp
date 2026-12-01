@@ -53,3 +53,8 @@
     (reset-bump old-source collector)
     (setf (slot-value collector 'source) (cheney-destination collector)
           (slot-value collector 'destination) old-source)))
+
+(defmethod collector-contains-start-p ((collector cheney) address)
+  (allocator-start-p (cheney-source collector) address))
+(defmethod collector-live-count ((collector cheney))
+  (allocated-count (cheney-source collector)))

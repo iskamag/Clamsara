@@ -32,13 +32,23 @@ must not be used again. Native hosts own their noninterruptible release."))
     (error "Protection domain is already held, or owner is NIL"))
   (setf (domain-owner domain) owner))
 
+(defgeneric domain-protection-held-p (domain owner)
+  (:documentation "True iff OWNER currently holds protection (full or scoped) on DOMAIN."))
+(defmethod domain-protection-held-p ((domain protection-domain) owner)
+  (and owner (eq (domain-owner domain) owner)))
+
+(defgeneric domain-access-permitted-p (domain owner)
+  (:documentation "True iff OWNER (NIL for a mutator, or an active stop holder) may access DOMAIN."))
+(defmethod domain-access-permitted-p ((domain protection-domain) owner)
+  (eq (domain-owner domain) owner))
+
 (defun require-protection (domain owner)
-  (unless (and owner (eq (domain-owner domain) owner))
+  (unless (and owner (domain-protection-held-p domain owner))
     (error "The caller does not hold this protection domain")))
 
 (defun require-access (domain owner)
-  ;; Mutator allocation is allowed only while the domain is unheld.
-  (unless (eq (domain-owner domain) owner)
+  ;; Mutator allocation is allowed while unheld (or outside conflicting scopes).
+  (unless (domain-access-permitted-p domain owner)
     (error "Allocation lacks authority for this protection domain")))
 
 (defclass object-model ()
@@ -71,6 +81,22 @@ the old object's layout."))
 (defgeneric install-forwarding (model reference destination)
   (:documentation "Install the first forwarding address in the source format.
 This provider may use source storage or explicitly provisioned side storage."))
+(defgeneric try-install-forwarding (model reference destination)
+  (:documentation "Install a forwarding pointer (atomically on concurrent models).
+Returns (VALUES winner-destination won-p). If already forwarded, returns the
+existing winning destination and NIL."))
+(defmethod try-install-forwarding ((model object-model) reference destination)
+  (multiple-value-bind (existing present) (forwarded-address model reference)
+    (if present
+        (values existing nil)
+        (progn
+          (install-forwarding model reference destination)
+          (values destination t)))))
+(defgeneric evacuation-permitted-p (model reference)
+  (:documentation "Protected object mobility predicate; NIL pins REFERENCE in place
+(e.g., humongous objects, stationary public objects in local blocks, or FFI pins)."))
+(defmethod evacuation-permitted-p ((model object-model) reference)
+  (declare (ignore reference)) t)
 
 (defgeneric map-object-references (model reference visitor)
   (:documentation "Visit strong pointer locations, once each, with borrowed
@@ -88,6 +114,12 @@ already-repaired values. Visitors may be borrowed phase visitors."))
   (:documentation "Translate an opaque client pointer location to its physical
 byte address in the model's protection domain, for address-based barriers.
 Changing a client's location encoding requires this translation to change too."))
+(defgeneric mutator-load-reference (model location)
+  (:documentation "The client pointer-read entry. Read barriers specialize this
+operation; collectors use LOAD-REFERENCE directly."))
+(defmethod mutator-load-reference ((model object-model) location)
+  (require-access (model-domain model) nil)
+  (load-reference model location))
 (defgeneric mutator-store-reference (model location value)
   (:documentation "The client pointer-write entry. Barriers specialize this
 operation; collector repairs and representation formatting use STORE-REFERENCE
@@ -188,6 +220,10 @@ providers may repeat a location, including after its value has been repaired."))
    (count :type (and fixnum (integer 0 *)) :initform 0 :reader allocated-count)))
 
 (defun allocator-domain (allocator) (model-domain (allocator-model allocator)))
+(defun adjust-allocated-count (allocator delta)
+  "Adjust ALLOCATOR's allocated object count by DELTA (for custom allocator subclasses)."
+  (declare (type fixnum delta))
+  (incf (slot-value allocator 'count) delta))
 (defun in-allocator-p (allocator address)
   (declare (type (unsigned-byte 64) address))
   (and (<= (allocator-base allocator) address) (< address (allocator-limit allocator))))
@@ -312,6 +348,16 @@ Successful initialization must preserve any newborn-state facts established here
   (:documentation "Protection domain for this root/reference visitor. Borrowed
 phase visitors need not adopt a collector's lifecycle or authority fields."))
 (defmethod visitor-domain ((collector collector)) (collector-domain collector))
+
+(defgeneric collector-contains-start-p (collector address)
+  (:documentation "Exact O(1) membership test: true iff ADDRESS is a current live
+object start in any allocator/region owned by COLLECTOR."))
+(defmethod collector-contains-start-p ((collector collector) address)
+  (declare (ignore address)) nil)
+
+(defgeneric collector-live-count (collector)
+  (:documentation "Total current allocated object count across all regions/allocators owned by COLLECTOR."))
+(defmethod collector-live-count ((collector collector)) 0)
 
 (defun validate-binding (collector)
   "Cold lifecycle admission shared by every collector."

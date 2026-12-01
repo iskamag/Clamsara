@@ -169,3 +169,12 @@
     (setf (slot-value collector 'survivor) (generation-spare collector)
           (slot-value collector 'spare) old-survivor
           (slot-value collector 'cards-rotated) nil)))
+
+(defmethod collector-contains-start-p ((collector copying-generation) address)
+  (or (allocator-start-p (generation-eden collector) address)
+      (allocator-start-p (generation-survivor collector) address)
+      (allocator-start-p (generation-mature collector) address)))
+(defmethod collector-live-count ((collector copying-generation))
+  (+ (allocated-count (generation-eden collector))
+     (allocated-count (generation-survivor collector))
+     (allocated-count (generation-mature collector))))

@@ -4,9 +4,11 @@
    ;; Cold construction and explicit host protection.
    #:protection-domain #:make-local-domain #:domain-owner
    #:acquire-protection #:release-protection #:abandon-protection
+   #:domain-protection-held-p #:domain-access-permitted-p
    #:require-protection #:require-access
    #:power-of-two-p #:power-of-two-shift #:exact-shift-index #:shift-start-p
    #:collector #:precise-collector #:collector-model #:collector-domain #:collector-phase
+   #:collector-contains-start-p #:collector-live-count
    #:validate-binding #:collect #:collect-body #:collect-major #:collect-major-body
    #:major-collection-supported-p #:begin-collection-mutation #:abort-collection
    #:visitor-domain #:trace-reference #:next-pending-object
@@ -14,12 +16,13 @@
    ;; Physical representation; locations are borrowed, never retained.
    #:object-model #:model-domain #:allocation-quantum #:model-covers-extent-p
    #:reference-address #:rebuild-reference #:reference-at #:object-span
-   #:copy-object #:forwarded-address #:install-forwarding
+   #:copy-object #:forwarded-address #:install-forwarding #:try-install-forwarding
    #:map-object-references #:map-root-references #:visit-reference #:scan-object
-   #:load-reference #:store-reference #:reference-location-address #:mutator-store-reference #:retire-region
+   #:load-reference #:store-reference #:reference-location-address
+   #:mutator-load-reference #:mutator-store-reference #:retire-region
    ;; An allocator owns its inventory and free storage.
    #:allocator #:allocator-model #:allocator-domain #:allocator-base
-   #:allocator-limit #:allocated-count #:admit-allocator #:allocation-capacity
+   #:allocator-limit #:allocated-count #:adjust-allocated-count #:admit-allocator #:allocation-capacity
    #:request-language #:quantized-requests #:make-quantized-requests
    #:request-minimum #:request-maximum #:request-quantum
    #:valid-request-p #:requests-aligned-p #:requests-cover-p #:allocator-requests
@@ -59,6 +62,7 @@
    ;; Shared bounded tracing and coarse write barriers.
    #:bounded-marking #:enqueue-marked #:reset-marking-work #:finish-marking-work
    #:rescan-marked-objects #:write-barrier #:barrier-allocator #:barrier-covers-p
+   #:barrier-covers-model-p #:barrier-needs-old-value-p #:record-reference-store
    #:initialize-write-barrier #:bind-write-barrier
    #:dirty-object-barrier #:map-dirty-objects #:clear-dirty-objects
    ;; Block/line storage and direct-promotion GenImmix.

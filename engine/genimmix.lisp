@@ -228,3 +228,10 @@
          (finish-marking-work family))))
     (clear-marks marks)
     (finish-collection family)))
+
+(defmethod collector-contains-start-p ((family genimmix) address)
+  (or (allocator-start-p (genimmix-nursery family) address)
+      (allocator-start-p (genimmix-mature family) address)))
+(defmethod collector-live-count ((family genimmix))
+  (+ (allocated-count (genimmix-nursery family))
+     (allocated-count (genimmix-mature family))))

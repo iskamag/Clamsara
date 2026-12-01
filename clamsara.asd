@@ -89,6 +89,22 @@
              (declare (ignore op system))
              (uiop:symbol-call '#:clamsara.iso-g1-tests '#:run)))
 
+(asdf:defsystem #:clamsara/claimore
+  :description "Claimore v2 collector: exact 256x256 bitmatrices, 64-bit external RC, Fine certificates, MGC descending peel + OVC compaction"
+  :depends-on (#:clamsara #:clamsara/concurrency)
+  :serial t
+  :components ((:file "engine/claimore-package")
+               (:file "engine/claimore"))
+  :in-order-to ((asdf:test-op (asdf:test-op #:clamsara/claimore/tests))))
+
+(asdf:defsystem #:clamsara/claimore/tests
+  :depends-on (#:clamsara/claimore #:clamsara/raw-word-model #:clamsara/memory-sim #:clamsara/test-harness)
+  :serial t
+  :components ((:file "test/claimore"))
+  :perform (asdf:test-op (op system)
+             (declare (ignore op system))
+             (uiop:symbol-call '#:clamsara.claimore-tests '#:run)))
+
 (asdf:defsystem #:clamsara/raw-word-model
   :description "Pure 64-bit tagged-word object model over clamsara/memory-protocol"
   :depends-on (#:clamsara #:clamsara/memory-protocol #:clamsara/concurrency)

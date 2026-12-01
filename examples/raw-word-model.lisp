@@ -156,8 +156,18 @@ REFERENCE, returns the winning destination and NIL."
   (declare (type (unsigned-byte 64) reference destination))
   (let* ((space (raw-model-space model))
          (source (logand reference +raw-addr-mask+))
-         (span (object-span model reference)))
-    (mem-copy space destination source span))
+         (header (read-raw-header space source)))
+    ;; Under parallel evacuation, a sibling worker may install a forwarding word
+    ;; before our speculative copy runs. Abort cleanly so TRY-INSTALL-FORWARDING
+    ;; observes the winning destination without crashing or copying a forwarding word!
+    (when (= (logand header 7) +raw-forward-tag+)
+      (return-from copy-object nil))
+    (unless (zerop (logand header 7))
+      (error "Cannot copy free or malformed raw header"))
+    (let ((span (ldb (byte 32 0) header)))
+      (setf (mem-u64 space destination) header)
+      (when (> span 8)
+        (mem-copy space (+ destination 8) (+ source 8) (- span 8)))))
   (incf (slot-value model 'copies)))
 
 (defmethod initialize-free-cell ((model raw-word-model) address next)

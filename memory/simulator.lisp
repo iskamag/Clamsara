@@ -154,52 +154,131 @@
 
 (defmethod mem-atomic-load-u64 ((space flat-memory-space) address order)
   (check-memory-order space order)
-  (mem-u64 space address))
+  (let ((val (mem-u64 space address)))
+    #+sbcl
+    (case order
+      ((:acquire :acq-rel) (sb-thread:barrier (:read)))
+      (:seq-cst (sb-thread:barrier (:memory))))
+    val))
 
 (defmethod mem-atomic-store-u64 ((space flat-memory-space) address value order)
   (check-memory-order space order)
-  (setf (mem-u64 space address) value))
+  #+sbcl
+  (case order
+    ((:release :acq-rel) (sb-thread:barrier (:write)))
+    (:seq-cst (sb-thread:barrier (:memory))))
+  (prog1 (setf (mem-u64 space address) value)
+    #+sbcl
+    (when (eq order :seq-cst)
+      (sb-thread:barrier (:memory)))))
 
 (defmethod mem-cas-u64 ((space flat-memory-space) address expected new order)
   (check-memory-order space order)
   (check-type expected u64)
   (check-type new u64)
-  (let ((old (mem-u64 space address)))
-    (if (= old expected)
-        (progn (setf (mem-u64 space address) new) (values old t))
-        (values old nil))))
+  (check-alignment space address 8 :write)
+  (let* ((off (flat-offset space address 8 :write))
+         (words (flat-space-words space))
+         (idx (ash off -3)))
+    (declare (type (simple-array (unsigned-byte 64) (*)) words) (type fixnum idx))
+    #+sbcl
+    (let ((prev (sb-ext:cas (aref words idx) expected new)))
+      (values prev (= prev expected)))
+    #-sbcl
+    (let ((old (aref words idx)))
+      (if (= old expected)
+          (progn (setf (aref words idx) new) (values old t))
+          (values old nil)))))
 
 (defmethod mem-fetch-add-u64 ((space flat-memory-space) address delta order)
   (check-memory-order space order)
   (check-type delta u64)
-  (let* ((old (mem-u64 space address))
-         (new (logand (+ old delta) +u64-mask+)))
-    (setf (mem-u64 space address) new)
-    old))
+  (check-alignment space address 8 :write)
+  (let* ((off (flat-offset space address 8 :write))
+         (words (flat-space-words space))
+         (idx (ash off -3)))
+    (declare (type (simple-array (unsigned-byte 64) (*)) words) (type fixnum idx))
+    #+sbcl
+    (loop
+      (let* ((old (aref words idx))
+             (new (logand (+ old delta) +u64-mask+))
+             (prev (sb-ext:cas (aref words idx) old new)))
+        (when (= prev old)
+          (return old))))
+    #-sbcl
+    (let* ((old (aref words idx))
+           (new (logand (+ old delta) +u64-mask+)))
+      (setf (aref words idx) new)
+      old)))
 
 (defmethod mem-atomic-or-u8 ((space flat-memory-space) address mask order)
   (check-memory-order space order)
   (check-type mask u8)
-  (let ((old (mem-u8 space address)))
-    (setf (mem-u8 space address) (logior old mask))
-    old))
+  (let* ((off (flat-offset space address 1 :write))
+         (words (flat-space-words space))
+         (idx (ash off -3))
+         (shift (ash (logand off 7) 3))
+         (word-mask (ash mask shift)))
+    (declare (type (simple-array (unsigned-byte 64) (*)) words) (type fixnum idx shift))
+    #+sbcl
+    (loop
+      (let* ((old-word (aref words idx))
+             (new-word (logior old-word word-mask))
+             (prev (sb-ext:cas (aref words idx) old-word new-word)))
+        (when (= prev old-word)
+          (return (ldb (byte 8 shift) old-word)))))
+    #-sbcl
+    (let ((old (mem-u8 space address)))
+      (setf (mem-u8 space address) (logior old mask))
+      old)))
 
 (defmethod mem-atomic-or-u64 ((space flat-memory-space) address mask order)
   (check-memory-order space order)
   (check-type mask u64)
-  (let ((old (mem-u64 space address)))
-    (setf (mem-u64 space address) (logior old mask))
-    old))
+  (check-alignment space address 8 :write)
+  (let* ((off (flat-offset space address 8 :write))
+         (words (flat-space-words space))
+         (idx (ash off -3)))
+    (declare (type (simple-array (unsigned-byte 64) (*)) words) (type fixnum idx))
+    #+sbcl
+    (loop
+      (let* ((old (aref words idx))
+             (new (logior old mask))
+             (prev (sb-ext:cas (aref words idx) old new)))
+        (when (= prev old)
+          (return old))))
+    #-sbcl
+    (let ((old (aref words idx)))
+      (setf (aref words idx) (logior old mask))
+      old)))
 
 (defmethod mem-atomic-and-u64 ((space flat-memory-space) address mask order)
   (check-memory-order space order)
   (check-type mask u64)
-  (let ((old (mem-u64 space address)))
-    (setf (mem-u64 space address) (logand old mask))
-    old))
+  (check-alignment space address 8 :write)
+  (let* ((off (flat-offset space address 8 :write))
+         (words (flat-space-words space))
+         (idx (ash off -3)))
+    (declare (type (simple-array (unsigned-byte 64) (*)) words) (type fixnum idx))
+    #+sbcl
+    (loop
+      (let* ((old (aref words idx))
+             (new (logand old mask))
+             (prev (sb-ext:cas (aref words idx) old new)))
+        (when (= prev old)
+          (return old))))
+    #-sbcl
+    (let ((old (aref words idx)))
+      (setf (aref words idx) (logand old mask))
+      old)))
 
 (defmethod mem-fence ((space flat-memory-space) order)
   (check-memory-order space order)
+  #+sbcl
+  (case order
+    (:acquire (sb-thread:barrier (:read)))
+    (:release (sb-thread:barrier (:write)))
+    ((:acq-rel :seq-cst) (sb-thread:barrier (:memory))))
   (values))
 
 ;;; ---------------------------------------------------------------------------

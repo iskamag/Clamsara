@@ -105,6 +105,15 @@
              (declare (ignore op system))
              (uiop:symbol-call '#:clamsara.claimore-tests '#:run)))
 
+(asdf:defsystem #:clamsara/mt-stress
+  :description "Live multi-threaded SBCL OS-thread stress suite for hardware atomics, forwarding, work packets, and Iso+G1"
+  :depends-on (#:clamsara/iso #:clamsara/claimore #:clamsara/raw-word-model #:clamsara/memory-sim #:clamsara/raw-metadata #:clamsara/test-harness)
+  :serial t
+  :components ((:file "test/mt-stress"))
+  :perform (asdf:test-op (op system)
+             (declare (ignore op system))
+             (uiop:symbol-call '#:clamsara.mt-stress-tests '#:run)))
+
 (asdf:defsystem #:clamsara/raw-word-model
   :description "Pure 64-bit tagged-word object model over clamsara/memory-protocol"
   :depends-on (#:clamsara #:clamsara/memory-protocol #:clamsara/concurrency)

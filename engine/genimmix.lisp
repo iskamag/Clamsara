@@ -18,7 +18,7 @@
   "Exact-capacity work provider: one gray bit per possible Immix or nursery start."
   (make-region-pending (vector nursery mature)))
 
-(defun make-genimmix (nursery mature barrier &key (work (make-immix-pending nursery mature))
+(defun make-genimmix (nursery mature barrier &key (work (make-work-buffer 1024))
                                                (mature-marks (make-bit-marks mature))
                                                (nursery-marks (make-bit-marks nursery))
                                                (defragment t))

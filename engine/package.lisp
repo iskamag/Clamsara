@@ -37,6 +37,7 @@
    #:pending-storage #:pending-capacity #:pending-covers-p
    #:reset-pending #:push-pending #:pop-pending
    #:make-pending-storage #:pending-stack #:make-pending-stack
+   #:work-buffer #:make-work-buffer
    #:pool-pending #:make-pool-pending
    #:generation-pending-storage #:make-generation-pending
    #:region-pending-storage #:make-region-pending

@@ -15,7 +15,7 @@
 (defparameter +forwarded+ (make-symbol "FORWARDED-CELL"))
 
 (defclass word-memory (object-model)
-  ((words :type vector :initarg :words)
+  ((words :type simple-vector :initarg :words)
    ;; Lifetime instrumentation is unbounded, unlike current live counts.
    (copies :type (integer 0 *) :initform 0 :reader memory-copy-count)
    (scans :type (integer 0 *) :initform 0 :reader memory-scan-count)))
@@ -35,10 +35,10 @@
 
 (defun word-at (memory address)
   (declare (type fixnum address))
-  (aref (the vector (slot-value memory 'words)) (ash address -3)))
+  (svref (the simple-vector (slot-value memory 'words)) (ash address -3)))
 (defun (setf word-at) (value memory address)
   (declare (type fixnum address))
-  (setf (aref (the vector (slot-value memory 'words)) (ash address -3)) value))
+  (setf (svref (the simple-vector (slot-value memory 'words)) (ash address -3)) value))
 
 (defgeneric word-reference-location (memory address)
   (:documentation "This word client's address-to-borrowed-location encoding."))

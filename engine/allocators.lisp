@@ -6,18 +6,23 @@
 
 (defclass bump-allocator (allocator)
   ((cursor :type (and fixnum (integer 0 *)) :initarg :cursor :reader bump-cursor)
-   (starts :type simple-bit-vector :initarg :starts)))
+   (starts :type simple-bit-vector :initarg :starts)
+   (quantum-shift :type fixnum :initform -1)
+   (quantum-mask :type fixnum :initform 0)))
 
 (defmethod admit-allocator :before ((allocator bump-allocator))
   ;; Direct construction may omit the bitmap; admission is the cold boundary
   ;; that establishes it. Invalid geometry still fails its own extent check.
-  (unless (slot-boundp allocator 'starts)
-    (let ((base (allocator-base allocator)) (limit (allocator-limit allocator)))
-      (when (and (typep base 'fixnum) (typep limit 'fixnum) (< base limit))
-        (setf (slot-value allocator 'starts)
-              (make-array (allocator-slot-count allocator
-                                                (allocation-quantum (allocator-model allocator)))
-                          :element-type 'bit :initial-element 0))))))
+  (let ((quantum (allocation-quantum (allocator-model allocator))))
+    (when (and (typep quantum 'fixnum) (power-of-two-p quantum))
+      (setf (slot-value allocator 'quantum-shift) (power-of-two-shift quantum)
+            (slot-value allocator 'quantum-mask) (1- quantum)))
+    (unless (slot-boundp allocator 'starts)
+      (let ((base (allocator-base allocator)) (limit (allocator-limit allocator)))
+        (when (and (typep base 'fixnum) (typep limit 'fixnum) (< base limit))
+          (setf (slot-value allocator 'starts)
+                (make-array (allocator-slot-count allocator quantum)
+                            :element-type 'bit :initial-element 0)))))))
 
 (defun make-bump-allocator (model base limit &key requests)
   (admit-allocator
@@ -60,11 +65,16 @@
   (require-access (allocator-domain allocator) owner)
   (unless (eq t (allocation-request-valid-p allocator bytes)) (error "Invalid allocation extent"))
   (let ((start (bump-cursor allocator)))
+    (declare (type fixnum start bytes))
     (if (<= bytes (- (allocator-limit allocator) start))
-        (progn
-          (setf (sbit (slot-value allocator 'starts)
-                      (exact-stride-index start (allocator-base allocator)
-                                          (allocation-quantum (allocator-model allocator)))) 1)
+        (let ((shift (slot-value allocator 'quantum-shift)))
+          (declare (type fixnum shift))
+          (setf (sbit (the simple-bit-vector (slot-value allocator 'starts))
+                      (if (>= shift 0)
+                          (exact-shift-index start (allocator-base allocator)
+                                             shift (slot-value allocator 'quantum-mask))
+                          (exact-stride-index start (allocator-base allocator)
+                                              (allocation-quantum (allocator-model allocator))))) 1)
           (incf (slot-value allocator 'cursor) bytes)
           (incf (slot-value allocator 'count))
           (values start t))
@@ -78,9 +88,15 @@
       (values nil cursor nil)))
 
 (defmethod allocator-start-p ((allocator bump-allocator) address)
-  (stride-start-p (slot-value allocator 'starts)
-                  (allocator-base allocator) (allocator-limit allocator)
-                  (allocation-quantum (allocator-model allocator)) address))
+  (let ((shift (slot-value allocator 'quantum-shift)))
+    (declare (type fixnum shift address))
+    (if (>= shift 0)
+        (shift-start-p (slot-value allocator 'starts)
+                       (allocator-base allocator) (allocator-limit allocator)
+                       shift (slot-value allocator 'quantum-mask) address)
+        (stride-start-p (slot-value allocator 'starts)
+                        (allocator-base allocator) (allocator-limit allocator)
+                        (allocation-quantum (allocator-model allocator)) address))))
 
 (defun reset-bump (allocator owner)
   "Bulk retirement after the last source reference has been repaired."

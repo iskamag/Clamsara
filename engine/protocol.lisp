@@ -131,6 +131,11 @@ providers may repeat a location, including after its value has been repaired."))
   (dolist (component components)
     (bind-collection-user component collector exclusive)))
 
+(defun power-of-two-shift (n)
+  "Return bit shift for a positive power-of-two fixnum N, or -1 otherwise."
+  (declare (type fixnum n))
+  (if (power-of-two-p n) (1- (integer-length n)) -1))
+
 (defun exact-stride-index (address base stride)
   "Return the exact fixnum quotient of (- ADDRESS BASE) by STRIDE without rational /."
   (declare (type fixnum address base stride))
@@ -138,12 +143,29 @@ providers may repeat a location, including after its value has been repaired."))
     (unless (zerop remainder) (error "Unaligned address"))
     index))
 
+(defun exact-shift-index (address base shift mask)
+  "Fast power-of-two version of EXACT-STRIDE-INDEX using shift and mask."
+  (declare (type fixnum address base shift mask))
+  (let ((diff (- address base)))
+    (declare (type fixnum diff))
+    (unless (zerop (logand diff mask)) (error "Unaligned address"))
+    (ash diff (- shift))))
+
 (defun stride-start-p (starts base limit stride address)
   "Exact start membership in a packed start bitmap, without decoding payload."
   (declare (type simple-bit-vector starts) (type fixnum base limit stride address))
   (and (<= base address) (< address limit)
        (multiple-value-bind (index remainder) (truncate (- address base) stride)
          (and (zerop remainder) (= 1 (sbit starts index))))))
+
+(defun shift-start-p (starts base limit shift mask address)
+  "Fast power-of-two start membership in a packed start bitmap."
+  (declare (type simple-bit-vector starts) (type fixnum base limit shift mask address))
+  (and (<= base address) (< address limit)
+       (let ((diff (- address base)))
+         (declare (type fixnum diff))
+         (and (zerop (logand diff mask))
+              (= 1 (sbit starts (ash diff (- shift))))))))
 
 (defclass allocator (collection-binding)
   ((model :type object-model :initarg :model :reader allocator-model)

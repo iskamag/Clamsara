@@ -130,7 +130,7 @@
          (mature-p (in-allocator-p mature address)))
     (setf (slot-value collector 'scanning-mature) (when mature-p address))
     (when mature-p (set-remembered (generation-cards collector) address 0))
-    (unwind-protect (call-next-method)
+    (multiple-value-prog1 (call-next-method)
       (setf (slot-value collector 'scanning-mature) old-context))))
 
 (defmethod visit-reference ((collector copying-generation) owner location)

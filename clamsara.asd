@@ -1,3 +1,26 @@
+(asdf:defsystem #:clamsara/memory-protocol
+  :description "Pure zero-dependency 64-bit raw-memory, atomic, and VM/ring-0 capability protocol"
+  :version "18.0.0"
+  :license "MIT"
+  :serial t
+  :components ((:file "memory/package")
+               (:file "memory/protocol")))
+
+(asdf:defsystem #:clamsara/memory-sim
+  :description "Hosted 64-bit flat memory and sparse 57-bit VM/ring-0 capability simulator"
+  :depends-on (#:clamsara/memory-protocol)
+  :serial t
+  :components ((:file "memory/simulator"))
+  :in-order-to ((asdf:test-op (asdf:test-op #:clamsara/memory-sim/tests))))
+
+(asdf:defsystem #:clamsara/memory-sim/tests
+  :depends-on (#:clamsara/memory-sim #:clamsara/test-harness)
+  :serial t
+  :components ((:file "test/memory-sim"))
+  :perform (asdf:test-op (op system)
+             (declare (ignore op system))
+             (uiop:symbol-call '#:clamsara.memory-sim-tests '#:run)))
+
 (asdf:defsystem #:clamsara
   :description "Composable garbage collector engines for Common Lisp"
   :version "18.0.0"

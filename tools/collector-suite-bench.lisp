@@ -32,6 +32,13 @@
       (incf seen))
     (assert (= seen count))))
 
+(defun now-usec ()
+  #+sbcl
+  (multiple-value-bind (sec usec) (sb-ext:get-time-of-day)
+    (+ (* sec 1000000) usec))
+  #-sbcl
+  (round (* (get-internal-real-time) 1000000) internal-time-units-per-second))
+
 (defun measure-pause (label warmup rounds setup-fn pause-fn &optional verify-fn)
   (dotimes (i warmup)
     (funcall setup-fn)
@@ -41,16 +48,16 @@
   (let ((samples (make-array 5 :initial-element 0d0))
         (total-consed 0))
     (dotimes (s 5)
-      (let ((ticks 0) (consed 0))
+      (let ((usec 0) (consed 0))
         (dotimes (i rounds)
           (funcall setup-fn)
-          (let ((t0 (get-internal-real-time))
+          (let ((t0 (now-usec))
                 (b0 #+sbcl (sb-ext:get-bytes-consed) #-sbcl 0))
             (funcall pause-fn)
-            (incf ticks (- (get-internal-real-time) t0))
+            (incf usec (- (now-usec) t0))
             (incf consed (- #+sbcl (sb-ext:get-bytes-consed) #-sbcl 0 b0)))
           (when verify-fn (funcall verify-fn)))
-        (setf (aref samples s) (/ (* ticks 1d6) internal-time-units-per-second rounds)
+        (setf (aref samples s) (/ (float usec 1d0) rounds)
               total-consed (+ total-consed consed))))
     (sort samples #'<)
     (format t "~&~36A  min=~7,1F us  med=~7,1F us  max=~7,1F us  host-consed=~,1F B/pause~%"
@@ -166,7 +173,7 @@
              (link-chain model mem (lambda (n) (claimore-reserve clm nursery n :allow-grow t))
                          dead #x20000)))
       (measure-pause
-       "Claimore v2 MGC peel (512L/1024D)" 5 rounds
+       "Claimore v2 MGC (512L/1024D)" 5 rounds
        #'populate
        (lambda () (claimore-collect-nursery clm nursery roots :mode :mgc))
        (lambda () (verify-chain model (aref rvec 0) live #x10000)))

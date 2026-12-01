@@ -61,7 +61,15 @@
         (check (= 1 (bm-diagonal-bit bm n)))) ; diagonal metadata preserved intact!
       ;; Dead 2-cycle 200 <-> 201 retained by descending peel (exact GFP semantics)
       (check (logbitp (logand 200 63) (aref out 3)))
-      (check (logbitp (logand 201 63) (aref out 3))))))
+      (check (logbitp (logand 201 63) (aref out 3))))
+    ;; Now verify ascending frontier closure (bm-reach-live-set): reclaims BOTH dead chain AND 2-cycle!
+    (multiple-value-bind (res passes) (bm-reach-live-set bm init roots out scratch)
+      (declare (ignore res))
+      (check (<= 1 passes 6))
+      (dolist (n '(0 1 2 3))
+        (check (logbitp (logand n 63) (aref out (ash n -6)))))
+      (dolist (n '(10 11 12 200 201))
+        (check (not (logbitp (logand n 63) (aref out (ash n -6)))))))))
 
 (defun test-claimore-end-to-end (high-half-p)
   "Test Claimore v2 on flat & high-half 64-bit VAs: nurseries, Fine certificates, cross-MB 64-bit RC,
@@ -97,19 +105,14 @@ MGC intra-block & MB peeling, OVC cycle-breaking compaction, large multi-block o
       (declare (ignore dead-top))
       (setf (aref (root-values roots1) 0) live-root)
       (check (not (block-fine-valid-p b1)))
-      (multiple-value-bind (pblocks pobjs) (claimore-collect-nursery clm n1 roots1 :mode :mgc)
-        (declare (ignore pblocks))
-        (check (= pobjs 2)) ; dead-top & dead-leaf peeled inside block!
-        (check (= (collector-live-count clm) 2))
-        (check (zerop (claimore-verify-invariants clm :check-exact-rc t))))
-      ;; Re-seal and verify Fine certificate skip on second MGC when block is clean!
-      (claimore-collect-nursery clm n1 roots1 :mode :mgc) ; seals b1
-      (let ((skips-before (claimore-fine-skips clm)))
-        (claimore-collect-nursery clm n1 roots1 :mode :mgc)
-        (check (> (claimore-fine-skips clm) skips-before)))
-      ;; Mutating an object in b1 MUST immediately invalidate its Fine certificate!
-      (setf (raw-ref-slot model live-leaf 0) +raw-nil+)
-      (check (not (block-fine-valid-p b1))))
+      ;; Zero-scan MGC: peels dead-top & dead-leaf with ZERO object scans!
+      (let ((scans-before (raw-model-scans model)))
+        (multiple-value-bind (pblocks pobjs) (claimore-collect-nursery clm n1 roots1 :mode :mgc)
+          (declare (ignore pblocks))
+          (check (= pobjs 2))
+          (check (= (raw-model-scans model) scans-before)) ; 0 object scans during MGC!
+          (check (= (collector-live-count clm) 2))
+          (check (zerop (claimore-verify-invariants clm :check-exact-rc t))))))
 
     ;; 2. Scoped stop isolation: stopping :t1 blocks :t1 while :t2 allocates freely!
     (acquire-scoped-protection domain :stop-t1 '(:entities #(:t1)))
@@ -301,10 +304,115 @@ MGC intra-block & MB peeling, OVC cycle-breaking compaction, large multi-block o
       (check (= (collector-live-count clm) 1))
       (check (zerop (claimore-verify-invariants clm :check-exact-rc t))))))
 
+(defun test-claimore-generational-mature-and-barriers ()
+  "Verify real Claimore v2 generational promotion (Nursery -> Mature), 3-level hierarchy
+(Blocks -> Metablocks -> Superblocks + 64-bit SB external-rc), Fine certification & write-barrier
+demotion, Mature MGC superblock peeling, Mature OVC compaction, and Claimore read barrier healing."
+  (let* ((domain (make-scoped-protection-domain))
+         (bsize 4096)
+         (bcount 16) ; 4 blocks/MB * 2 MBs/SB = 2 Superblocks (8 blocks each)!
+         (total (* bsize bcount))
+         (mem (make-flat-memory-space total :base 0))
+         (model (make-raw-word-model domain mem 0 total))
+         (space (make-claimore-space model 0 total :block-size bsize :grain 16
+                                     :blocks-per-mb 4 :mbs-per-sb 2))
+         (barrier (make-claimore-barrier space))
+         (rbarrier (make-claimore-read-barrier space mem))
+         (_ (bind-write-barrier model barrier))
+         (clm (make-claimore-collector space barrier :tenuring-threshold 2))
+         (n1 (claimore-register-nursery clm (make-claimore-nursery :t1 :max-nursery-blocks 4)))
+         (roots (make-vector-roots domain (make-array 8 :initial-element +raw-nil+))))
+    (declare (ignore _))
+    (check (eq (barrier-tier barrier) :inline-fast-path))
+    (check (eq (barrier-tier rbarrier) :read-healing))
+
+    ;; 1. Generational Nursery -> Mature promotion after tenuring-threshold=2 OVC survivals!
+    (let ((o1 (claimore-alloc-node clm n1 (vector +raw-nil+) (vector #xaa01))))
+      (setf (aref (root-values roots) 0) o1)
+      (check (eq (block-role (claimore-block-of space (reference-address model o1))) :nursery))
+      ;; Survival #1: stays in nursery with age = 1
+      (claimore-collect-nursery clm n1 roots :mode :ovc)
+      (let* ((p1 (aref (root-values roots) 0))
+             (b1 (claimore-block-of space (reference-address model p1))))
+        (check (eq (block-role b1) :nursery))
+        (check (= (block-age b1) 1)))
+      ;; Survival #2: age hits tenuring-threshold=2 -> PROMOTED TO :MATURE!
+      (claimore-collect-nursery clm n1 roots :mode :ovc)
+      (let* ((p2 (aref (root-values roots) 0))
+             (b2 (claimore-block-of space (reference-address model p2))))
+        (check (eq (block-role b2) :mature))
+        (check (= (raw-payload-word model p2 0) #xaa01))
+        (check (plusp (claimore-promoted-objects clm)))))
+    (check (zerop (claimore-verify-invariants clm :check-exact-rc t)))
+
+    ;; 2. Fine certification on surviving :MATURE blocks + immediate write-barrier Fine demotion!
+    (acquire-protection domain clm)
+    (unwind-protect
+         (claimore-collect-mature clm roots)
+      (release-protection domain clm))
+    (let* ((mobj (aref (root-values roots) 0))
+           (mblk (claimore-block-of space (reference-address model mobj))))
+      (check (block-fine-valid-p mblk))
+      (let ((skips-before (claimore-fine-skips clm)))
+        (acquire-protection domain clm)
+        (unwind-protect (claimore-collect-mature clm roots) (release-protection domain clm))
+        (check (> (claimore-fine-skips clm) skips-before)))
+      ;; Write barrier store into Fine block IMMEDIATELY demotes Fine -> Mature!
+      (let ((dem-before (claimore-fine-demotions clm)))
+        (mutator-store-reference model (+ (reference-address model mobj) 8) mobj)
+        (check (not (block-fine-valid-p mblk)))
+        (check (= (claimore-fine-demotions clm) (1+ dem-before)))))
+
+    ;; 3. 3-level Superblock external-rc + Level-3 Superblock MGC metablock peeling!
+    ;;    Fill mature blocks across SB 0 (MB 0, MB 1) and SB 1 (MB 2, MB 3)!
+    (let ((sb0-obj (aref (root-values roots) 0))
+          (sb1-obj nil))
+      (dotimes (i 12)
+        (let* ((a (claimore-reserve clm nil 4096))
+               (o (when a (format-raw-object model a 1 1 4096))))
+          (when o
+            (setf (mem-u64 mem (+ a 16)) (+ #x5b00 i))
+            (when (= (block-sb-index (claimore-block-of space a)) 1)
+              (setf sb1-obj o)))))
+      (check (not (null sb1-obj)))
+      (let ((sb1 (svref (claimore-space-superblocks space) 1)))
+        ;; Cross-SB store SB0 -> SB1 increments SB1's 64-bit external-rc!
+        (mutator-store-reference model (+ (reference-address model sb0-obj) 8) sb1-obj)
+        (check (= (sb-external-rc sb1) 1))
+        (check (zerop (claimore-verify-invariants clm :check-exact-rc t)))
+        ;; Overwrite SB0 -> NIL drops SB1 external-rc to 0 -> Level-3 Superblock peel reclaims SB1 MBs!
+        (mutator-store-reference model (+ (reference-address model sb0-obj) 8) +raw-nil+)
+        (check (zerop (sb-external-rc sb1)))
+        (acquire-protection domain clm)
+        (unwind-protect
+             (multiple-value-bind (pmbs pblks) (claimore-collect-mature clm roots :compact t)
+               (declare (ignore pblks))
+               (check (plusp pmbs))
+               (check (plusp (claimore-mbs-peeled clm))))
+          (release-protection domain clm))
+        (check (zerop (claimore-verify-invariants clm :check-exact-rc t)))))
+
+    ;; 4. Claimore Read Barrier forwarding healing + cross-MB RC consistency!
+    (let* ((holder (aref (root-values roots) 0))
+           (src-a (claimore-reserve clm nil 64))
+           (src-o (format-raw-object model src-a 1 1 64))
+           (dst-a (claimore-reserve clm nil 64))
+           (dst-o (format-raw-object model dst-a 1 1 64))
+           (slot (+ (reference-address model holder) 8)))
+      (setf (mem-u64 mem (+ dst-a 16)) #x9ea1cafe)
+      (mutator-store-reference model slot src-o)
+      (try-install-forwarding model src-o dst-a)
+      (let ((healed (barrier-read rbarrier model slot)))
+        (check (= healed dst-o))
+        (check (= (mem-u64 mem slot) dst-o))
+        (check (= (raw-payload-word model healed 0) #x9ea1cafe))
+        (check (plusp (claimore-read-barrier-heals rbarrier)))))))
+
 (defun run ()
   (let ((*checks* 0))
     (test-bitmatrix-diagonal-peeling)
     (test-claimore-end-to-end nil)
     (test-claimore-end-to-end t)
     (test-claimore-adversarial-regressions)
-    (report "Clamsara Claimore v2 (exact bitmatrices, 64-bit RC, Fine, MGC+OVC)")))
+    (test-claimore-generational-mature-and-barriers)
+    (report "Clamsara Claimore v2 (3-level hierarchy, Mature/Fine, Barriers, MGC+OVC)")))

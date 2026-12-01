@@ -7,7 +7,8 @@
    #:epoch-quiescence-error #:epoch-error-domain #:epoch-error-target
    #:satb-buffer #:make-satb-buffer #:satb-buffer-count #:satb-buffer-capacity
    #:satb-buffer-empty-p #:satb-record #:flush-satb-buffer
-   #:barrier-tier #:barrier-fast-spec #:read-barrier #:barrier-read #:healing-read-barrier
+   #:barrier-tier #:barrier-fast-spec #:read-barrier #:barrier-read
+   #:healing-read-barrier #:healing-barrier-space
    #:model-memory-space #:barrier-cas-reference
    #:mutator-context #:make-mutator-context #:mutator-tlab-cursor #:mutator-tlab-limit
    #:mutator-tlab-chunk-bytes #:mutator-tlab-allocator #:mutator-barrier-buffer

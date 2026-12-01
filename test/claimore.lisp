@@ -323,8 +323,9 @@ demotion, Mature MGC superblock peeling, Mature OVC compaction, and Claimore rea
          (n1 (claimore-register-nursery clm (make-claimore-nursery :t1 :max-nursery-blocks 4)))
          (roots (make-vector-roots domain (make-array 8 :initial-element +raw-nil+))))
     (declare (ignore _))
-    (check (eq (barrier-tier barrier) :inline-fast-path))
-    (check (eq (barrier-tier rbarrier) :read-healing))
+    (check (eq (barrier-tier barrier) :inline))
+    (check (eq (barrier-tier rbarrier) :inline))
+    (check (eq (barrier-allocator rbarrier) space))
 
     ;; 1. Generational Nursery -> Mature promotion after tenuring-threshold=2 OVC survivals!
     (let ((o1 (claimore-alloc-node clm n1 (vector +raw-nil+) (vector #xaa01))))
@@ -408,6 +409,154 @@ demotion, Mature MGC superblock peeling, Mature OVC compaction, and Claimore rea
         (check (= (raw-payload-word model healed 0) #x9ea1cafe))
         (check (plusp (claimore-read-barrier-heals rbarrier)))))))
 
+(defun test-claimore-v2-recycling-geometry-and-vm ()
+  "Verify Claimore v2 real-workload fixes:
+  1. Immix-style line-hole bump recycling (zero OVC fallback when isolated nursery lines peel).
+  2. Multi-line spanning objects survive line-hole recycling without tail corruption.
+  3. Pooled nursery bitmatrices (NIL on mature/free/large blocks, bounded <=2% matrix geometry).
+  4. sb-points-to sticky-edge refresh when an inter-MB edge inside a superblock is overwritten.
+  5. Escaped nursery block automatic O(1) promotion in :AUTO nursery MGC.
+  6. Real VM-capability zero-copy mature block relocation via REMAP-PAGES + SHOOTDOWN-TLB."
+  ;; 1 & 2: Line-hole recycling + spanning multi-line object survival with ZERO OVC fallbacks!
+  (let* ((domain (make-scoped-protection-domain))
+         (bsize 4096) (bcount 8) (total (* bsize bcount)) ; 256 lines * 16 B/line
+         (mem (make-flat-memory-space total :base 0))
+         (model (make-raw-word-model domain mem 0 total))
+         (space (make-claimore-space model 0 total :block-size bsize :grain 16 :blocks-per-mb 8))
+         (barrier (make-claimore-barrier space))
+         (_ (bind-write-barrier model barrier))
+         (clm (make-claimore-collector space barrier))
+         (n1 (claimore-register-nursery clm (make-claimore-nursery :t1 :max-nursery-blocks 1)))
+         (roots (make-vector-roots domain (make-array 4 :initial-element +raw-nil+))))
+    (declare (ignore _))
+    ;; Allocate a 128-byte spanning object (spans 8 lines!) kept alive in roots[0],
+    ;; then fill the rest of the single nursery block with unreachable garbage!
+    (let* ((span-addr (claimore-reserve clm n1 128))
+           (span-obj (format-raw-object model span-addr 1 14 128)))
+      (setf (mem-u64 mem (+ span-addr 16)) #x1122334455667788
+            (mem-u64 mem (+ span-addr 120)) #xfeedfacecafebeef
+            (aref (root-values roots) 0) span-obj)
+      (loop
+        (multiple-value-bind (a ok) (claimore-reserve clm n1 32)
+          (unless ok (return))
+          (format-raw-object model a 1 2 32)))
+      ;; Run :AUTO nursery collect -> MGC must peel dead lines and recycle holes WITHOUT OVC!
+      (let ((ovc-before (claimore-ovc-pauses clm)))
+        (claimore-collect-nursery clm n1 roots :mode :auto)
+        (check (= (claimore-ovc-pauses clm) ovc-before))
+        (check (plusp (claimore-lines-recycled clm))))
+      ;; Re-fill the recycled holes in the SAME block -> must succeed AND NEVER clobber span-obj's tail!
+      (let ((recycled-allocs 0))
+        (dotimes (k 80)
+          (multiple-value-bind (a ok) (claimore-reserve clm n1 32)
+            (when ok
+              (incf recycled-allocs)
+              (format-raw-object model a 1 2 32)
+              (setf (mem-u64 mem (+ a 16)) #xdeadbeefdeadbeef))))
+        (check (>= recycled-allocs 80))
+        ;; Verify spanning object head AND tail words are 100% intact!
+        (check (= (mem-u64 mem (+ span-addr 16)) #x1122334455667788))
+        (check (= (mem-u64 mem (+ span-addr 120)) #xfeedfacecafebeef))
+        (check (zerop (claimore-verify-invariants clm :check-exact-rc t))))))
+
+  ;; 3 & 4: Pooled matrix geometry + sb-points-to sticky-edge refresh!
+  (let* ((domain (make-scoped-protection-domain))
+         (bsize 4096) (bcount 16) (total (* bsize bcount)) ; 4 blocks/MB * 2 MBs/SB = 2 SBs
+         (mem (make-flat-memory-space total :base 0))
+         (model (make-raw-word-model domain mem 0 total))
+         (space (make-claimore-space model 0 total :block-size bsize :grain 16
+                                     :blocks-per-mb 4 :mbs-per-sb 2 :nursery-matrix-pool 4))
+         (barrier (make-claimore-barrier space))
+         (_ (bind-write-barrier model barrier))
+         (clm (make-claimore-collector space barrier))
+         (n1 (claimore-register-nursery clm (make-claimore-nursery :t1 :max-nursery-blocks 4)))
+         (roots (make-vector-roots domain (make-array 4 :initial-element +raw-nil+))))
+    (declare (ignore _))
+    ;; Matrix budget stays bounded by pool (4 nursery + 4 MB + 2 SB = 10 matrices * 8192 = 81920 B),
+    ;; NOT 16 per-block matrices + MB + SB!
+    (check (= (claimore-space-matrix-bytes space) (* (+ 4 4 2) 8192)))
+    ;; Allocate a mature object in MB 0 (block 0) and a mature object in MB 1 (block 4), same SB 0!
+    (let* ((a0 (claimore-reserve clm nil 4096))
+           (o0 (format-raw-object model a0 1 1 4096))
+           (mb1-obj nil))
+      (setf (aref (root-values roots) 0) o0)
+      (check (null (block-points-to (claimore-block-of space a0))))
+      (dotimes (i 5)
+        (let* ((a (claimore-reserve clm nil 4096))
+               (o (format-raw-object model a 1 1 4096)))
+          (when (= (block-mb-index (claimore-block-of space a)) 1)
+            (setf mb1-obj o))))
+      (check (not (null mb1-obj)))
+      ;; Create MB0 -> MB1 edge inside SB0, verify sb-points-to bit (0,1) is set!
+      (mutator-store-reference model (+ (reference-address model o0) 8) mb1-obj)
+      (let ((sb0 (svref (claimore-space-superblocks space) 0)))
+        (check (bm-edge-p (sb-points-to sb0) 0 1))
+        ;; Delete MB0 -> MB1 edge!
+        (mutator-store-reference model (+ (reference-address model o0) 8) +raw-nil+)
+        ;; Mature MGC MUST refresh MB0's sb-points-to row and peel MB1!
+        (acquire-protection domain clm)
+        (unwind-protect
+             (multiple-value-bind (pmbs pblks) (claimore-collect-mature clm roots)
+               (declare (ignore pblks))
+               (check (plusp pmbs))
+               (check (not (bm-edge-p (sb-points-to sb0) 0 1))))
+          (release-protection domain clm))
+        (check (zerop (claimore-verify-invariants clm :check-exact-rc t)))))
+
+    ;; 5: Escaped nursery block automatic O(1) promotion in :AUTO nursery MGC!
+    (let* ((m-holder (aref (root-values roots) 0))
+           (n-obj (claimore-alloc-node clm n1 (vector +raw-nil+) (vector #x9988)))
+           (n-blk (claimore-block-of space (reference-address model n-obj))))
+      (check (eq (block-role n-blk) :nursery))
+      (check (= (nursery-owned-count n1) 1))
+      ;; Store nursery object into mature holder -> marks n-blk escaped!
+      (mutator-store-reference model (+ (reference-address model m-holder) 8) n-obj)
+      (check (block-escaped-p n-blk))
+      ;; :AUTO nursery collect MUST O(1)-promote escaped n-blk to :MATURE and release its matrix!
+      (claimore-collect-nursery clm n1 roots :mode :auto)
+      (check (eq (block-role n-blk) :mature))
+      (check (null (block-points-to n-blk)))
+      (check (zerop (nursery-owned-count n1)))
+      (check (plusp (claimore-promoted-objects clm)))
+      (check (zerop (claimore-verify-invariants clm :check-exact-rc t)))))
+
+  ;; 6: Real VM-capability zero-copy mature block relocation (REMAP-PAGES + SHOOTDOWN-TLB)!
+  (let* ((domain (make-scoped-protection-domain))
+         (high-base #x0001000000000000)
+         (bsize 4096) (bcount 8) (total (* bsize bcount))
+         (mem (make-simulated-memory-space :page-size 4096))
+         (_ (progn (reserve-va-range mem high-base total)
+                   (commit-pages mem high-base total :protection :rw)))
+         (model (make-raw-word-model domain mem high-base (+ high-base total)))
+         (space (make-claimore-space model high-base (+ high-base total) :block-size bsize :grain 16 :blocks-per-mb 8))
+         (barrier (make-claimore-barrier space))
+         (_2 (bind-write-barrier model barrier))
+         (clm (make-claimore-collector space barrier)))
+    (declare (ignore _ _2))
+    (let* ((a (claimore-reserve clm nil 64))
+           (src-blk (claimore-block-of space a))
+           (dst-blk (svref (claimore-space-blocks space) 5))
+           (tlb-before (tlb-epoch mem)))
+      (format-raw-object model a 1 4 64)
+      (setf (mem-u64 mem (+ a 16)) #x1337c0debeefcafe
+            (mem-u64 mem (+ a 24)) #x42424242abcdef01)
+      (check (eq (block-role src-blk) :mature))
+      (check (eq (block-role dst-blk) :free))
+      (acquire-protection domain clm)
+      (unwind-protect
+           (claimore-remap-mature-block clm src-blk dst-blk)
+        (release-protection domain clm))
+      (let* ((new-addr (+ (block-base dst-blk) (- a (block-base src-blk))))
+             (new-obj (reference-at model new-addr)))
+        (check (eq (block-role src-blk) :free))
+        (check (eq (block-role dst-blk) :mature))
+        (check (> (tlb-epoch mem) tlb-before))
+        (check (claimore-block-start-p space new-addr))
+        (check (= (mem-u64 mem (+ new-addr 16)) #x1337c0debeefcafe))
+        (check (= (mem-u64 mem (+ new-addr 24)) #x42424242abcdef01))
+        (check (= (raw-payload-word model new-obj 0) #x1337c0debeefcafe))
+        (check (zerop (claimore-verify-invariants clm :check-exact-rc t)))))))
+
 (defun run ()
   (let ((*checks* 0))
     (test-bitmatrix-diagonal-peeling)
@@ -415,4 +564,5 @@ demotion, Mature MGC superblock peeling, Mature OVC compaction, and Claimore rea
     (test-claimore-end-to-end t)
     (test-claimore-adversarial-regressions)
     (test-claimore-generational-mature-and-barriers)
-    (report "Clamsara Claimore v2 (3-level hierarchy, Mature/Fine, Barriers, MGC+OVC)")))
+    (test-claimore-v2-recycling-geometry-and-vm)
+    (report "Clamsara Claimore v2 (3-level hierarchy, Mature/Fine, Barriers, MGC+OVC, Recycling, VM)")))

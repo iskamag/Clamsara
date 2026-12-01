@@ -16,7 +16,8 @@
    #:retire-tlab #:refill-tlab #:allocate-via-tlab #:distinct-major-collection-p
    #:epoch-domain #:scoped-protection-domain #:make-scoped-protection-domain
    #:domain-active-stop-count #:domain-active-stops
-   #:acquire-scoped-protection #:release-scoped-protection #:require-scoped-protection
+   #:acquire-scoped-protection #:%acquire-scoped-protection #:%acquire-scoped-protection-4
+   #:release-scoped-protection #:require-scoped-protection
    #:entity-stopped-p #:require-entity-access
    #:domain-continue-service-admitted-p #:require-continue-service
    #:current-epoch #:enter-epoch #:leave-epoch #:actor-epoch
@@ -448,11 +449,14 @@ Returns (VALUES start T) on fast-path hit, or (VALUES NIL NIL) on TLAB miss."
                (return-from scopes-conflict-p t)))))))
     (t t)))
 
+(defgeneric %acquire-scoped-protection-4 (domain owner scope continue-set))
 (defgeneric acquire-scoped-protection (domain owner scope &key continue-set))
 (defgeneric release-scoped-protection (domain owner))
 
-(defmethod acquire-scoped-protection ((domain scoped-protection-domain) owner scope
-                                      &key continue-set)
+(defun %acquire-scoped-protection (domain owner scope)
+  (%acquire-scoped-protection-4 domain owner scope nil))
+
+(defmethod %acquire-scoped-protection-4 ((domain scoped-protection-domain) owner scope continue-set)
   (unless owner
     (error 'protection-contract-error :domain domain :message "Protection owner must be non-NIL"))
   (unless (or (eq scope :all)
@@ -484,6 +488,10 @@ Returns (VALUES start T) on fast-path hit, or (VALUES NIL NIL) on TLAB miss."
     (when (eq scope :all)
       (setf (domain-owner domain) owner))
     owner))
+
+(defmethod acquire-scoped-protection ((domain scoped-protection-domain) owner scope
+                                      &key continue-set)
+  (%acquire-scoped-protection-4 domain owner scope continue-set))
 
 (defun require-scoped-protection (domain owner)
   "Verify OWNER currently holds an active full or scoped stop on DOMAIN."
@@ -543,7 +551,7 @@ Returns (VALUES start T) on fast-path hit, or (VALUES NIL NIL) on TLAB miss."
     :released))
 
 (defmethod acquire-protection ((domain scoped-protection-domain) owner)
-  (acquire-scoped-protection domain owner :all))
+  (%acquire-scoped-protection-4 domain owner :all nil))
 (defmethod release-protection ((domain scoped-protection-domain) owner)
   (release-scoped-protection domain owner))
 (defmethod abandon-protection ((domain scoped-protection-domain) (owner collector))

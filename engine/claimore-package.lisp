@@ -1,7 +1,7 @@
 (defpackage #:clamsara.claimore
   (:use #:cl #:clamsara #:clamsara.memory-protocol #:clamsara.concurrency)
   (:export
-   ;; 256x256 exact bitmatrix + diagonal-as-storage descending peel (bitmatrices/c/peel.h)
+   ;; 256x256 exact points-to bitmatrix + diagonal-as-storage queries (bitmatrices/c/peel.h)
    #:bitmatrix-256 #:make-bitmatrix-256 #:bm-clear #:bm-clear-row
    #:bm-set-edge #:bm-edge-p #:bm-diagonal-bit #:bm-set-diagonal-bit
    #:bm-peel-live-set #:bm-reach-live-set #:bm-column-nonempty-p
@@ -17,18 +17,23 @@
    #:claimore-space-block-size #:claimore-space-block-shift #:claimore-space-grain
    #:claimore-space-blocks #:claimore-space-block-count #:claimore-space-free-count
    #:claimore-space-metablocks #:claimore-space-superblocks #:claimore-space-large-threshold
+   #:claimore-space-matrix-bytes
    #:claimore-block-of #:claimore-block-start-p
    ;; Thread-owned nurseries (NO CPU superblock ownership)
    #:claimore-nursery #:make-claimore-nursery #:nursery-id
+   #:nursery-owned-count
    #:nursery-mgc-collections #:nursery-ovc-collections #:nursery-peeled-objects
-   ;; Write & Read Barriers (3-level bitmatrices, 64-bit RC, Fine demotion, healing read barrier)
+   ;; Write & Read Barriers (points-to only, 64-bit RC, Fine demotion, healing read barrier)
    #:claimore-barrier #:make-claimore-barrier
    #:claimore-read-barrier #:make-claimore-read-barrier #:claimore-read-barrier-heals
-   ;; Claimore v2 Generational Collector (Nursery MGC/OVC + Promotion + Mature MGC/OVC/Fine + Full GC)
+   ;; Claimore v2 Generational Collector (Nursery MGC/line-recycling/OVC + Promotion + Mature MGC/OVC/Fine)
    #:claimore-collector #:make-claimore-collector #:claimore-space-of #:claimore-barrier-of
-   #:claimore-register-nursery #:claimore-nurseries #:claimore-reserve
-   #:claimore-collect-nursery #:claimore-collect-mature #:claimore-promote-block
+   #:claimore-register-nursery #:claimore-nurseries
+   #:claimore-reserve #:%claimore-reserve
+   #:claimore-collect-nursery #:%claimore-collect-nursery
+   #:claimore-collect-mature #:claimore-promote-block
+   #:claimore-remap-mature-block
    #:claimore-mgc-pauses #:claimore-ovc-pauses #:claimore-mature-pauses #:claimore-full-collections
-   #:claimore-blocks-peeled #:claimore-mbs-peeled #:claimore-promoted-objects
+   #:claimore-blocks-peeled #:claimore-mbs-peeled #:claimore-lines-recycled #:claimore-promoted-objects
    #:claimore-fine-skips #:claimore-fine-demotions #:claimore-verify-invariants))
 (in-package #:clamsara.claimore)

@@ -193,17 +193,28 @@ to its live root-stack slot so moving GCs update it transparently with 0 B host 
        (values nil nil))
       ((typep family 'claimore-collector)
        (let ((target-nursery (if shared nil nursery)))
+         ;; Step 1: Independent nursery MGC / line-hole recycling / escaped promotion / OVC.
          (when (and target-nursery (<= bytes (claimore-space-large-threshold (claimore-space-of family))))
            (claimore-collect-nursery family target-nursery (guest-actor-root-source client) :mode :auto)
            (multiple-value-bind (addr ok) (claimore-reserve family target-nursery bytes)
              (when ok (return-from runtime-refill-collect (values addr t)))))
+         ;; Step 2: Hierarchical 3-level Mature MGC (reclaims whole dead mature blocks/metablocks
+         ;; in microseconds before escalating to global collect or STW full compaction).
+         (acquire-protection domain family)
+         (unwind-protect
+              (claimore-collect-mature family domain)
+           (unless (eq (collector-phase family) :failed)
+             (release-protection domain family)))
+         (multiple-value-bind (addr ok) (claimore-reserve family target-nursery bytes)
+           (when ok (return-from runtime-refill-collect (values addr t))))
+         ;; Step 3: Global MGC, then Full STW mark + compact + rebuild.
          (dolist (major '(nil t))
            (acquire-protection domain family)
            (unwind-protect
                 (if major (collect-major family domain) (collect family domain))
              (unless (eq (collector-phase family) :failed)
                (release-protection domain family)))
-           (multiple-value-bind (addr ok) (claimore-reserve family target-nursery bytes :allow-grow t)
+           (multiple-value-bind (addr ok) (claimore-reserve family target-nursery bytes :allow-grow major)
              (when ok (return-from runtime-refill-collect (values addr t)))))
          (values nil nil)))
       (t

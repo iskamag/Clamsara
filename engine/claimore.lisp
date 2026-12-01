@@ -1,22 +1,24 @@
 (in-package #:clamsara.claimore)
 
 ;;; ---------------------------------------------------------------------------
-;;; Claimore v2 Generational Collector (paper-v16 + ~/src/vibe/bitmatrices)
-;;;   - True zero-scan single-digit-microsecond MGC: barrier-maintained exact
-;;;     256x256 conservative bitmatrices with diagonal-as-storage masking
-;;;     (bitmatrices/c/peel.h), O(1) whole-block & O(dead-lines) line release
-;;;   - Real 2-generation, 3-level hierarchy:
-;;;       Nursery (thread-owned blocks) -> Promotion (age/escape) ->
-;;;       Mature (Blocks -> Metablocks -> Superblocks + 64-bit external RC)
-;;;   - Versioned Fine certificates (seal-generation, dirty-generation) with
-;;;     immediate write-barrier demotion (Fine -> Mature)
-;;;   - Proper Write Barrier (3-level bitmatrices, 64-bit RC, Fine demotion,
-;;;     mature->nursery escape tracking) & Read Barrier (forwarding healing)
-;;;   - Two-tier collection: MGC descending peeling + OVC compaction/promotion
-;;;   - Zero dynamic allocation on write/read barriers & GC pauses; Snowgrave-closable
+;;; Claimore v2 Generational Collector (points-to only, <=2% matrix geometry)
+;;;   - Points-to ONLY exact 256x256 bitmatrices (no pointed-by matrices):
+;;;       * Pooled nursery block-points-to (leased ONLY by active :NURSERY blocks;
+;;;         0 bytes of per-block bitmatrix on :MATURE / :FREE / :LARGE blocks!)
+;;;       * 1 mb-points-to per Metablock (blocks -> blocks)
+;;;       * 1 sb-points-to per Superblock (metablocks -> metablocks)
+;;;       * Exact 64-bit off-heap external-rc on blocks (cross-MB) & superblocks (cross-SB)
+;;;   - True zero-scan single-digit-us MGC + Immix-style line-hole bump recycling
+;;;     with spanning-line component protection (real space reuse without OVC fallback!)
+;;;   - Automatic O(1) escaped nursery block promotion + aged OVC promotion -> :MATURE
+;;;   - Real Mature Generation: 3-level peeling, Fine certification & immediate write
+;;;     demotion, Mature OVC compaction skipping clean Fine blocks, VM VA-remap compaction
+;;;   - Proper Write Barrier (:inline) & Read Barrier (:inline healing + bitmatrix/RC)
+;;;   - Fixed-arity positional hot-path cores for Snowgrave BIND-ENTRY zero-selector closure
+;;;   - Zero dynamic allocation on barriers & GC pauses
 ;;; ---------------------------------------------------------------------------
 
-;;; 1. Exact 256x256 Bitmatrix & Descending Peel Kernel (bitmatrices/c/peel.h)
+;;; 1. Exact 256x256 Points-To Bitmatrix & Queries (bitmatrices/c/peel.h + delta_peel.c)
 (defconstant +u64-all-ones+ #xffffffffffffffff)
 
 (defclass bitmatrix-256 ()
@@ -73,7 +75,7 @@
         (aref dst 3) (aref src 3))
   dst)
 
-(defun bm-clear-row (bm row &key preserve-diagonal)
+(defun %bm-clear-row (bm row preserve-diagonal)
   (declare (optimize (speed 3) (safety 1)) (type (integer 0 255) row))
   (let* ((w (bm-words bm))
          (base (ash row 2))
@@ -94,13 +96,16 @@
       (setf (aref w (+ base diag-word)) saved)))
   bm)
 
+(defun bm-clear-row (bm row &key preserve-diagonal)
+  (%bm-clear-row bm row preserve-diagonal))
+
 (defun bm-clear-edges-preserving-diagonal (bm)
   (declare (optimize (speed 3) (safety 1)))
   (dotimes (row 256 bm)
-    (bm-clear-row bm row :preserve-diagonal t)))
+    (%bm-clear-row bm row t)))
 
 (defun bm-set-edge (bm src dst)
-  "Record directed edge SRC -> DST (0..255). Never clobbers diagonal bit when SRC = DST."
+  "Record directed points-to edge SRC -> DST (0..255). Never clobbers diagonal bit when SRC = DST."
   (declare (optimize (speed 3) (safety 1)) (type (integer 0 255) src dst))
   (unless (= src dst)
     (let* ((w (bm-words bm))
@@ -146,9 +151,9 @@
               (logior (aref w word-idx) mask))))
   bit)
 
-(defun bm-column-nonempty-p (bm dst &key exclude-words (exclude -1) (limit 256) active-words)
-  "Return T iff any row SRC < LIMIT (present in ACTIVE-WORDS if supplied, and not excluded
-by EXCLUDE or EXCLUDE-WORDS) has an edge to DST."
+(defun %bm-column-nonempty-p (bm dst exclude-words exclude limit active-words)
+  "Positional fixed-arity core: return T iff any active row SRC < LIMIT (not excluded by
+EXCLUDE or EXCLUDE-WORDS) has a points-to edge SRC -> DST."
   (declare (optimize (speed 3) (safety 1))
            (type (integer 0 255) dst)
            (type fixnum exclude)
@@ -180,7 +185,7 @@ by EXCLUDE or EXCLUDE-WORDS) has an edge to DST."
                       (setf lo (logand lo (1- lo)))
                       (when (and (< row limit) (/= row dst) (/= row exclude)
                                  (plusp (logand (aref w (+ (ash row 2) dw)) dmask)))
-                        (return-from bm-column-nonempty-p t))))
+                        (return-from %bm-column-nonempty-p t))))
                   (loop while (plusp hi) do
                     (let* ((lsb (logand hi (- hi)))
                            (row (+ wbase 32 (1- (integer-length lsb)))))
@@ -188,7 +193,7 @@ by EXCLUDE or EXCLUDE-WORDS) has an edge to DST."
                       (setf hi (logand hi (1- hi)))
                       (when (and (< row limit) (/= row dst) (/= row exclude)
                                  (plusp (logand (aref w (+ (ash row 2) dw)) dmask)))
-                        (return-from bm-column-nonempty-p t)))))))))
+                        (return-from %bm-column-nonempty-p t)))))))))
         (dotimes (row limit nil)
           (unless (or (= row dst)
                       (= row exclude)
@@ -199,10 +204,11 @@ by EXCLUDE or EXCLUDE-WORDS) has an edge to DST."
             (when (plusp (logand (aref w (+ (ash row 2) dw)) dmask))
               (return t)))))))
 
-(defun bm-peel-live-set (bm initial-words root-words out-words scratch-words &key (max-passes 256))
-  "Exact descending fixed-point peel from INITIAL-WORDS | ROOT-WORDS matching bitmatrices/c/peel.h.
-Masks each row's own identity diagonal bit so diagonal-as-storage metadata and self-loops never
-sustain liveness. Zero-consing 64-bit unboxed loop; returns (VALUES OUT-WORDS PASSES)."
+(defun bm-column-nonempty-p (bm dst &key exclude-words (exclude -1) (limit 256) active-words)
+  (%bm-column-nonempty-p bm dst exclude-words exclude limit active-words))
+
+(defun %bm-peel-live-set (bm initial-words root-words out-words scratch-words max-passes)
+  "Positional fixed-arity descending peel from INITIAL-WORDS | ROOT-WORDS (bitmatrices/c/peel.h)."
   (declare (optimize (speed 3) (safety 1))
            (type (simple-array (unsigned-byte 64) (4)) initial-words root-words out-words scratch-words)
            (type fixnum max-passes))
@@ -289,10 +295,11 @@ sustain liveness. Zero-consing 64-bit unboxed loop; returns (VALUES OUT-WORDS PA
           (when (zerop changed)
             (return (values out-words (1+ pass)))))))))
 
+(defun bm-peel-live-set (bm initial-words root-words out-words scratch-words &key (max-passes 256))
+  (%bm-peel-live-set bm initial-words root-words out-words scratch-words max-passes))
+
 (defun bm-reach-live-set (bm initial-words root-words out-words scratch-words)
-  "Exact ascending rooted frontier closure (paper-v16:444-447 / bitmatrices delta_peel.c):
-visits each reachable row AT MOST ONCE, intersects with INITIAL-WORDS, masks diagonal bits,
-and reclaims unreachable cycles too. Zero-consing 64-bit unboxed loop; returns (VALUES OUT PASSES)."
+  "Exact ascending rooted frontier closure over points-to bitmatrix BM (visits each live row once)."
   (declare (optimize (speed 3) (safety 1))
            (type (simple-array (unsigned-byte 64) (4)) initial-words root-words out-words scratch-words))
   (let ((words (bm-words bm)))
@@ -359,7 +366,7 @@ and reclaims unreachable cycles too. Zero-consing 64-bit unboxed loop; returns (
                   (aref scratch-words 3) nf3))))
       finally (return (values out-words 256)))))
 
-;;; 2. 3-Level Hierarchical Claimore v2 Space (Blocks -> Metablocks -> Superblocks)
+;;; 2. 3-Level Hierarchical Claimore v2 Space (<=2% Matrix Geometry + Line-Hole Recycling!)
 (defclass claimore-block ()
   ((index :type (and fixnum (integer 0 *)) :initarg :index :reader block-index)
    (mb-index :type (and fixnum (integer 0 *)) :initarg :mb-index :reader block-mb-index)
@@ -367,10 +374,14 @@ and reclaims unreachable cycles too. Zero-consing 64-bit unboxed loop; returns (
    (local-index :type (and fixnum (integer 0 *)) :initarg :local-index :reader block-local-index)
    (base :type (unsigned-byte 64) :initarg :base :reader block-base)
    (limit :type (integer 0 #x10000000000000000) :initarg :limit :reader block-limit)
+   ;; Immix-style bump cursor & current contiguous free-line hole limit!
    (cursor :type (integer 0 #x10000000000000000) :initarg :cursor :accessor block-cursor)
+   (hole-limit :type (integer 0 #x10000000000000000) :initarg :hole-limit :accessor block-hole-limit)
+   (recyclable-lines :type (and fixnum (integer 0 256)) :initform 0 :accessor block-recyclable-lines)
    (role :type (member :free :nursery :mature :large-start :large-cont)
          :initform :free :accessor block-role)
    (owner-nursery :type t :initform nil :accessor block-owner-nursery)
+   (nursery-slot :type fixnum :initform -1 :accessor block-nursery-slot)
    (age :type (and fixnum (integer 0 *)) :initform 0 :accessor block-age)
    (escaped-p :type boolean :initform nil :accessor block-escaped-p)
    (large-span :type (and fixnum (integer 0 *)) :initform 0 :accessor block-large-span)
@@ -382,19 +393,21 @@ and reclaims unreachable cycles too. Zero-consing 64-bit unboxed loop; returns (
    ;; Versioned Fine certificate (valid iff (and (plusp seal) (= seal dirty)))
    (seal-generation :type (unsigned-byte 64) :initform 0 :accessor block-seal-generation)
    (dirty-generation :type (unsigned-byte 64) :initform 0 :accessor block-dirty-generation)
-   ;; True iff an existing non-NIL pointer in this block was overwritten (needs refresh on global MGC)
    (deletion-dirty-p :type boolean :initform nil :accessor block-deletion-dirty-p)
-   ;; Fast O(1) intra-block line occupancy & counts for zero-scan MGC line sweeping!
+   ;; Per-line occupancy (start OR spanning tail!), start counts, and spanning-tail counts!
    (occupied-lines :type (simple-array (unsigned-byte 64) (4)) :initarg :occupied-lines
                    :reader block-occupied-lines)
    (line-live-counts :type (simple-array (unsigned-byte 16) (256)) :initarg :line-live-counts
                      :reader block-line-live-counts)
+   (line-span-counts :type (simple-array (unsigned-byte 16) (256)) :initarg :line-span-counts
+                     :reader block-line-span-counts)
    (spanning-count :type (and fixnum (integer 0 *)) :initform 0 :accessor block-spanning-count)
    (allocated-objects :type (and fixnum (integer 0 *)) :initform 0 :accessor block-allocated-objects)
    (in-cset :type boolean :initform nil :accessor block-in-cset-p)
    (ovc-target :type boolean :initform nil :accessor block-ovc-target-p)
    (starts :type simple-bit-vector :initarg :starts :reader block-starts)
-   (points-to :type bitmatrix-256 :initarg :points-to :reader block-points-to)))
+   ;; POOLED 8 KiB points-to matrix: non-NIL ONLY while role == :NURSERY (NIL on :MATURE/:FREE/:LARGE!)
+   (points-to :type (or null bitmatrix-256) :initform nil :accessor block-points-to)))
 
 (defun block-fine-valid-p (block)
   (let ((seal (block-seal-generation block)))
@@ -410,6 +423,7 @@ and reclaims unreachable cycles too. Zero-consing 64-bit unboxed loop; returns (
    (local-index :type (and fixnum (integer 0 *)) :initarg :local-index :reader mb-local-index)
    (block-start :type (and fixnum (integer 0 *)) :initarg :block-start :reader mb-block-start)
    (block-count :type (and fixnum (integer 1 256)) :initarg :block-count :reader mb-block-count)
+   (sb-dirty-p :type boolean :initform nil :accessor mb-sb-dirty-p)
    (occupied-blocks :type (simple-array (unsigned-byte 64) (4)) :initarg :occupied-blocks
                     :reader mb-occupied-blocks)
    (points-to :type bitmatrix-256 :initarg :points-to :reader mb-points-to)))
@@ -418,7 +432,6 @@ and reclaims unreachable cycles too. Zero-consing 64-bit unboxed loop; returns (
   ((index :type (and fixnum (integer 0 *)) :initarg :index :reader sb-index)
    (mb-start :type (and fixnum (integer 0 *)) :initarg :mb-start :reader sb-mb-start)
    (mb-count :type (and fixnum (integer 1 256)) :initarg :mb-count :reader sb-mb-count)
-   ;; Exact 64-bit off-heap incoming external RC from OTHER superblocks!
    (external-rc :type (unsigned-byte 64) :initform 0 :accessor sb-external-rc)
    (occupied-mbs :type (simple-array (unsigned-byte 64) (4)) :initarg :occupied-mbs
                  :reader sb-occupied-mbs)
@@ -433,7 +446,10 @@ and reclaims unreachable cycles too. Zero-consing 64-bit unboxed loop; returns (
    (grain-mask :type (and fixnum (integer 7 *)) :initarg :grain-mask :reader claimore-space-grain-mask)
    (line-size :type (and fixnum (integer 8 *)) :initarg :line-size :reader claimore-space-line-size)
    (line-shift :type (and fixnum (integer 0 *)) :initarg :line-shift :reader claimore-space-line-shift)
-   (grains-per-line :type (and fixnum (integer 1 *)) :initarg :grains-per-line :reader claimore-space-grains-per-line)
+   (lines-per-block :type (and fixnum (integer 1 256)) :initarg :lines-per-block
+                    :reader claimore-space-lines-per-block)
+   (grains-per-line :type (and fixnum (integer 1 *)) :initarg :grains-per-line
+                    :reader claimore-space-grains-per-line)
    (blocks-per-mb :type (and fixnum (integer 1 256)) :initarg :blocks-per-mb :reader claimore-space-blocks-per-mb)
    (mb-shift :type (and fixnum (integer 0 8)) :initarg :mb-shift :reader claimore-space-mb-shift)
    (mbs-per-sb :type (and fixnum (integer 1 256)) :initarg :mbs-per-sb :reader claimore-space-mbs-per-sb)
@@ -441,15 +457,30 @@ and reclaims unreachable cycles too. Zero-consing 64-bit unboxed loop; returns (
    (blocks :type simple-vector :initarg :blocks :reader claimore-space-blocks)
    (block-count :type (and fixnum (integer 2 *)) :initarg :block-count :reader claimore-space-block-count)
    (free-count :type (and fixnum (integer 0 *)) :initarg :free-count :accessor claimore-space-free-count)
+   ;; O(1) preallocated free-block stack (no O(heap) linear scan on acquire!)
+   (free-stack :type (simple-array (unsigned-byte 32) (*)) :initarg :free-stack)
+   (free-sp :type fixnum :initarg :free-sp :accessor claimore-space-free-sp)
+   (in-free-stack :type simple-bit-vector :initarg :in-free-stack)
+   ;; Pooled nursery bitmatrix-256 bank (allocated once, leased ONLY by :NURSERY blocks!)
+   (bm-pool :type simple-vector :initarg :bm-pool :accessor claimore-space-bm-pool)
+   (bm-pool-sp :type fixnum :initarg :bm-pool-sp :accessor claimore-space-bm-pool-sp)
+   (bm-allocated-total :type fixnum :initarg :bm-allocated-total :accessor claimore-space-bm-total)
    (metablocks :type simple-vector :initarg :metablocks :reader claimore-space-metablocks)
    (superblocks :type simple-vector :initarg :superblocks :reader claimore-space-superblocks)
    (large-threshold :type (and fixnum (integer 1 *)) :initarg :large-threshold
                     :reader claimore-space-large-threshold)))
 
+(defun claimore-space-matrix-bytes (space)
+  "Return total bytes occupied by all 256x256 bitmatrices in SPACE (MB + SB + pooled nursery matrices)."
+  (* 8192 (+ (length (claimore-space-metablocks space))
+             (length (claimore-space-superblocks space))
+             (claimore-space-bm-total space))))
+
 (defun make-claimore-space (model base limit &key (block-size 4096)
                                                   (grain (max 16 (allocation-quantum model)))
                                                   (blocks-per-mb 16)
                                                   (mbs-per-sb 16)
+                                                  (nursery-matrix-pool 8)
                                                   large-threshold)
   (unless (and (power-of-two-p block-size)
                (>= block-size 256)
@@ -469,6 +500,7 @@ and reclaims unreachable cycles too. Zero-consing 64-bit unboxed loop; returns (
          (grains-per-block (ash block-size (- gshift)))
          (line-shift (max gshift (- bshift 8)))
          (line-size (ash 1 line-shift))
+         (lines-per-block (ash block-size (- line-shift)))
          (grains-per-line (ash line-size (- gshift)))
          (mb-shift (power-of-two-shift blocks-per-mb))
          (mb-count (ceiling bcount blocks-per-mb))
@@ -478,9 +510,15 @@ and reclaims unreachable cycles too. Zero-consing 64-bit unboxed loop; returns (
          (blocks (make-array bcount :initial-element nil))
          (mbs (make-array mb-count :initial-element nil))
          (sbs (make-array sb-count :initial-element nil))
+         (free-stack (make-array bcount :element-type '(unsigned-byte 32) :initial-element 0))
+         (in-free-stack (make-array bcount :element-type 'bit :initial-element 1))
+         (pool-cap (min bcount (max 4 nursery-matrix-pool)))
+         (bm-pool (make-array pool-cap :initial-element nil))
          (requests (make-quantized-requests grain grain total-bytes)))
     (unless (and (>= bcount 2) (<= grain lthresh block-size))
       (error 'clamsara-error :message "Claimore space requires >= 2 blocks and valid large threshold"))
+    (dotimes (p pool-cap)
+      (setf (svref bm-pool p) (make-bitmatrix-256)))
     (dotimes (s sb-count)
       (let* ((mstart (ash s sb-shift))
              (mcnt (min mbs-per-sb (- mb-count mstart))))
@@ -500,8 +538,11 @@ and reclaims unreachable cycles too. Zero-consing 64-bit unboxed loop; returns (
                              :block-start bstart :block-count cnt
                              :occupied-blocks (make-array 4 :element-type '(unsigned-byte 64) :initial-element 0)
                              :points-to (make-bitmatrix-256)))))
+    ;; Push indices in reverse order so block 0 pops first (deterministic lowest-address order!).
     (dotimes (i bcount)
+      (setf (aref free-stack i) (- bcount 1 i))
       (let* ((bbase (+ base (ash i bshift)))
+             (blimit (+ bbase block-size))
              (mi (ash i (- mb-shift)))
              (si (ash mi (- sb-shift))))
         (setf (svref blocks i)
@@ -511,12 +552,13 @@ and reclaims unreachable cycles too. Zero-consing 64-bit unboxed loop; returns (
                              :sb-index si
                              :local-index (logand i (1- blocks-per-mb))
                              :base bbase
-                             :limit (+ bbase block-size)
+                             :limit blimit
                              :cursor bbase
+                             :hole-limit blimit
                              :occupied-lines (make-array 4 :element-type '(unsigned-byte 64) :initial-element 0)
                              :line-live-counts (make-array 256 :element-type '(unsigned-byte 16) :initial-element 0)
-                             :starts (make-array grains-per-block :element-type 'bit :initial-element 0)
-                             :points-to (make-bitmatrix-256)))))
+                             :line-span-counts (make-array 256 :element-type '(unsigned-byte 16) :initial-element 0)
+                             :starts (make-array grains-per-block :element-type 'bit :initial-element 0)))))
     (admit-allocator
      (make-instance 'claimore-space
                     :model model
@@ -524,10 +566,13 @@ and reclaims unreachable cycles too. Zero-consing 64-bit unboxed loop; returns (
                     :requests requests
                     :block-size block-size :block-shift bshift :block-mask (1- block-size)
                     :grain grain :grain-shift gshift :grain-mask (1- grain)
-                    :line-size line-size :line-shift line-shift :grains-per-line grains-per-line
+                    :line-size line-size :line-shift line-shift
+                    :lines-per-block lines-per-block :grains-per-line grains-per-line
                     :blocks-per-mb blocks-per-mb :mb-shift mb-shift
                     :mbs-per-sb mbs-per-sb :sb-shift sb-shift
                     :blocks blocks :block-count bcount :free-count bcount
+                    :free-stack free-stack :free-sp bcount :in-free-stack in-free-stack
+                    :bm-pool bm-pool :bm-pool-sp pool-cap :bm-allocated-total pool-cap
                     :metablocks mbs :superblocks sbs
                     :large-threshold lthresh))))
 
@@ -537,6 +582,34 @@ and reclaims unreachable cycles too. Zero-consing 64-bit unboxed loop; returns (
 (defmethod reserve ((space claimore-space) bytes &optional owner)
   (declare (ignore bytes owner))
   (error 'clamsara-error :message "CLAIMORE-SPACE allocates via CLAIMORE-RESERVE"))
+
+(defun claimore-lease-nursery-bm (space)
+  "Lease a cleared 8 KiB BITMATRIX-256 from SPACE's preallocated nursery pool (O(1))."
+  (let ((sp (claimore-space-bm-pool-sp space)))
+    (declare (type fixnum sp))
+    (if (plusp sp)
+        (let* ((idx (1- sp))
+               (pool (claimore-space-bm-pool space))
+               (bm (svref pool idx)))
+          (setf (svref pool idx) nil
+                (claimore-space-bm-pool-sp space) idx)
+          (bm-clear bm))
+        (progn
+          (incf (claimore-space-bm-total space))
+          (make-bitmatrix-256)))))
+
+(defun claimore-return-nursery-bm (space block)
+  "Return BLOCK's pooled BITMATRIX-256 back to SPACE's nursery pool in O(1)."
+  (let ((bm (block-points-to block)))
+    (when bm
+      (setf (block-points-to block) nil)
+      (let ((sp (claimore-space-bm-pool-sp space))
+            (pool (claimore-space-bm-pool space)))
+        (declare (type fixnum sp) (type simple-vector pool))
+        (when (< sp (length pool))
+          (setf (svref pool sp) bm
+                (claimore-space-bm-pool-sp space) (1+ sp))))))
+  (values))
 
 (defun claimore-block-index-of (space address)
   (declare (type (unsigned-byte 64) address))
@@ -575,25 +648,40 @@ and reclaims unreachable cycles too. Zero-consing 64-bit unboxed loop; returns (
   (claimore-block-start-p space address))
 
 (defun claimore-set-start (space block address &optional (bytes 0))
+  "Mark object start at ADDRESS in BLOCK; also marks spanning continuation lines in
+OCCUPIED-LINES & LINE-SPAN-COUNTS and adds forward structural edges L0 -> L0+1..L1 in
+BLOCK-POINTS-TO so line-hole recycling can NEVER overwrite live multi-line object tails!"
   (let ((idx (claimore-start-index-in-block space block address))
         (starts (block-starts block)))
     (declare (type fixnum idx) (type simple-bit-vector starts))
     (when (zerop (sbit starts idx))
       (let* ((line (claimore-line-of space block address))
              (lcounts (block-line-live-counts block))
-             (prev (aref lcounts line)))
+             (scounts (block-line-span-counts block))
+             (olines (block-occupied-lines block))
+             (bm (block-points-to block))
+             (prev (+ (aref lcounts line) (aref scounts line))))
         (declare (type (integer 0 255) line)
-                 (type (simple-array (unsigned-byte 16) (256)) lcounts))
+                 (type (simple-array (unsigned-byte 16) (256)) lcounts scounts))
         (setf (sbit starts idx) 1
-              (aref lcounts line) (1+ prev))
+              (aref lcounts line) (1+ (aref lcounts line)))
         (incf (block-allocated-objects block))
         (adjust-allocated-count space 1)
         (when (zerop prev)
-          (bm4-set-bit (block-occupied-lines block) line)
-          (bm-set-diagonal-bit (block-points-to block) line 1))
-        (when (and (plusp bytes)
-                   (/= line (claimore-line-of space block (+ address (1- bytes)))))
-          (incf (block-spanning-count block))))))
+          (bm4-set-bit olines line)
+          (when bm (bm-set-diagonal-bit bm line 1)))
+        (when (plusp bytes)
+          (let ((end-line (claimore-line-of space block (+ address (1- bytes)))))
+            (declare (type (integer 0 255) end-line))
+            (when (> end-line line)
+              (incf (block-spanning-count block))
+              (loop for l of-type fixnum from (1+ line) to end-line do
+                (let ((lprev (+ (aref lcounts l) (aref scounts l))))
+                  (setf (aref scounts l) (1+ (aref scounts l)))
+                  (when (zerop lprev)
+                    (bm4-set-bit olines l)
+                    (when bm (bm-set-diagonal-bit bm l 1)))
+                  (when bm (bm-set-edge bm line l))))))))))
   address)
 
 (defun claimore-clear-start (space block address)
@@ -603,16 +691,18 @@ and reclaims unreachable cycles too. Zero-consing 64-bit unboxed loop; returns (
     (when (= 1 (sbit starts idx))
       (let* ((line (claimore-line-of space block address))
              (lcounts (block-line-live-counts block))
+             (scounts (block-line-span-counts block))
              (next (1- (aref lcounts line))))
         (declare (type (integer 0 255) line)
-                 (type (simple-array (unsigned-byte 16) (256)) lcounts))
+                 (type (simple-array (unsigned-byte 16) (256)) lcounts scounts))
         (setf (sbit starts idx) 0
               (aref lcounts line) next)
         (decf (block-allocated-objects block))
         (adjust-allocated-count space -1)
-        (when (zerop next)
+        (when (and (zerop next) (zerop (aref scounts line)))
           (bm4-clear-bit (block-occupied-lines block) line)
-          (bm-set-diagonal-bit (block-points-to block) line 0)))))
+          (let ((bm (block-points-to block)))
+            (when bm (bm-set-diagonal-bit bm line 0)))))))
   nil)
 
 (defun claimore-normalize-block (space block)
@@ -627,7 +717,6 @@ and reclaims unreachable cycles too. Zero-consing 64-bit unboxed loop; returns (
       block))
 
 (defun claimore-activate-block-hierarchy (space block)
-  "Mark BLOCK occupied in its metablock and superblock bitmatrices."
   (let* ((mb (svref (claimore-space-metablocks space) (block-mb-index block)))
          (sb (svref (claimore-space-superblocks space) (mb-sb-index mb)))
          (lidx (block-local-index block))
@@ -638,46 +727,82 @@ and reclaims unreachable cycles too. Zero-consing 64-bit unboxed loop; returns (
     (bm-set-diagonal-bit (sb-points-to sb) mlidx 1)))
 
 (defun claimore-deactivate-block-hierarchy (space block)
-  "Clear BLOCK from its metablock (and clear MB from its superblock if MB is now empty)."
   (let* ((mb (svref (claimore-space-metablocks space) (block-mb-index block)))
          (sb (svref (claimore-space-superblocks space) (mb-sb-index mb)))
          (lidx (block-local-index block))
          (mlidx (mb-local-index mb)))
     (bm4-clear-bit (mb-occupied-blocks mb) lidx)
-    (bm-clear-row (mb-points-to mb) lidx)
+    (%bm-clear-row (mb-points-to mb) lidx nil)
     (when (bm4-empty-p (mb-occupied-blocks mb))
       (bm4-clear-bit (sb-occupied-mbs sb) mlidx)
-      (bm-clear-row (sb-points-to sb) mlidx))))
+      (%bm-clear-row (sb-points-to sb) mlidx nil))))
+
+(defun claimore-push-free-index (space idx)
+  (declare (type fixnum idx))
+  (let ((in-stack (slot-value space 'in-free-stack)))
+    (declare (type simple-bit-vector in-stack))
+    (when (zerop (sbit in-stack idx))
+      (let ((sp (claimore-space-free-sp space))
+            (stack (slot-value space 'free-stack)))
+        (declare (type fixnum sp) (type (simple-array (unsigned-byte 32) (*)) stack))
+        (setf (sbit in-stack idx) 1
+              (aref stack sp) idx
+              (claimore-space-free-sp space) (1+ sp))))))
+
+(defun claimore-pop-free-block (space)
+  "O(1) amortized pop of a :FREE block from SPACE's preallocated FREE-STACK."
+  (let ((blocks (claimore-space-blocks space))
+        (stack (slot-value space 'free-stack))
+        (in-stack (slot-value space 'in-free-stack)))
+    (declare (type simple-vector blocks)
+             (type (simple-array (unsigned-byte 32) (*)) stack)
+             (type simple-bit-vector in-stack))
+    (loop
+      (let ((sp (claimore-space-free-sp space)))
+        (declare (type fixnum sp))
+        (when (zerop sp)
+          (return nil))
+        (let* ((next-sp (1- sp))
+               (idx (aref stack next-sp)))
+          (setf (claimore-space-free-sp space) next-sp
+                (sbit in-stack idx) 0)
+          (let ((b (svref blocks idx)))
+            (when (eq (block-role b) :free)
+              (return b))))))))
+
+(defun %claimore-acquire-free-block (space role owner-nursery age)
+  (let ((b (claimore-pop-free-block space)))
+    (when b
+      (setf (block-role b) role
+            (block-owner-nursery b) owner-nursery
+            (block-nursery-slot b) -1
+            (block-age b) age
+            (block-escaped-p b) nil
+            (block-cursor b) (block-base b)
+            (block-hole-limit b) (block-limit b)
+            (block-recyclable-lines b) 0
+            (block-large-span b) 0
+            (block-external-rc b) 0
+            (block-cross-mb-out-count b) 0
+            (block-cross-sb-out-count b) 0
+            (block-seal-generation b) 0
+            (block-dirty-generation b) 1
+            (block-deletion-dirty-p b) nil
+            (block-spanning-count b) 0
+            (block-allocated-objects b) 0
+            (block-in-cset-p b) nil
+            (block-ovc-target-p b) nil
+            (block-points-to b) (if (eq role :nursery) (claimore-lease-nursery-bm space) nil))
+      (fill (block-starts b) 0)
+      (fill (block-occupied-lines b) 0)
+      (fill (block-line-live-counts b) 0)
+      (fill (block-line-span-counts b) 0)
+      (claimore-activate-block-hierarchy space b)
+      (decf (claimore-space-free-count space))
+      b)))
 
 (defun claimore-acquire-free-block (space role &key owner-nursery (age 0))
-  (let ((blocks (claimore-space-blocks space)))
-    (declare (type simple-vector blocks))
-    (dotimes (i (length blocks) nil)
-      (let ((b (svref blocks i)))
-        (when (eq (block-role b) :free)
-          (setf (block-role b) role
-                (block-owner-nursery b) owner-nursery
-                (block-age b) age
-                (block-escaped-p b) nil
-                (block-cursor b) (block-base b)
-                (block-large-span b) 0
-                (block-external-rc b) 0
-                (block-cross-mb-out-count b) 0
-                (block-cross-sb-out-count b) 0
-                (block-seal-generation b) 0
-                (block-dirty-generation b) 1
-                (block-deletion-dirty-p b) nil
-                (block-spanning-count b) 0
-                (block-allocated-objects b) 0
-                (block-in-cset-p b) nil
-                (block-ovc-target-p b) nil)
-          (fill (block-starts b) 0)
-          (fill (block-occupied-lines b) 0)
-          (fill (block-line-live-counts b) 0)
-          (bm-clear (block-points-to b))
-          (claimore-activate-block-hierarchy space b)
-          (decf (claimore-space-free-count space))
-          (return b))))))
+  (%claimore-acquire-free-block space role owner-nursery age))
 
 (defun claimore-acquire-large-blocks (space bytes)
   (let* ((bsize (claimore-space-block-size space))
@@ -697,11 +822,14 @@ and reclaims unreachable cycles too. Zero-consing 64-bit unboxed loop; returns (
                   (let ((b (svref blocks (+ start-idx k))))
                     (setf (block-role b) (if (zerop k) :large-start :large-cont)
                           (block-owner-nursery b) nil
+                          (block-nursery-slot b) -1
                           (block-age b) 0
                           (block-escaped-p b) nil
                           (block-cursor b) (if (zerop k)
                                                (min (block-limit b) (+ (block-base b) bytes))
                                                (block-limit b))
+                          (block-hole-limit b) (block-limit b)
+                          (block-recyclable-lines b) 0
                           (block-large-span b) (if (zerop k) needed 0)
                           (block-external-rc b) 0
                           (block-cross-mb-out-count b) 0
@@ -712,11 +840,12 @@ and reclaims unreachable cycles too. Zero-consing 64-bit unboxed loop; returns (
                           (block-spanning-count b) 0
                           (block-allocated-objects b) 0
                           (block-in-cset-p b) nil
-                          (block-ovc-target-p b) nil)
+                          (block-ovc-target-p b) nil
+                          (block-points-to b) nil)
                     (fill (block-starts b) 0)
                     (fill (block-occupied-lines b) 0)
                     (fill (block-line-live-counts b) 0)
-                    (bm-clear (block-points-to b))
+                    (fill (block-line-span-counts b) 0)
                     (claimore-activate-block-hierarchy space b)))
                 (decf (claimore-space-free-count space) needed)
                 (claimore-set-start space head (block-base head) (min bytes bsize))
@@ -724,7 +853,7 @@ and reclaims unreachable cycles too. Zero-consing 64-bit unboxed loop; returns (
           (setf run 0)))))
 
 (defun claimore-release-block (space block)
-  "Release BLOCK (or an entire :LARGE-START run) back to :FREE in O(1) without object scans."
+  "Release BLOCK (or a :LARGE-START run) back to :FREE in O(1), returning any pooled nursery matrix."
   (let ((role (block-role block))
         (blocks (claimore-space-blocks space)))
     (unless (eq role :free)
@@ -736,13 +865,16 @@ and reclaims unreachable cycles too. Zero-consing 64-bit unboxed loop; returns (
             (when (plusp (block-allocated-objects b))
               (adjust-allocated-count space (- (block-allocated-objects b)))
               (setf (block-allocated-objects b) 0))
+            (claimore-return-nursery-bm space b)
             (claimore-deactivate-block-hierarchy space b)
-            ;; Note: starts/occupied-lines/line-live-counts/points-to are cleared lazily on acquire!
             (setf (block-role b) :free
                   (block-owner-nursery b) nil
+                  (block-nursery-slot b) -1
                   (block-age b) 0
                   (block-escaped-p b) nil
                   (block-cursor b) (block-base b)
+                  (block-hole-limit b) (block-limit b)
+                  (block-recyclable-lines b) 0
                   (block-large-span b) 0
                   (block-external-rc b) 0
                   (block-cross-mb-out-count b) 0
@@ -753,20 +885,76 @@ and reclaims unreachable cycles too. Zero-consing 64-bit unboxed loop; returns (
                   (block-spanning-count b) 0
                   (block-in-cset-p b) nil
                   (block-ovc-target-p b) nil)
+            (claimore-push-free-index space (+ idx k))
             (incf (claimore-space-free-count space))))))))
 
-(defun claimore-block-bump-available (block)
-  (- (block-limit block) (block-cursor block)))
+;;; Immix-style Line-Hole Bump Recycler!
+(defun claimore-block-find-hole (space block start-line min-lines)
+  "Scan OCCUPIED-LINES of BLOCK from START-LINE for a contiguous run of >= MIN-LINES free lines.
+Returns (VALUES first-free-line end-free-line) or (VALUES NIL NIL)."
+  (declare (optimize (speed 3) (safety 1))
+           (type fixnum start-line min-lines))
+  (let ((olines (block-occupied-lines block))
+        (lpb (the fixnum (claimore-space-lines-per-block space)))
+        (run-start -1))
+    (declare (type (simple-array (unsigned-byte 64) (4)) olines)
+             (type fixnum lpb run-start))
+    (loop for l of-type fixnum from start-line below lpb do
+      (if (bm4-bit-p olines l)
+          (when (>= run-start 0)
+            (if (>= (- l run-start) min-lines)
+                (return-from claimore-block-find-hole (values run-start l))
+                (setf run-start -1)))
+          (when (< run-start 0)
+            (setf run-start l))))
+    (if (and (>= run-start 0) (>= (- lpb run-start) min-lines))
+        (values run-start lpb)
+        (values nil nil))))
+
+(defun claimore-block-reset-hole-cursor (space block)
+  "Reset BLOCK's Immix-style bump hole cursor to its first free line run after MGC peeling!"
+  (let ((lshift (claimore-space-line-shift space))
+        (bbase (block-base block)))
+    (multiple-value-bind (l0 l1) (claimore-block-find-hole space block 0 1)
+      (if l0
+          (setf (block-cursor block) (+ bbase (ash l0 lshift))
+                (block-hole-limit block) (+ bbase (ash l1 lshift)))
+          (setf (block-cursor block) (block-limit block)
+                (block-hole-limit block) (block-limit block))))))
+
+(defun claimore-block-has-free-space-p (block)
+  (or (< (block-cursor block) (block-hole-limit block))
+      (plusp (block-recyclable-lines block))))
 
 (defun claimore-block-reserve (space block bytes)
-  (let ((cur (block-cursor block)))
-    (if (<= (+ cur bytes) (block-limit block))
-        (progn
-          (setf (block-cursor block) (+ cur bytes))
-          (claimore-set-start space block cur bytes)
-          (block-mark-dirty block)
-          (values cur t))
-        (values nil nil))))
+  "Immix-style fast bump inside current contiguous line hole, advancing to the next free
+line hole inside BLOCK when the current hole fills!"
+  (let ((cur (block-cursor block))
+        (hlim (block-hole-limit block)))
+    ;; Fast path: fits inside current free line run!
+    (when (<= (+ cur bytes) hlim)
+      (setf (block-cursor block) (+ cur bytes))
+      (claimore-set-start space block cur bytes)
+      (block-mark-dirty block)
+      (return-from claimore-block-reserve (values cur t)))
+    ;; Medium path: advance to next contiguous free line hole in this block!
+    (let* ((lshift (claimore-space-line-shift space))
+           (lsize (claimore-space-line-size space))
+           (bbase (block-base block))
+           (next-line (ash (- hlim bbase) (- lshift)))
+           (min-lines (ceiling bytes lsize)))
+      (when (< next-line (claimore-space-lines-per-block space))
+        (multiple-value-bind (l0 l1) (claimore-block-find-hole space block next-line min-lines)
+          (when l0
+            (let ((new-cur (+ bbase (ash l0 lshift)))
+                  (new-hlim (+ bbase (ash l1 lshift))))
+              (setf (block-cursor block) (+ new-cur bytes)
+                    (block-hole-limit block) new-hlim)
+              (claimore-set-start space block new-cur bytes)
+              (block-mark-dirty block)
+              (return-from claimore-block-reserve (values new-cur t)))))))
+    (setf (block-recyclable-lines block) 0)
+    (values nil nil)))
 
 (defmethod next-allocated ((space claimore-space) address)
   (let* ((base (allocator-base space))
@@ -794,7 +982,7 @@ and reclaims unreachable cycles too. Zero-consing 64-bit unboxed loop; returns (
                             (+ addr grain) t)))))))))
     (values nil limit nil)))
 
-;;; 3. Write & Read Barriers (3-level Bitmatrices + 64-bit External RC + Fine Demotion + Healing)
+;;; 3. Write & Read Barriers (Points-To Only + 64-bit RC + Fine Demotion + Healing)
 (defclass claimore-barrier (write-barrier)
   ((space :type claimore-space :initarg :space :reader claimore-barrier-space)
    (fine-demotions :type (integer 0 *) :initform 0 :accessor barrier-fine-demotions)))
@@ -809,13 +997,11 @@ and reclaims unreachable cycles too. Zero-consing 64-bit unboxed loop; returns (
 (defmethod barrier-covers-model-p ((barrier claimore-barrier) (model object-model))
   (eq (allocator-model (claimore-barrier-space barrier)) model))
 (defmethod barrier-needs-old-value-p ((barrier claimore-barrier)) t)
-(defmethod barrier-tier ((barrier claimore-barrier)) :inline-fast-path)
+(defmethod barrier-tier ((barrier claimore-barrier)) :inline)
 (defmethod barrier-fast-spec ((barrier claimore-barrier))
-  '(:kind :claimore-3level-bitmatrix-rc :fine-demotion t :cross-mb-rc :u64))
+  '(:kind :claimore-points-to-3level-rc :fine-demotion t :cross-mb-rc :u64))
 
 (defun claimore-containing-object-start (space block interior-addr)
-  "Find the exact start address of the object containing INTERIOR-ADDR inside BLOCK.
-O(1) fast path when BLOCK has no multi-line spanning objects!"
   (declare (type (unsigned-byte 64) interior-addr))
   (when (zerop (block-spanning-count block))
     (return-from claimore-containing-object-start interior-addr))
@@ -827,37 +1013,33 @@ O(1) fast path when BLOCK has no multi-line spanning objects!"
     (declare (type fixnum gshift idx) (type simple-bit-vector starts))
     (if hit (+ bbase (ash hit gshift)) interior-addr)))
 
-(defun claimore-record-edge (space src-addr dst-addr &key (update-rc t))
-  "Record directed pointer edge SRC-ADDR -> DST-ADDR across all 3 Claimore v2 levels:
-  1. Intra-block -> block-points-to[256][256]
-  2. Intra-MB    -> mb-points-to[256][256]
-  3. Intra-SB    -> sb-points-to[256][256] + block-external-rc / cross-mb-out-count
-  4. Cross-SB    -> sb-external-rc + block-external-rc + cross-mb/sb-out-count
-Also marks mature->nursery escape on DST-B for generational promotion."
+(defun %claimore-record-edge (space src-addr dst-addr update-rc)
+  "Positional fixed-arity hot-path core: record directed points-to edge SRC-ADDR -> DST-ADDR."
   (declare (type (unsigned-byte 64) src-addr dst-addr))
   (when (and (claimore-address-in-space-p space src-addr)
              (claimore-address-in-space-p space dst-addr))
     (let* ((src-b (claimore-normalize-block space (claimore-block-of space src-addr)))
            (dst-b (claimore-normalize-block space (claimore-block-of space dst-addr))))
       (unless (or (eq (block-role src-b) :free) (eq (block-role dst-b) :free))
-        ;; Generational escape: mature/large -> nursery pins & marks nursery block for promotion!
         (when (and (eq (block-role dst-b) :nursery)
                    (or (eq (block-role src-b) :mature) (eq (block-role src-b) :large-start)))
           (setf (block-escaped-p dst-b) t))
         (cond
-          ;; Level 1: Intra-block edge -> exact 256x256 block-points-to
+          ;; Level 1: Intra-block edge -> pooled nursery block-points-to (NIL on :MATURE!)
           ((eq src-b dst-b)
-           (let ((src-line (if (zerop (block-spanning-count src-b))
-                               (claimore-line-of space src-b src-addr)
-                               (claimore-line-of space src-b
-                                                 (claimore-containing-object-start space src-b src-addr))))
-                 (dst-line (claimore-line-of space dst-b dst-addr)))
-             (bm-set-edge (block-points-to src-b) src-line dst-line)))
-          ;; Level 2: Intra-metablock cross-block edge -> exact 256x256 mb-points-to
+           (let ((bm (block-points-to src-b)))
+             (when bm
+               (let ((src-line (if (zerop (block-spanning-count src-b))
+                                   (claimore-line-of space src-b src-addr)
+                                   (claimore-line-of space src-b
+                                                     (claimore-containing-object-start space src-b src-addr))))
+                     (dst-line (claimore-line-of space dst-b dst-addr)))
+                 (bm-set-edge bm src-line dst-line)))))
+          ;; Level 2: Intra-metablock cross-block edge -> mb-points-to
           ((= (block-mb-index src-b) (block-mb-index dst-b))
            (let ((mb (svref (claimore-space-metablocks space) (block-mb-index src-b))))
              (bm-set-edge (mb-points-to mb) (block-local-index src-b) (block-local-index dst-b))))
-          ;; Level 3: Intra-superblock cross-MB edge -> sb-points-to + block-external-rc!
+          ;; Level 3: Intra-superblock cross-MB edge -> sb-points-to + block-external-rc
           ((= (block-sb-index src-b) (block-sb-index dst-b))
            (let* ((mbs (claimore-space-metablocks space))
                   (src-mb (svref mbs (block-mb-index src-b)))
@@ -867,7 +1049,7 @@ Also marks mature->nursery escape on DST-B for generational promotion."
            (when update-rc
              (incf (block-external-rc dst-b))
              (incf (block-cross-mb-out-count src-b))))
-          ;; Level 4: Cross-superblock edge -> 64-bit sb-external-rc + block-external-rc!
+          ;; Level 4: Cross-superblock edge -> 64-bit sb-external-rc + block-external-rc
           (t
            (when update-rc
              (let ((dst-sb (svref (claimore-space-superblocks space) (block-sb-index dst-b))))
@@ -876,6 +1058,9 @@ Also marks mature->nursery escape on DST-B for generational promotion."
                (incf (block-cross-mb-out-count src-b))
                (incf (block-cross-sb-out-count src-b)))))))))
   (values))
+
+(defun claimore-record-edge (space src-addr dst-addr &key (update-rc t))
+  (%claimore-record-edge space src-addr dst-addr update-rc))
 
 (defun claimore-drop-edge-rc (space src-addr old-dst-addr)
   "Decrement exact 64-bit cross-MB / cross-SB external-rc and source out-counts."
@@ -909,20 +1094,22 @@ Also marks mature->nursery escape on DST-B for generational promotion."
       (let ((src-b (claimore-normalize-block space (claimore-block-of space src-addr))))
         ;; Demote Fine -> Mature immediately on any write!
         (when (block-fine-valid-p src-b)
-          (incf (barrier-fine-demotions barrier)))
-        (block-mark-dirty src-b)
-        ;; Decrement external RC for overwritten cross-MB/SB reference and flag deletion-dirty!
+          (incf (barrier-fine-demotions barrier))
+          (block-mark-dirty src-b))
+        ;; Fast path: skip old-value RC drop & deletion-dirty when overwriting NIL/immediate!
         (multiple-value-bind (old-addr old-ptr) (reference-address model old-value)
           (when old-ptr
             (setf (block-deletion-dirty-p src-b) t)
+            (block-mark-dirty src-b)
+            (let ((mb (svref (claimore-space-metablocks space) (block-mb-index src-b))))
+              (setf (mb-sb-dirty-p mb) t))
             (claimore-drop-edge-rc space src-addr old-addr)))
-        ;; Update 3-level bitmatrices + increment external RC for new reference.
         (multiple-value-bind (dst-addr dst-ptr) (reference-address model new-value)
           (when dst-ptr
-            (claimore-record-edge space src-addr dst-addr :update-rc t))))))
+            (%claimore-record-edge space src-addr dst-addr t))))))
   (values))
 
-;;; Proper Claimore Read Barrier (forwarding healing + bitmatrix/RC maintenance!)
+;;; Proper Claimore Read Barrier (inherits valid :allocator + atomic CAS healing!)
 (defclass claimore-read-barrier (healing-read-barrier)
   ((claimore-space :type claimore-space :initarg :claimore-space :reader claimore-read-barrier-space)
    (heals :type (integer 0 *) :initform 0 :accessor claimore-read-barrier-heals)))
@@ -930,9 +1117,12 @@ Also marks mature->nursery escape on DST-B for generational promotion."
 (defun make-claimore-read-barrier (claimore-space raw-memory-space)
   (unless (and (typep claimore-space 'claimore-space) (typep raw-memory-space 'memory-space))
     (error 'clamsara-error :message "Claimore read barrier requires CLAIMORE-SPACE and MEMORY-SPACE"))
-  (make-instance 'claimore-read-barrier :space raw-memory-space :claimore-space claimore-space))
+  (make-instance 'claimore-read-barrier
+                 :allocator claimore-space
+                 :space raw-memory-space
+                 :claimore-space claimore-space))
 
-(defmethod barrier-tier ((barrier claimore-read-barrier)) :read-healing)
+(defmethod barrier-tier ((barrier claimore-read-barrier)) :inline)
 (defmethod barrier-fast-spec ((barrier claimore-read-barrier))
   '(:kind :claimore-healing-read-barrier :atomic-cas-heal t :updates-bitmatrix t))
 
@@ -959,14 +1149,14 @@ Also marks mature->nursery escape on DST-B for generational promotion."
                           (when (claimore-address-in-space-p cspace addr)
                             (multiple-value-bind (oa op) (reference-address model raw)
                               (when op (claimore-drop-edge-rc cspace addr oa)))
-                            (claimore-record-edge cspace addr dest :update-rc t))))
+                            (%claimore-record-edge cspace addr dest t))))
                       (progn
                         (setf (mem-u64 mem addr) healed)
                         (incf (claimore-read-barrier-heals barrier))
                         (when (claimore-address-in-space-p cspace addr)
                           (multiple-value-bind (oa op) (reference-address model raw)
                             (when op (claimore-drop-edge-rc cspace addr oa)))
-                          (claimore-record-edge cspace addr dest :update-rc t))))
+                          (%claimore-record-edge cspace addr dest t))))
                   healed)))))))
 
 ;;; 4. Reusable Zero-Consing Visitors
@@ -980,10 +1170,10 @@ Also marks mature->nursery escape on DST-B for generational promotion."
          (val (load-reference owner location)))
     (multiple-value-bind (dst-addr ptr) (reference-address model val)
       (when ptr
-        (claimore-record-edge (slot-value v 'space)
-                              (reference-location-address model location)
-                              dst-addr
-                              :update-rc (edge-builder-update-rc v))))
+        (%claimore-record-edge (slot-value v 'space)
+                               (reference-location-address model location)
+                               dst-addr
+                               (edge-builder-update-rc v))))
     val))
 
 (defclass claimore-rc-dec-visitor ()
@@ -1000,14 +1190,14 @@ Also marks mature->nursery escape on DST-B for generational promotion."
                                dst-addr)))
     val))
 
+;;; Single-pass Root Marker: seeds block-roots, mb-roots, sb-roots, AND per-nursery-block line-roots!
 (defclass claimore-root-marker ()
   ((space :type claimore-space :initarg :space)
    (model :type object-model :initarg :model)
    (block-roots :type simple-bit-vector :initarg :block-roots)
    (mb-roots :type simple-bit-vector :initarg :mb-roots)
    (sb-roots :type simple-bit-vector :initarg :sb-roots)
-   (line-roots :type (simple-array (unsigned-byte 64) (4)) :initarg :line-roots)
-   (target-block :type (or null claimore-block) :initform nil :accessor root-marker-target-block)))
+   (nursery-line-roots :type (or null simple-vector) :initform nil :accessor root-marker-nursery-line-roots)))
 
 (defmethod visitor-domain ((v claimore-root-marker))
   (allocator-domain (slot-value v 'space)))
@@ -1023,8 +1213,11 @@ Also marks mature->nursery escape on DST-B for generational promotion."
             (setf (sbit (slot-value v 'block-roots) (block-index b)) 1
                   (sbit (slot-value v 'mb-roots) (block-mb-index b)) 1
                   (sbit (slot-value v 'sb-roots) (block-sb-index b)) 1)
-            (when (eq b (root-marker-target-block v))
-              (bm4-set-bit (slot-value v 'line-roots) (claimore-line-of space b addr)))))))
+            (let ((nlr (root-marker-nursery-line-roots v))
+                  (nslot (block-nursery-slot b)))
+              (declare (type fixnum nslot))
+              (when (and nlr (>= nslot 0) (< nslot (length nlr)))
+                (bm4-set-bit (svref nlr nslot) (claimore-line-of space b addr))))))))
     val))
 
 (defclass claimore-mark-visitor ()
@@ -1054,7 +1247,6 @@ Also marks mature->nursery escape on DST-B for generational promotion."
       (map-object-references model (reference-at model (+ bbase (ash idx gshift))) visitor))))
 
 (defun scan-block-line-objects (space block line visitor)
-  "Scan only live starts inside LINE of BLOCK."
   (let* ((model (allocator-model space))
          (starts (block-starts block))
          (bbase (block-base block))
@@ -1068,6 +1260,46 @@ Also marks mature->nursery escape on DST-B for generational promotion."
           while idx do
       (map-object-references model (reference-at model (+ bbase (ash idx gshift))) visitor))))
 
+(defun claimore-repopulate-block-lines (space block)
+  "Recompute exact line-live-counts, line-span-counts, spanning-count, occupied-lines,
+diagonal bits, and forward spanning edges L0 -> L0+1..L1 from BLOCK's live starts."
+  (let ((model (allocator-model space))
+        (starts (block-starts block))
+        (bbase (block-base block))
+        (gshift (claimore-space-grain-shift space))
+        (lcounts (block-line-live-counts block))
+        (scounts (block-line-span-counts block))
+        (olines (block-occupied-lines block))
+        (bm (block-points-to block))
+        (spans 0))
+    (declare (type simple-bit-vector starts) (type fixnum gshift spans))
+    (when bm (bm-clear bm))
+    (fill olines 0)
+    (fill lcounts 0)
+    (fill scounts 0)
+    (loop for idx = (position 1 starts) then (position 1 starts :start (1+ idx))
+          while idx do
+      (let* ((addr (+ bbase (ash idx gshift)))
+             (ref (reference-at model addr))
+             (span (if (eq (block-role block) :large-start)
+                       (min (claimore-space-block-size space) (- (block-cursor block) bbase))
+                       (object-span model ref)))
+             (line (claimore-line-of space block addr))
+             (end-line (claimore-line-of space block (+ addr (max 1 span) -1))))
+        (when (zerop (+ (aref lcounts line) (aref scounts line)))
+          (bm4-set-bit olines line)
+          (when bm (bm-set-diagonal-bit bm line 1)))
+        (incf (aref lcounts line))
+        (when (> end-line line)
+          (incf spans)
+          (loop for l from (1+ line) to end-line do
+            (when (zerop (+ (aref lcounts l) (aref scounts l)))
+              (bm4-set-bit olines l)
+              (when bm (bm-set-diagonal-bit bm l 1)))
+            (incf (aref scounts l))
+            (when bm (bm-set-edge bm line l))))))
+    (setf (block-spanning-count block) spans)))
+
 (defun claimore-rebuild-all-metadata (space edge-builder)
   "Rebuild exact 3-level bitmatrices, 64-bit block/SB external-rc, out-counts, line counts, and Fine seals."
   (let ((blocks (claimore-space-blocks space))
@@ -1080,6 +1312,7 @@ Also marks mature->nursery escape on DST-B for generational promotion."
         (bm-clear (sb-points-to sb))))
     (dotimes (m (length mbs))
       (let ((mb (svref mbs m)))
+        (setf (mb-sb-dirty-p mb) nil)
         (fill (mb-occupied-blocks mb) 0)
         (bm-clear (mb-points-to mb))))
     (dotimes (i (length blocks))
@@ -1088,28 +1321,13 @@ Also marks mature->nursery escape on DST-B for generational promotion."
               (block-cross-mb-out-count b) 0
               (block-cross-sb-out-count b) 0
               (block-deletion-dirty-p b) nil)
-        (bm-clear (block-points-to b))
-        (fill (block-occupied-lines b) 0)
-        (fill (block-line-live-counts b) 0)
         (unless (eq (block-role b) :free)
           (claimore-activate-block-hierarchy space b))))
     (setf (edge-builder-update-rc edge-builder) t)
     (dotimes (i (length blocks))
       (let ((b (svref blocks i)))
         (unless (or (eq (block-role b) :free) (eq (block-role b) :large-cont))
-          (let ((starts (block-starts b))
-                (bbase (block-base b))
-                (gshift (claimore-space-grain-shift space))
-                (lcounts (block-line-live-counts b))
-                (olines (block-occupied-lines b))
-                (bm (block-points-to b)))
-            (loop for idx = (position 1 starts) then (position 1 starts :start (1+ idx))
-                  while idx do
-              (let ((line (claimore-line-of space b (+ bbase (ash idx gshift)))))
-                (when (zerop (aref lcounts line))
-                  (bm4-set-bit olines line)
-                  (bm-set-diagonal-bit bm line 1))
-                (incf (aref lcounts line)))))
+          (claimore-repopulate-block-lines space b)
           (scan-block-objects space b edge-builder)
           (when (or (eq (block-role b) :mature) (eq (block-role b) :large-start))
             (when (zerop (block-dirty-generation b))
@@ -1122,14 +1340,15 @@ Also marks mature->nursery escape on DST-B for generational promotion."
          (eb (make-instance 'claimore-edge-builder :space space :model (allocator-model space))))
     (claimore-rebuild-all-metadata space eb)))
 
-;;; 5. Thread-Owned Nurseries (O(nursery blocks) Tracking!) & OVC Compaction Visitor
+;;; 5. Thread-Owned Nurseries (O(nursery blocks) Tracking + Single-Pass Per-Block Line Roots!)
 (defclass claimore-nursery ()
   ((id :initarg :id :reader nursery-id)
    (current-block :type (or null claimore-block) :initform nil :accessor nursery-current-block)
    (max-nursery-blocks :type fixnum :initarg :max-nursery-blocks :initform 4)
-   ;; Preallocated O(nursery blocks) roster so nursery MGC NEVER scans the mature heap!
    (owned-blocks :type simple-vector :initarg :owned-blocks :accessor nursery-owned-blocks)
    (owned-count :type fixnum :initform 0 :accessor nursery-owned-count)
+   ;; Preallocated 4xUB64 line-root mask per nursery block slot (single root scan per pause!)
+   (line-roots :type simple-vector :initarg :line-roots :accessor nursery-line-roots)
    (stop-owner :type t :initarg :stop-owner)
    (stop-scope :type t :initarg :stop-scope)
    (ovc-work :type (simple-array (unsigned-byte 64) (*)) :initarg :ovc-work)
@@ -1143,14 +1362,19 @@ Also marks mature->nursery escape on DST-B for generational promotion."
   (unless (and id (typep max-nursery-blocks 'fixnum) (plusp max-nursery-blocks)
                (typep ovc-work-capacity 'fixnum) (plusp ovc-work-capacity))
     (error 'clamsara-error :message "Claimore nursery requires non-NIL id and positive capacities"))
-  (make-instance 'claimore-nursery
-                 :id id
-                 :max-nursery-blocks max-nursery-blocks
-                 :owned-blocks (make-array (max 64 (* max-nursery-blocks 8)) :initial-element nil)
-                 :stop-owner (cons :claimore-nursery id)
-                 :stop-scope (list :entities (vector id))
-                 :ovc-work (make-array ovc-work-capacity :element-type '(unsigned-byte 64)
-                                       :initial-element 0)))
+  (let* ((cap (max 64 (* max-nursery-blocks 8)))
+         (lroots (make-array cap :initial-element nil)))
+    (dotimes (i cap)
+      (setf (svref lroots i) (make-array 4 :element-type '(unsigned-byte 64) :initial-element 0)))
+    (make-instance 'claimore-nursery
+                   :id id
+                   :max-nursery-blocks max-nursery-blocks
+                   :owned-blocks (make-array cap :initial-element nil)
+                   :line-roots lroots
+                   :stop-owner (cons :claimore-nursery id)
+                   :stop-scope (list :entities (vector id))
+                   :ovc-work (make-array ovc-work-capacity :element-type '(unsigned-byte 64)
+                                         :initial-element 0))))
 
 (defun nursery-track-block (nursery block)
   (let ((vec (nursery-owned-blocks nursery))
@@ -1158,12 +1382,22 @@ Also marks mature->nursery escape on DST-B for generational promotion."
     (declare (type simple-vector vec) (type fixnum n))
     (dotimes (i n)
       (when (eq (svref vec i) block)
+        (setf (block-nursery-slot block) i)
         (return-from nursery-track-block block)))
     (when (>= n (length vec))
-      (let ((bigger (make-array (* 2 (length vec)) :initial-element nil)))
+      (let* ((new-len (* 2 (length vec)))
+             (bigger (make-array new-len :initial-element nil))
+             (old-lr (nursery-line-roots nursery))
+             (new-lr (make-array new-len :initial-element nil)))
         (replace bigger vec :end1 n :end2 n)
-        (setf vec bigger (nursery-owned-blocks nursery) bigger)))
+        (replace new-lr old-lr :end1 (length old-lr) :end2 (length old-lr))
+        (loop for k from (length old-lr) below new-len do
+          (setf (svref new-lr k) (make-array 4 :element-type '(unsigned-byte 64) :initial-element 0)))
+        (setf vec bigger
+              (nursery-owned-blocks nursery) bigger
+              (nursery-line-roots nursery) new-lr)))
     (setf (svref vec n) block
+          (block-nursery-slot block) n
           (nursery-owned-count nursery) (1+ n))
     block))
 
@@ -1173,10 +1407,14 @@ Also marks mature->nursery escape on DST-B for generational promotion."
     (declare (type simple-vector vec) (type fixnum n))
     (dotimes (i n)
       (when (eq (svref vec i) block)
-        (let ((last (1- n)))
-          (setf (svref vec i) (svref vec last)
+        (let* ((last (1- n))
+               (moved (svref vec last)))
+          (setf (svref vec i) moved
                 (svref vec last) nil
-                (nursery-owned-count nursery) last))
+                (nursery-owned-count nursery) last
+                (block-nursery-slot block) -1)
+          (unless (eq moved block)
+            (setf (block-nursery-slot moved) i)))
         (return)))))
 
 (defclass claimore-ovc-visitor ()
@@ -1206,6 +1444,9 @@ Also marks mature->nursery escape on DST-B for generational promotion."
    (ovc-work :type (simple-array (unsigned-byte 64) (*)) :initarg :ovc-work)
    (ovc-work-count :type fixnum :initform 0)
    (ovc-work-overflow :type boolean :initform nil)
+   ;; O(targets) OVC target roster (eliminates 3x full-heap scans in nursery OVC!)
+   (ovc-targets :type simple-vector :initarg :ovc-targets)
+   (ovc-target-count :type fixnum :initform 0)
    (evac-failed-bits :type simple-bit-vector :initarg :evac-failed-bits)
    (evac-failed-any :type boolean :initform nil)
    (peel-init :type (simple-array (unsigned-byte 64) (4)) :initarg :peel-init)
@@ -1223,13 +1464,14 @@ Also marks mature->nursery escape on DST-B for generational promotion."
    (root-marker :type t :initform nil)
    (mark-visitor :type t :initform nil)
    (ovc-visitor :type t :initform nil)
-   ;; Lifetime counters (unbounded non-negative integers)
+   ;; Lifetime counters
    (mgc-pauses :type (integer 0 *) :initform 0 :reader claimore-mgc-pauses)
    (ovc-pauses :type (integer 0 *) :initform 0 :reader claimore-ovc-pauses)
    (mature-pauses :type (integer 0 *) :initform 0 :reader claimore-mature-pauses)
    (full-collections :type (integer 0 *) :initform 0 :reader claimore-full-collections)
    (blocks-peeled :type (integer 0 *) :initform 0 :reader claimore-blocks-peeled)
    (mbs-peeled :type (integer 0 *) :initform 0 :reader claimore-mbs-peeled)
+   (lines-recycled :type fixnum :initform 0 :reader claimore-lines-recycled)
    (promoted-objects :type (integer 0 *) :initform 0 :reader claimore-promoted-objects)
    (fine-skips :type (integer 0 *) :initform 0 :reader claimore-fine-skips)))
 
@@ -1259,6 +1501,7 @@ Also marks mature->nursery escape on DST-B for generational promotion."
                                                        :initial-element 0)
                                 :ovc-work (make-array work-capacity :element-type '(unsigned-byte 64)
                                                       :initial-element 0)
+                                :ovc-targets (make-array bcount :initial-element nil)
                                 :evac-failed-bits (make-array (allocation-capacity space)
                                                               :element-type 'bit :initial-element 0)
                                 :peel-init (make-array 4 :element-type '(unsigned-byte 64) :initial-element 0)
@@ -1288,8 +1531,7 @@ Also marks mature->nursery escape on DST-B for generational promotion."
                                                           :space space :model model
                                                           :block-roots block-roots
                                                           :mb-roots mb-roots
-                                                          :sb-roots sb-roots
-                                                          :line-roots peel-roots)
+                                                          :sb-roots sb-roots)
           (slot-value family 'mark-visitor) (make-instance 'claimore-mark-visitor :family family)
           (slot-value family 'ovc-visitor) (make-instance 'claimore-ovc-visitor :family family))
     family))
@@ -1315,21 +1557,26 @@ Also marks mature->nursery escape on DST-B for generational promotion."
       (return n))))
 
 (defun claimore-promote-block (family block)
-  "Zero-copy O(1) promotion of a whole :NURSERY block into the :MATURE generation."
+  "Zero-copy O(1) promotion of a whole :NURSERY block into the :MATURE generation.
+Returns its pooled 8 KiB nursery bitmatrix to the pool immediately!"
   (when (eq (block-role block) :nursery)
-    (let ((n (claimore-find-nursery-by-id family (block-owner-nursery block))))
+    (let ((space (claimore-space-of family))
+          (n (claimore-find-nursery-by-id family (block-owner-nursery block))))
       (when n
         (nursery-untrack-block n block)
         (when (eq (nursery-current-block n) block)
-          (setf (nursery-current-block n) nil))))
-    (setf (block-role block) :mature
-          (block-owner-nursery block) nil
-          (block-escaped-p block) nil)
-    (incf (slot-value family 'promoted-objects) (block-allocated-objects block)))
+          (setf (nursery-current-block n) nil)))
+      (claimore-return-nursery-bm space block)
+      (setf (block-role block) :mature
+            (block-owner-nursery block) nil
+            (block-nursery-slot block) -1
+            (block-escaped-p block) nil)
+      (incf (slot-value family 'promoted-objects) (block-allocated-objects block))))
   block)
 
-(defun claimore-reserve (family nursery bytes &key allow-grow)
-  "Reserve BYTES in NURSERY (or directly in shared mature/large blocks when NURSERY is NIL)."
+(defun %claimore-reserve (family nursery bytes allow-grow)
+  "Positional fixed-arity reserve core (Snowgrave BIND-ENTRY compatible!).
+Recycles dead line holes inside owned nursery blocks before acquiring a fresh block."
   (let* ((space (claimore-space-of family))
          (domain (collector-domain family))
          (gmask (claimore-space-grain-mask space)))
@@ -1345,55 +1592,93 @@ Also marks mature->nursery escape on DST-B for generational promotion."
       (nursery
        (let ((nid (nursery-id nursery))
              (cur (nursery-current-block nursery)))
-         (when (and cur (eq (block-role cur) :nursery)
-                    (eql (block-owner-nursery cur) nid)
-                    (<= bytes (claimore-block-bump-available cur)))
-           (return-from claimore-reserve (claimore-block-reserve space cur bytes)))
+         ;; 1. Fast bump / line-hole advance inside current nursery block!
+         (when (and cur (eq (block-role cur) :nursery) (eql (block-owner-nursery cur) nid))
+           (multiple-value-bind (addr ok) (claimore-block-reserve space cur bytes)
+             (when ok (return-from %claimore-reserve (values addr t)))))
+         ;; 2. Recycle free line holes in any OTHER owned nursery block (O(2-4 blocks))!
+         (let ((owned (nursery-owned-blocks nursery))
+               (ocount (nursery-owned-count nursery)))
+           (declare (type simple-vector owned) (type fixnum ocount))
+           (dotimes (j ocount)
+             (let ((b (svref owned j)))
+               (when (and (not (eq b cur))
+                          (eq (block-role b) :nursery)
+                          (claimore-block-has-free-space-p b))
+                 (multiple-value-bind (addr ok) (claimore-block-reserve space b bytes)
+                   (when ok
+                     (setf (nursery-current-block nursery) b)
+                     (return-from %claimore-reserve (values addr t))))))))
+         ;; 3. Acquire a fresh free block within max-nursery-blocks (or allow-grow)!
          (when (or allow-grow
                    (< (nursery-owned-count nursery)
                       (slot-value nursery 'max-nursery-blocks)))
-           (let ((fresh (claimore-acquire-free-block space :nursery :owner-nursery nid :age 0)))
+           (let ((fresh (%claimore-acquire-free-block space :nursery nid 0)))
              (when fresh
                (nursery-track-block nursery fresh)
                (setf (nursery-current-block nursery) fresh)
-               (return-from claimore-reserve (claimore-block-reserve space fresh bytes)))))
+               (return-from %claimore-reserve (claimore-block-reserve space fresh bytes)))))
          (values nil nil)))
       (t
        (let ((cur (claimore-current-mature family)))
-         (when (and cur (eq (block-role cur) :mature)
-                    (<= bytes (claimore-block-bump-available cur)))
-           (return-from claimore-reserve (claimore-block-reserve space cur bytes)))
-         (let ((fresh (claimore-acquire-free-block space :mature)))
+         (when (and cur (eq (block-role cur) :mature))
+           (multiple-value-bind (addr ok) (claimore-block-reserve space cur bytes)
+             (when ok (return-from %claimore-reserve (values addr t)))))
+         (let ((fresh (%claimore-acquire-free-block space :mature nil 0)))
            (when fresh
              (setf (claimore-current-mature family) fresh)
-             (return-from claimore-reserve (claimore-block-reserve space fresh bytes))))
+             (return-from %claimore-reserve (claimore-block-reserve space fresh bytes))))
          (values nil nil))))))
 
-;;; 7. Fine-Certified Bitmatrix Refresh & O(1) Dead-Block Retirement
+(defun claimore-reserve (family nursery bytes &key allow-grow)
+  (%claimore-reserve family nursery bytes allow-grow))
+
+;;; 7. Fine-Certified Bitmatrix Refresh (Including sb-points-to!) & O(1) Dead-Block Retirement
 (defun claimore-refresh-block-bitmatrix (family block)
-  "Refresh BLOCK's block-points-to and its row in mb-points-to (and sb-points-to if needed).
-Skips clean Fine-certified blocks AND blocks with no pointer deletions!"
+  "Refresh BLOCK's pooled nursery matrix (if any) and its row in mb-points-to.
+Skips clean Fine-certified blocks!"
   (when (block-fine-valid-p block)
     (incf (slot-value family 'fine-skips))
     (return-from claimore-refresh-block-bitmatrix nil))
   (let* ((space (claimore-space-of family))
          (mb (svref (claimore-space-metablocks space) (block-mb-index block)))
-         (eb (slot-value family 'edge-builder)))
-    (bm-clear-edges-preserving-diagonal (block-points-to block))
-    (bm-clear-row (mb-points-to mb) (block-local-index block) :preserve-diagonal t)
+         (eb (slot-value family 'edge-builder))
+         (bm (block-points-to block)))
+    (when bm
+      (bm-clear-edges-preserving-diagonal bm))
+    (%bm-clear-row (mb-points-to mb) (block-local-index block) t)
     (setf (edge-builder-update-rc eb) nil)
     (scan-block-objects space block eb)
-    (setf (block-deletion-dirty-p block) nil
-          (block-seal-generation block) (block-dirty-generation block))
+    (setf (block-deletion-dirty-p block) nil)
+    (when (or (eq (block-role block) :mature) (eq (block-role block) :large-start))
+      (when (zerop (block-dirty-generation block))
+        (setf (block-dirty-generation block) 1))
+      (setf (block-seal-generation block) (block-dirty-generation block)))
     t))
 
+(defun claimore-refresh-mb-sb-row (family mb)
+  "Rebuild MB's row in its superblock's sb-points-to matrix (eliminates sticky deleted SB edges!)."
+  (when (mb-sb-dirty-p mb)
+    (let* ((space (claimore-space-of family))
+           (blocks (claimore-space-blocks space))
+           (sb (svref (claimore-space-superblocks space) (mb-sb-index mb)))
+           (eb (slot-value family 'edge-builder))
+           (bstart (mb-block-start mb))
+           (bcount (mb-block-count mb)))
+      (%bm-clear-row (sb-points-to sb) (mb-local-index mb) t)
+      (setf (edge-builder-update-rc eb) nil)
+      (dotimes (k bcount)
+        (let* ((b (svref blocks (+ bstart k)))
+               (role (block-role b)))
+          (unless (or (eq role :free) (eq role :large-cont))
+            (scan-block-objects space b eb))))
+      (setf (mb-sb-dirty-p mb) nil))))
+
 (defun claimore-retire-dead-block (family block)
-  "Retire BLOCK back to :FREE. O(1) instant release with ZERO object scans when
-BLOCK has no outgoing cross-MB edges!"
+  "Retire BLOCK back to :FREE in O(1) with ZERO object scans when cross-mb-out-count == 0!"
   (let ((space (claimore-space-of family))
         (role (block-role block)))
     (unless (or (eq role :free) (eq role :large-cont))
-      ;; Only scan dying block if it actually emitted outgoing cross-MB/SB RC increments!
       (when (plusp (block-cross-mb-out-count block))
         (scan-block-objects space block (slot-value family 'rc-dec-visitor)))
       (when (eq role :nursery)
@@ -1407,114 +1692,118 @@ BLOCK has no outgoing cross-MB edges!"
       (claimore-release-block space block)
       (incf (slot-value family 'blocks-peeled)))))
 
-;;; 8. Zero-Scan 256x256 MGC Peeling (Intra-Block Lines, Metablock Blocks, Superblock MBs!)
+;;; 8. Zero-Scan 256x256 MGC Peeling + Real Line-Hole Recycling!
 (defun claimore-run-matrix-query (family bm init rwords out scratch)
-  "Run the collector's configured 256x256 bitmatrix query (:PEEL descending or :REACH ascending)."
   (if (eq (claimore-query-mode family) :reach)
       (bm-reach-live-set bm init rwords out scratch)
-      (bm-peel-live-set bm init rwords out scratch :max-passes (claimore-peel-pass-limit family))))
+      (%bm-peel-live-set bm init rwords out scratch (claimore-peel-pass-limit family))))
 
-(defun claimore-peel-single-block (family block roots)
-  "Zero-scan 256x256 matrix query inside BLOCK (which has 0 external/cross-block incoming edges).
-Uses O(1) occupied-lines word copy + bm-peel/bm-reach + batched O(dead-lines) sweeping!
-Returns dead object count."
+(defun claimore-peel-single-block (family block line-roots)
+  "Zero-scan 256x256 matrix query inside nursery BLOCK using pre-seeded LINE-ROOTS (no extra
+root walk!). Sweeps dead lines in batched O(dead-lines) and resets BLOCK's Immix line-hole
+recycler so freed lines are IMMEDIATELY reusable for allocation!"
   (declare (optimize (speed 3) (safety 1)))
-  (let* ((space (claimore-space-of family))
-         (bm (block-points-to block))
-         (bm-w (bm-words bm))
-         (rm (slot-value family 'root-marker))
-         (init (slot-value family 'peel-init))
-         (rwords (slot-value family 'peel-roots))
-         (out (slot-value family 'peel-out))
-         (scratch (slot-value family 'peel-scratch))
-         (rc-dec (slot-value family 'rc-dec-visitor))
-         (lcounts (block-line-live-counts block))
-         (olines (block-occupied-lines block))
-         (starts (block-starts block))
-         (gpl (the fixnum (claimore-space-grains-per-line space)))
-         (has-cross-mb (plusp (the (unsigned-byte 64) (block-cross-mb-out-count block))))
-         (peeled 0))
-    (declare (type (simple-array (unsigned-byte 64) (4)) init rwords out scratch olines)
-             (type (simple-array (unsigned-byte 64) (1024)) bm-w)
-             (type (simple-array (unsigned-byte 16) (256)) lcounts)
-             (type simple-bit-vector starts)
-             (type fixnum gpl peeled))
-    ;; O(1) 4-word copy of occupied lines!
-    (bm4-copy init olines)
-    (when (bm4-empty-p init)
+  (let ((bm (block-points-to block)))
+    (unless bm
       (return-from claimore-peel-single-block 0))
-    (setf (aref rwords 0) 0 (aref rwords 1) 0 (aref rwords 2) 0 (aref rwords 3) 0)
-    (setf (root-marker-target-block rm) block)
-    (map-root-references roots rm)
-    (setf (root-marker-target-block rm) nil)
-    ;; Matrix query (~1-5 us)!
-    (claimore-run-matrix-query family bm init rwords out scratch)
-    ;; Fast path: entire block peeled dead -> O(1) instant retirement!
-    (when (bm4-empty-p out)
-      (let ((all-dead (the fixnum (block-allocated-objects block))))
-        (claimore-retire-dead-block family block)
-        (return-from claimore-peel-single-block all-dead)))
-    ;; Sweep ONLY set bits in dead = init & ~out (batched, ZERO per-object calls)!
-    (let ((slen (length starts)))
-      (declare (type fixnum slen))
-      (dotimes (w 4)
-        (let ((dead (logandc2 (aref init w) (aref out w))))
-          (declare (type (unsigned-byte 64) dead))
-          (when (plusp dead)
-            ;; Clear all dead lines from occupied-lines in ONE instruction per 64-bit word!
-            (setf (aref olines w) (logandc2 (aref olines w) dead))
-            (let ((lo (ldb (byte 32 0) dead))
-                  (hi (ldb (byte 32 32) dead))
-                  (wbase (ash w 6)))
-              (declare (type (unsigned-byte 32) lo hi) (type fixnum wbase))
-              (loop while (plusp lo) do
-                (let* ((lsb (logand lo (- lo)))
-                       (line (+ wbase (1- (integer-length lsb))))
-                       (cnt (aref lcounts line)))
-                  (declare (type (unsigned-byte 32) lsb) (type (integer 0 255) line)
-                           (type (unsigned-byte 16) cnt))
-                  (setf lo (logand lo (1- lo)))
-                  (when (plusp cnt)
-                    (when has-cross-mb (scan-block-line-objects space block line rc-dec))
-                    (let* ((s0 (* line gpl))
-                           (s1 (min slen (+ s0 gpl)))
-                           (rbase (ash line 2)))
-                      (declare (type fixnum s0 s1 rbase))
-                      (fill starts 0 :start s0 :end s1)
+    (let* ((space (claimore-space-of family))
+           (bm-w (bm-words bm))
+           (init (slot-value family 'peel-init))
+           (out (slot-value family 'peel-out))
+           (scratch (slot-value family 'peel-scratch))
+           (rc-dec (slot-value family 'rc-dec-visitor))
+           (lcounts (block-line-live-counts block))
+           (scounts (block-line-span-counts block))
+           (olines (block-occupied-lines block))
+           (starts (block-starts block))
+           (gpl (the fixnum (claimore-space-grains-per-line space)))
+           (has-cross-mb (plusp (the (unsigned-byte 64) (block-cross-mb-out-count block))))
+           (peeled 0)
+           (freed-lines 0))
+      (declare (type (simple-array (unsigned-byte 64) (4)) init line-roots out scratch olines)
+               (type (simple-array (unsigned-byte 64) (1024)) bm-w)
+               (type (simple-array (unsigned-byte 16) (256)) lcounts scounts)
+               (type simple-bit-vector starts)
+               (type fixnum gpl peeled freed-lines))
+      (bm4-copy init olines)
+      (when (bm4-empty-p init)
+        (return-from claimore-peel-single-block 0))
+      (claimore-run-matrix-query family bm init line-roots out scratch)
+      (when (bm4-empty-p out)
+        (let ((all-dead (the fixnum (block-allocated-objects block))))
+          (claimore-retire-dead-block family block)
+          (return-from claimore-peel-single-block all-dead)))
+      (let ((slen (length starts)))
+        (declare (type fixnum slen))
+        (dotimes (w 4)
+          (let ((dead (logandc2 (aref init w) (aref out w))))
+            (declare (type (unsigned-byte 64) dead))
+            (when (plusp dead)
+              (setf (aref olines w) (logandc2 (aref olines w) dead))
+              (let ((lo (ldb (byte 32 0) dead))
+                    (hi (ldb (byte 32 32) dead))
+                    (wbase (ash w 6)))
+                (declare (type (unsigned-byte 32) lo hi) (type fixnum wbase))
+                (loop while (plusp lo) do
+                  (let* ((lsb (logand lo (- lo)))
+                         (line (+ wbase (1- (integer-length lsb))))
+                         (cnt (aref lcounts line)))
+                    (declare (type (unsigned-byte 32) lsb) (type (integer 0 255) line)
+                             (type (unsigned-byte 16) cnt))
+                    (setf lo (logand lo (1- lo)))
+                    (incf freed-lines)
+                    (setf (aref scounts line) 0)
+                    (let ((rbase (ash line 2)))
+                      (declare (type fixnum rbase))
                       (setf (aref bm-w rbase) 0 (aref bm-w (+ rbase 1)) 0
                             (aref bm-w (+ rbase 2)) 0 (aref bm-w (+ rbase 3)) 0))
-                    (setf (aref lcounts line) 0)
-                    (incf peeled cnt))))
-              (loop while (plusp hi) do
-                (let* ((lsb (logand hi (- hi)))
-                       (line (+ wbase 32 (1- (integer-length lsb))))
-                       (cnt (aref lcounts line)))
-                  (declare (type (unsigned-byte 32) lsb) (type (integer 0 255) line)
-                           (type (unsigned-byte 16) cnt))
-                  (setf hi (logand hi (1- hi)))
-                  (when (plusp cnt)
-                    (when has-cross-mb (scan-block-line-objects space block line rc-dec))
-                    (let* ((s0 (* line gpl))
-                           (s1 (min slen (+ s0 gpl)))
-                           (rbase (ash line 2)))
-                      (declare (type fixnum s0 s1 rbase))
-                      (fill starts 0 :start s0 :end s1)
+                    (when (plusp cnt)
+                      (when has-cross-mb (scan-block-line-objects space block line rc-dec))
+                      (let* ((s0 (* line gpl))
+                             (s1 (min slen (+ s0 gpl))))
+                        (declare (type fixnum s0 s1))
+                        (fill starts 0 :start s0 :end s1))
+                      (setf (aref lcounts line) 0)
+                      (incf peeled cnt))))
+                (loop while (plusp hi) do
+                  (let* ((lsb (logand hi (- hi)))
+                         (line (+ wbase 32 (1- (integer-length lsb))))
+                         (cnt (aref lcounts line)))
+                    (declare (type (unsigned-byte 32) lsb) (type (integer 0 255) line)
+                             (type (unsigned-byte 16) cnt))
+                    (setf hi (logand hi (1- hi)))
+                    (incf freed-lines)
+                    (setf (aref scounts line) 0)
+                    (let ((rbase (ash line 2)))
+                      (declare (type fixnum rbase))
                       (setf (aref bm-w rbase) 0 (aref bm-w (+ rbase 1)) 0
                             (aref bm-w (+ rbase 2)) 0 (aref bm-w (+ rbase 3)) 0))
-                    (setf (aref lcounts line) 0)
-                    (incf peeled cnt)))))))))
-    (when (plusp peeled)
-      (setf (block-allocated-objects block)
-            (the fixnum (- (the fixnum (block-allocated-objects block)) peeled)))
-      (adjust-allocated-count space (- peeled))
-      (block-mark-dirty block))
-    (when (zerop (the fixnum (block-allocated-objects block)))
-      (claimore-retire-dead-block family block))
-    peeled))
+                    (when (plusp cnt)
+                      (when has-cross-mb (scan-block-line-objects space block line rc-dec))
+                      (let* ((s0 (* line gpl))
+                             (s1 (min slen (+ s0 gpl))))
+                        (declare (type fixnum s0 s1))
+                        (fill starts 0 :start s0 :end s1))
+                      (setf (aref lcounts line) 0)
+                      (incf peeled cnt)))))))))
+      (when (plusp peeled)
+        (setf (block-allocated-objects block)
+              (the fixnum (- (the fixnum (block-allocated-objects block)) peeled)))
+        (adjust-allocated-count space (- peeled))
+        (block-mark-dirty block))
+      (cond
+        ((zerop (the fixnum (block-allocated-objects block)))
+         (claimore-retire-dead-block family block))
+        ((plusp freed-lines)
+         ;; Reset Immix-style line-hole recycler so freed lines are IMMEDIATELY allocatable!
+         (setf (block-recyclable-lines block)
+               (min 256 (+ (the fixnum (block-recyclable-lines block)) freed-lines)))
+         (claimore-block-reset-hole-cursor space block)
+         (incf (slot-value family 'lines-recycled) freed-lines)))
+      peeled)))
 
-(defun claimore-peel-metablock (family mb block-roots &optional nursery-id (mature-only nil))
-  "Zero-scan descending peel on MB's 256x256 mb-points-to over NURSERY-ID's blocks,
-mature-only blocks, or all non-free blocks in MB. Returns count of peeled dead blocks."
+(defun claimore-peel-metablock (family mb block-roots nursery-id mature-only)
+  "Zero-scan points-to peel on MB's 256x256 mb-points-to. Returns count of peeled dead blocks."
   (let* ((space (claimore-space-of family))
          (blocks (claimore-space-blocks space))
          (init (slot-value family 'peel-init))
@@ -1548,16 +1837,14 @@ mature-only blocks, or all non-free blocks in MB. Returns count of peeled dead b
               (bm4-set-bit init k)))))
       (unless any-cand
         (return-from claimore-peel-metablock 0)))
-    ;; Any candidate block with a root, external-rc > 0, or incoming edge from outside INIT is a root!
     (dotimes (k bcount)
       (when (bm4-bit-p init k)
         (let ((b (svref blocks (+ bstart k))))
           (when (or (= 1 (sbit block-roots (block-index b)))
                     (plusp (block-external-rc b))
-                    (bm-column-nonempty-p mb-pt k :exclude-words init :limit bcount :active-words mb-occ))
+                    (%bm-column-nonempty-p mb-pt k init -1 bcount mb-occ))
             (bm4-set-bit rwords k)))))
     (claimore-run-matrix-query family mb-pt init rwords out scratch)
-    ;; Reclaim every block in INIT that peeled to 0!
     (dotimes (k bcount freed)
       (when (and (bm4-bit-p init k) (not (bm4-bit-p out k)))
         (let ((b (svref blocks (+ bstart k))))
@@ -1565,8 +1852,7 @@ mature-only blocks, or all non-free blocks in MB. Returns count of peeled dead b
           (incf freed))))))
 
 (defun claimore-peel-superblock (family sb mb-roots)
-  "Level-3 Superblock peel on SB's 256x256 sb-points-to! When SB has 0 external-rc from other
-superblocks, peels unreachable metablocks in O(1) and retires all dead mature/large blocks in them."
+  "Level-3 Superblock peel on SB's 256x256 sb-points-to! Retires dead mature metablocks in O(1)."
   (let* ((space (claimore-space-of family))
          (mbs (claimore-space-metablocks space))
          (blocks (claimore-space-blocks space))
@@ -1583,9 +1869,14 @@ superblocks, peels unreachable metablocks in O(1) and retires all dead mature/la
              (type (simple-array (unsigned-byte 64) (4)) init rwords out scratch sb-occ))
     (when (or (plusp (sb-external-rc sb)) (bm4-empty-p sb-occ))
       (return-from claimore-peel-superblock 0))
+    ;; Refresh sb-points-to rows ONLY for deletion-dirty metablocks in SB!
+    (dotimes (k mcount)
+      (when (bm4-bit-p sb-occ k)
+        (let ((mb (svref mbs (+ mstart k))))
+          (when (mb-sb-dirty-p mb)
+            (claimore-refresh-mb-sb-row family mb)))))
     (setf (aref init 0) 0 (aref init 1) 0 (aref init 2) 0 (aref init 3) 0
           (aref rwords 0) 0 (aref rwords 1) 0 (aref rwords 2) 0 (aref rwords 3) 0)
-    ;; Candidate MBs: occupied MBs containing NO :NURSERY blocks (pure mature/large MBs).
     (let ((any-cand nil))
       (dotimes (k mcount)
         (when (bm4-bit-p sb-occ k)
@@ -1600,15 +1891,13 @@ superblocks, peels unreachable metablocks in O(1) and retires all dead mature/la
               (bm4-set-bit init k)))))
       (unless any-cand
         (return-from claimore-peel-superblock 0)))
-    ;; Pin any candidate MB with a root or incoming edge from outside INIT!
     (dotimes (k mcount)
       (when (bm4-bit-p init k)
         (let ((mb (svref mbs (+ mstart k))))
           (when (or (= 1 (sbit mb-roots (mb-index mb)))
-                    (bm-column-nonempty-p sb-pt k :exclude-words init :limit mcount :active-words sb-occ))
+                    (%bm-column-nonempty-p sb-pt k init -1 mcount sb-occ))
             (bm4-set-bit rwords k)))))
     (claimore-run-matrix-query family sb-pt init rwords out scratch)
-    ;; Retire every dead metablock in INIT that peeled to 0!
     (dotimes (k mcount freed-mbs)
       (when (and (bm4-bit-p init k) (not (bm4-bit-p out k)))
         (let ((mb (svref mbs (+ mstart k))))
@@ -1619,7 +1908,7 @@ superblocks, peels unreachable metablocks in O(1) and retires all dead mature/la
           (incf freed-mbs)
           (incf (slot-value family 'mbs-peeled)))))))
 
-;;; 9. Tier-2 OVC Exact Tracing Compaction + Generational Promotion (Nursery -> Mature!)
+;;; 9. Tier-2 OVC Compaction + Generational Promotion (O(nursery + targets), ZERO Full-Heap Scans!)
 (defun claimore-ovc-push (family nursery addr)
   (declare (type (unsigned-byte 64) addr))
   (if nursery
@@ -1653,8 +1942,16 @@ superblocks, peels unreachable metablocks in O(1) and retires all dead mature/la
               (values (aref (slot-value family 'ovc-work) idx) t))
             (values 0 nil)))))
 
+(defun claimore-ovc-register-target (family block)
+  (unless (block-ovc-target-p block)
+    (setf (block-ovc-target-p block) t)
+    (let ((vec (slot-value family 'ovc-targets))
+          (n (slot-value family 'ovc-target-count)))
+      (declare (type simple-vector vec) (type fixnum n))
+      (setf (svref vec n) block
+            (slot-value family 'ovc-target-count) (1+ n)))))
+
 (defun claimore-ovc-pin-in-place (family nursery addr)
-  "Mark CSet object at ADDR as pinned / evacuation-failed and enqueue it for slot scanning."
   (declare (type (unsigned-byte 64) addr))
   (let* ((space (claimore-space-of family))
          (gidx (claimore-grain-index-of space addr))
@@ -1667,27 +1964,11 @@ superblocks, peels unreachable metablocks in O(1) and retires all dead mature/la
   (values))
 
 (defun claimore-rebuild-block-metadata (space block edge-builder update-rc)
-  "Rebuild BLOCK's exact line counts, occupied lines, diagonal bits, block-points-to,
+  "Rebuild BLOCK's exact line counts, spanning counts, pooled nursery matrix (if any),
 mb-points-to row, and Fine seal."
-  (let ((mb (svref (claimore-space-metablocks space) (block-mb-index block)))
-        (starts (block-starts block))
-        (bbase (block-base block))
-        (gshift (claimore-space-grain-shift space))
-        (lcounts (block-line-live-counts block))
-        (olines (block-occupied-lines block))
-        (bm (block-points-to block)))
-    (declare (type simple-bit-vector starts) (type fixnum gshift))
-    (bm-clear bm)
-    (fill olines 0)
-    (fill lcounts 0)
-    (loop for idx = (position 1 starts) then (position 1 starts :start (1+ idx))
-          while idx do
-      (let ((line (claimore-line-of space block (+ bbase (ash idx gshift)))))
-        (when (zerop (aref lcounts line))
-          (bm4-set-bit olines line)
-          (bm-set-diagonal-bit bm line 1))
-        (incf (aref lcounts line))))
-    (bm-clear-row (mb-points-to mb) (block-local-index block) :preserve-diagonal t)
+  (let ((mb (svref (claimore-space-metablocks space) (block-mb-index block))))
+    (claimore-repopulate-block-lines space block)
+    (%bm-clear-row (mb-points-to mb) (block-local-index block) t)
     (setf (edge-builder-update-rc edge-builder) update-rc)
     (scan-block-objects space block edge-builder)
     (setf (block-deletion-dirty-p block) nil)
@@ -1698,37 +1979,32 @@ mb-points-to row, and Fine seal."
   (values))
 
 (defun claimore-ovc-alloc-target (family nursery bytes promote-p next-age)
-  "Allocate an OVC target slot. When PROMOTE-P or NURSERY is NIL, allocates in :MATURE!"
   (let ((space (claimore-space-of family)))
     (if (and nursery (not promote-p))
         (let ((nid (nursery-id nursery))
               (cur (nursery-current-block nursery)))
-          (when (and cur (eq (block-role cur) :nursery)
-                     (not (block-in-cset-p cur))
-                     (<= bytes (claimore-block-bump-available cur)))
-            (when (> next-age (block-age cur))
-              (setf (block-age cur) next-age))
+          (when (and cur (eq (block-role cur) :nursery) (block-ovc-target-p cur)
+                     (not (block-in-cset-p cur)))
             (multiple-value-bind (addr ok) (claimore-block-reserve space cur bytes)
-              (when ok (return-from claimore-ovc-alloc-target (values addr cur)))))
-          (let ((fresh (claimore-acquire-free-block space :nursery :owner-nursery nid :age next-age)))
+              (when ok
+                (when (> next-age (block-age cur)) (setf (block-age cur) next-age))
+                (return-from claimore-ovc-alloc-target (values addr cur)))))
+          (let ((fresh (%claimore-acquire-free-block space :nursery nid next-age)))
             (when fresh
               (nursery-track-block nursery fresh)
-              (setf (block-ovc-target-p fresh) t
-                    (nursery-current-block nursery) fresh)
+              (claimore-ovc-register-target family fresh)
+              (setf (nursery-current-block nursery) fresh)
               (multiple-value-bind (addr ok) (claimore-block-reserve space fresh bytes)
                 (when ok (return-from claimore-ovc-alloc-target (values addr fresh)))))))
-        ;; Promote into :MATURE (or compacting mature space)!
         (let ((cur (claimore-current-mature family)))
-          (when (and cur (eq (block-role cur) :mature)
-                     (not (block-in-cset-p cur))
-                     (block-ovc-target-p cur)
-                     (<= bytes (claimore-block-bump-available cur)))
+          (when (and cur (eq (block-role cur) :mature) (block-ovc-target-p cur)
+                     (not (block-in-cset-p cur)))
             (multiple-value-bind (addr ok) (claimore-block-reserve space cur bytes)
               (when ok (return-from claimore-ovc-alloc-target (values addr cur)))))
-          (let ((fresh (claimore-acquire-free-block space :mature)))
+          (let ((fresh (%claimore-acquire-free-block space :mature nil 0)))
             (when fresh
-              (setf (block-ovc-target-p fresh) t
-                    (claimore-current-mature family) fresh)
+              (claimore-ovc-register-target family fresh)
+              (setf (claimore-current-mature family) fresh)
               (multiple-value-bind (addr ok) (claimore-block-reserve space fresh bytes)
                 (when ok (return-from claimore-ovc-alloc-target (values addr fresh))))))))
     (values nil nil)))
@@ -1781,8 +2057,6 @@ mb-points-to row, and Fine seal."
          (new (claimore-ovc-trace-ref v old)))
     (unless (eql old new)
       (store-reference owner location new)
-      ;; If repairing a heap slot in a pre-existing non-CSet, non-target block during
-      ;; nursery OVC, apply exact cross-MB/SB RC delta and mark dirty for bitmatrix refresh!
       (let* ((family (slot-value v 'family))
              (model (collector-model family))
              (space (claimore-space-of family)))
@@ -1793,18 +2067,18 @@ mb-points-to row, and Fine seal."
                 (unless (or (block-in-cset-p src-b) (block-ovc-target-p src-b))
                   (block-mark-dirty src-b)
                   (setf (block-deletion-dirty-p src-b) t)
+                  (let ((mb (svref (claimore-space-metablocks space) (block-mb-index src-b))))
+                    (setf (mb-sb-dirty-p mb) t))
                   (multiple-value-bind (old-addr old-ptr) (reference-address model old)
                     (when old-ptr
                       (claimore-drop-edge-rc space src-addr old-addr)))
                   (multiple-value-bind (dst-addr dst-ptr) (reference-address model new)
                     (when dst-ptr
-                      (claimore-record-edge space src-addr dst-addr :update-rc t))))))))))
+                      (%claimore-record-edge space src-addr dst-addr t))))))))))
     new))
 
 (defun claimore-run-nursery-ovc (family nursery roots)
-  "Run exact OVC tracing compaction & generational promotion over NURSERY's unshared blocks.
-Aged survivors (>= tenuring-threshold) promote directly into :MATURE; breaks dead cycles,
-handles pinned/evac-failed objects safely, and preserves exact 64-bit block & SB external-rc."
+  "O(nursery + targets) OVC compaction & generational promotion (ZERO full-heap block scans!)."
   (let* ((space (claimore-space-of family))
          (blocks (claimore-space-blocks space))
          (mbs (claimore-space-metablocks space))
@@ -1816,26 +2090,30 @@ handles pinned/evac-failed objects safely, and preserves exact 64-bit block & SB
          (owned (nursery-owned-blocks nursery))
          (ocount (nursery-owned-count nursery))
          (mb-seen (slot-value family 'mb-seen))
+         (scratch (slot-value family 'block-scratch))
          (cset-count 0))
-    (declare (type simple-vector blocks mbs owned) (type simple-bit-vector ebits mb-seen)
+    (declare (type simple-vector blocks mbs owned scratch) (type simple-bit-vector ebits mb-seen)
              (type fixnum gshift ocount cset-count))
     (when (zerop ocount)
       (return-from claimore-run-nursery-ovc nil))
     (when (slot-value family 'evac-failed-any)
       (fill ebits 0)
       (setf (slot-value family 'evac-failed-any) nil))
-    (dotimes (i (length blocks))
-      (let ((b (svref blocks i)))
-        (setf (block-in-cset-p b) nil
-              (block-ovc-target-p b) nil)))
     (setf (nursery-current-block nursery) nil
           (slot-value nursery 'ovc-work-count) 0
           (slot-value nursery 'ovc-work-overflow) nil
+          (slot-value family 'ovc-target-count) 0
           (ovc-visitor-nursery ov) nursery)
-    ;; Inspect ONLY the metablocks touched by NURSERY's owned blocks!
-    (fill mb-seen 0)
+    ;; Snapshot current owned blocks (since OVC target acquisition appends to OWNED).
     (dotimes (j ocount)
-      (let* ((ob (svref owned j))
+      (let ((b (svref owned j)))
+        (setf (block-in-cset-p b) nil
+              (block-ovc-target-p b) nil
+              (sbit mb-seen (block-mb-index b)) 0
+              (svref scratch j) b)))
+    ;; Select unshared CSet blocks ONLY over MBs touched by NURSERY!
+    (dotimes (j ocount)
+      (let* ((ob (svref scratch j))
              (mi (block-mb-index ob)))
         (when (zerop (sbit mb-seen mi))
           (setf (sbit mb-seen mi) 1)
@@ -1854,25 +2132,23 @@ handles pinned/evac-failed objects safely, and preserves exact 64-bit block & SB
               (when (bm4-bit-p init k)
                 (let ((b (svref blocks (+ bstart k))))
                   (when (and (zerop (block-external-rc b))
-                             (not (bm-column-nonempty-p (mb-points-to mb) k
-                                                        :exclude-words init :limit bcount
-                                                        :active-words mb-occ)))
+                             (not (%bm-column-nonempty-p (mb-points-to mb) k init -1 bcount mb-occ)))
                     (setf (block-in-cset-p b) t)
                     (incf cset-count)))))))))
     (when (plusp cset-count)
       ;; Drop old outgoing cross-MB/SB RCs from CSet blocks BEFORE forwarding overwrites headers!
       (let ((rc-dec (slot-value family 'rc-dec-visitor)))
         (dotimes (j ocount)
-          (let ((b (svref owned j)))
+          (let ((b (svref scratch j)))
             (when (and (block-in-cset-p b) (plusp (block-cross-mb-out-count b)))
               (scan-block-objects space b rc-dec)))))
-      ;; Trace from NURSERY roots + any pre-existing non-CSet blocks of NURSERY.
+      ;; Trace from NURSERY roots + pre-existing non-CSet blocks of NURSERY.
       (map-root-references roots ov)
       (dotimes (j ocount)
-        (let ((b (svref owned j)))
-          (when (and (not (block-in-cset-p b)) (not (block-ovc-target-p b)))
+        (let ((b (svref scratch j)))
+          (unless (block-in-cset-p b)
             (scan-block-objects space b ov))))
-      ;; Drain OVC evacuated & pinned-in-place work until empty (with overflow safety).
+      ;; Drain OVC evacuated & pinned-in-place work (overflow scans ONLY owned + ovc-targets!).
       (loop
         (loop
           (multiple-value-bind (addr ok) (claimore-ovc-pop family nursery)
@@ -1880,83 +2156,81 @@ handles pinned/evac-failed objects safely, and preserves exact 64-bit block & SB
             (map-object-references model (reference-at model addr) ov)))
         (unless (slot-value nursery 'ovc-work-overflow) (return))
         (setf (slot-value nursery 'ovc-work-overflow) nil)
-        (dotimes (i (length blocks))
-          (let ((b (svref blocks i)))
-            (cond
-              ((block-ovc-target-p b)
-               (scan-block-objects space b ov))
-              ((and (eq (block-role b) :nursery) (eql (block-owner-nursery b) nid))
-               (if (block-in-cset-p b)
-                   (when (slot-value family 'evac-failed-any)
-                     (let ((starts (block-starts b)) (bbase (block-base b)))
-                       (loop for idx = (position 1 starts) then (position 1 starts :start (1+ idx))
-                             while idx do
-                         (let ((addr (+ bbase (ash idx gshift))))
-                           (when (= 1 (sbit ebits (claimore-grain-index-of space addr)))
-                             (map-object-references model (reference-at model addr) ov))))))
-                   (scan-block-objects space b ov)))))))
-      ;; 1. Fresh OVC target blocks (both :NURSERY survivors & promoted :MATURE blocks!):
-      ;;    rebuild diagonal/bitmatrix + ADD exact live cross-MB/SB RCs!
+        (let ((tvec (slot-value family 'ovc-targets))
+              (tcnt (slot-value family 'ovc-target-count)))
+          (dotimes (ti tcnt)
+            (scan-block-objects space (svref tvec ti) ov)))
+        (dotimes (j ocount)
+          (let ((b (svref scratch j)))
+            (if (block-in-cset-p b)
+                (when (slot-value family 'evac-failed-any)
+                  (let ((starts (block-starts b)) (bbase (block-base b)))
+                    (loop for idx = (position 1 starts) then (position 1 starts :start (1+ idx))
+                          while idx do
+                      (let ((addr (+ bbase (ash idx gshift))))
+                        (when (= 1 (sbit ebits (claimore-grain-index-of space addr)))
+                          (map-object-references model (reference-at model addr) ov))))))
+                (scan-block-objects space b ov)))))
+      ;; 1. Fresh OVC target blocks (O(targets), NEVER scanning whole heap!): rebuild & ADD RCs!
       ;; 2. Pre-existing dirty non-CSet nursery blocks: refresh bitmatrix ONLY (:update-rc nil)!
-      ;; 3. CSet blocks: clear forwarded & dead starts; retain only live pinned/evac-failed starts!
+      ;; 3. CSet blocks: release or retain pinned survivors!
       (let ((eb (slot-value family 'edge-builder))
-            (scratch (slot-value family 'block-scratch))
-            (cset-n 0))
-        ;; Snapshot CSet blocks before releasing mutates nursery-owned-blocks.
-        (dotimes (i (length blocks))
-          (let ((b (svref blocks i)))
-            (cond
-              ((block-ovc-target-p b)
-               (claimore-rebuild-block-metadata space b eb t)
-               (setf (block-ovc-target-p b) nil))
-              ((and (eq (block-role b) :nursery) (eql (block-owner-nursery b) nid))
-               (if (block-in-cset-p b)
-                   (progn (setf (svref scratch cset-n) b) (incf cset-n))
-                   (when (block-deletion-dirty-p b)
-                     (claimore-rebuild-block-metadata space b eb nil)))))))
-        (dotimes (k cset-n)
-          (let* ((b (svref scratch k))
-                 (starts (block-starts b))
-                 (bbase (block-base b))
-                 (pinned-any nil))
-            (setf (svref scratch k) nil)
-            (loop for idx = (position 1 starts) then (position 1 starts :start (1+ idx))
-                  while idx do
-              (let ((addr (+ bbase (ash idx gshift))))
-                (if (and (slot-value family 'evac-failed-any)
-                         (= 1 (sbit ebits (claimore-grain-index-of space addr))))
-                    (setf pinned-any t)
-                    (claimore-clear-start space b addr))))
-            (if pinned-any
-                (progn
-                  (setf (block-in-cset-p b) nil
-                        (block-cross-mb-out-count b) 0
-                        (block-cross-sb-out-count b) 0)
-                  (claimore-rebuild-block-metadata space b eb t))
-                (progn
-                  (nursery-untrack-block nursery b)
-                  (claimore-release-block space b)))))
+            (tvec (slot-value family 'ovc-targets))
+            (tcnt (slot-value family 'ovc-target-count)))
+        (dotimes (ti tcnt)
+          (let ((b (svref tvec ti)))
+            (setf (svref tvec ti) nil)
+            (claimore-rebuild-block-metadata space b eb t)
+            (setf (block-ovc-target-p b) nil)))
+        (setf (slot-value family 'ovc-target-count) 0)
+        (dotimes (j ocount)
+          (let ((b (svref scratch j)))
+            (setf (svref scratch j) nil)
+            (if (block-in-cset-p b)
+                (let ((starts (block-starts b))
+                      (bbase (block-base b))
+                      (pinned-any nil))
+                  (loop for idx = (position 1 starts) then (position 1 starts :start (1+ idx))
+                        while idx do
+                    (let ((addr (+ bbase (ash idx gshift))))
+                      (if (and (slot-value family 'evac-failed-any)
+                               (= 1 (sbit ebits (claimore-grain-index-of space addr))))
+                          (setf pinned-any t)
+                          (claimore-clear-start space b addr))))
+                  (if pinned-any
+                      (progn
+                        (setf (block-in-cset-p b) nil
+                              (block-cross-mb-out-count b) 0
+                              (block-cross-sb-out-count b) 0)
+                        (claimore-rebuild-block-metadata space b eb t)
+                        (claimore-block-reset-hole-cursor space b))
+                      (progn
+                        (nursery-untrack-block nursery b)
+                        (claimore-release-block space b))))
+                (when (block-deletion-dirty-p b)
+                  (claimore-rebuild-block-metadata space b eb nil)))))
         (setf (edge-builder-update-rc eb) nil)
         (incf (slot-value nursery 'ovc-collections))
         (incf (slot-value family 'ovc-pauses))))
-    ;; Clean up transient OVC state.
+    ;; Clean up transient OVC flags when cset-count was 0.
+    (when (zerop cset-count)
+      (dotimes (j ocount)
+        (let ((b (svref scratch j)))
+          (setf (svref scratch j) nil
+                (block-in-cset-p b) nil))))
     (when (slot-value family 'evac-failed-any)
       (fill ebits 0)
       (setf (slot-value family 'evac-failed-any) nil))
-    (dotimes (i (length blocks))
-      (let ((b (svref blocks i)))
-        (setf (block-in-cset-p b) nil
-              (block-ovc-target-p b) nil)))
     (setf (ovc-visitor-nursery ov) nil)))
 
-;;; 10. Thread-Owned Nursery Collection (TRUE Zero-Scan MGC + OVC Compaction/Promotion!)
-(defun claimore-collect-nursery (family nursery roots &key (mode :auto) (acquire-stop t))
-  "Collect thread-owned NURSERY under a scoped (:ENTITIES #(nursery-id)) stop (or full protection
-on non-scoped domains).
-MODE :MGC runs TRUE zero-scan MGC: relies directly on the write-barrier-maintained 256x256
-bitmatrices with ZERO pre-peel object rescanning and O(1)/O(dead-lines) reclamation!
-MODE :OVC runs exact tracing compaction + generational promotion to :MATURE.
-MODE :AUTO runs zero-scan MGC first and falls back to OVC if 0 blocks were freed while full."
+;;; 10. Thread-Owned Nursery Collection (Single Root Pass + Zero-Scan MGC + Line Reuse + Auto Escape Promotion!)
+(defun %claimore-collect-nursery (family nursery roots mode acquire-stop)
+  "Positional fixed-arity nursery collection core (Snowgrave BIND-ENTRY compatible!).
+1. Single MAP-ROOT-REFERENCES pass populates block-roots + per-block line-roots.
+2. Zero-scan MGC peels dead blocks (O(1)) & dead lines (resetting Immix line-hole recycler!).
+3. Escaped nursery blocks (block-escaped-p / mature incoming edge) promote in O(1) via
+   CLAIMORE-PROMOTE-BLOCK so escaped blocks NEVER jam the nursery!
+4. Tier-2 OVC runs only if :OVC or (:AUTO with no reusable hole/bump space & nursery full)."
   (when (eq (collector-phase family) :failed)
     (error 'clamsara-error :message "Claimore collector is poisoned after a failed collection"))
   (let* ((domain (collector-domain family))
@@ -1978,12 +2252,11 @@ MODE :AUTO runs zero-scan MGC first and falls back to OVC if 0 blocks were freed
          (progn
            (when acquire-stop
              (if scoped-p
-                 (acquire-scoped-protection domain stop-owner stop-scope)
+                 (%acquire-scoped-protection domain stop-owner stop-scope)
                  (acquire-protection domain stop-owner))
              (setf stop-acquired t))
-           (when (and (member mode '(:auto :mgc))
+           (when (and (or (eq mode :auto) (eq mode :mgc))
                       (plusp (nursery-owned-count nursery)))
-             ;; TRUE ZERO-SCAN MGC: NO object rescanning! Bitmatrices are live-maintained by barrier!
              (let* ((rm (slot-value family 'root-marker))
                     (broots (slot-value family 'block-roots))
                     (mroots (slot-value family 'mb-roots))
@@ -1991,53 +2264,69 @@ MODE :AUTO runs zero-scan MGC first and falls back to OVC if 0 blocks were freed
                     (mb-seen (slot-value family 'mb-seen))
                     (owned (nursery-owned-blocks nursery))
                     (ocount (nursery-owned-count nursery))
+                    (lroots (nursery-line-roots nursery))
                     (scratch (slot-value family 'block-scratch)))
                (declare (type simple-bit-vector broots mroots sroots mb-seen)
-                        (type simple-vector owned scratch)
+                        (type simple-vector owned lroots scratch)
                         (type fixnum ocount))
-               ;; Clear ONLY roots for nursery's owned blocks & their MBs/SBs (O(nursery blocks)!).
+               ;; Clear ONLY nursery's owned blocks & their per-slot line-roots (O(nursery blocks)!).
                (dotimes (j ocount)
-                 (let ((b (svref owned j)))
-                   (setf (sbit broots (block-index b)) 0
+                 (let ((b (svref owned j))
+                       (lr (svref lroots j)))
+                   (setf (block-nursery-slot b) j
+                         (sbit broots (block-index b)) 0
                          (sbit mroots (block-mb-index b)) 0
                          (sbit sroots (block-sb-index b)) 0
                          (sbit mb-seen (block-mb-index b)) 0
+                         (aref lr 0) 0 (aref lr 1) 0 (aref lr 2) 0 (aref lr 3) 0
                          (svref scratch j) b)))
-               (setf (root-marker-target-block rm) nil)
+               ;; SINGLE MAP-ROOT-REFERENCES PASS for the entire pause!
+               (setf (root-marker-nursery-line-roots rm) lroots)
                (map-root-references roots rm)
-               (setf mutated t)
-               ;; 1. Coarse metablock-level descending peel ONLY over MBs touched by this nursery!
+               (setf (root-marker-nursery-line-roots rm) nil
+                     mutated t)
+               ;; 1. Coarse metablock-level peel ONLY over MBs touched by this nursery!
                (dotimes (j ocount)
                  (let* ((b (svref scratch j))
                         (mi (block-mb-index b)))
                    (when (zerop (sbit mb-seen mi))
                      (setf (sbit mb-seen mi) 1)
-                     (incf peeled-blocks (claimore-peel-metablock family (svref mbs mi) broots nid)))))
-               ;; 2. Fine intra-block 256x256 descending peel ONLY on isolated surviving nursery blocks!
+                     (incf peeled-blocks (claimore-peel-metablock family (svref mbs mi) broots nid nil)))))
+               ;; 2. Fine intra-block peel + line-hole recycling on isolated surviving nursery blocks!
                (dotimes (j ocount)
                  (let ((b (svref scratch j)))
                    (setf (svref scratch j) nil)
-                   (when (and (eq (block-role b) :nursery)
-                              (eql (block-owner-nursery b) nid)
-                              (zerop (block-external-rc b)))
-                     (let ((mb (svref mbs (block-mb-index b))))
-                       (unless (bm-column-nonempty-p (mb-points-to mb) (block-local-index b)
-                                                     :exclude (block-local-index b)
-                                                     :limit (mb-block-count mb)
-                                                     :active-words (mb-occupied-blocks mb))
-                         (let ((before-free (claimore-space-free-count space)))
-                           (incf peeled-objs (claimore-peel-single-block family b roots))
-                           (when (> (claimore-space-free-count space) before-free)
-                             (incf peeled-blocks)))))))))
+                   (when (and (eq (block-role b) :nursery) (eql (block-owner-nursery b) nid))
+                     (cond
+                       ((and (zerop (block-external-rc b))
+                             (not (%bm-column-nonempty-p (mb-points-to (svref mbs (block-mb-index b)))
+                                                         (block-local-index b)
+                                                         nil (block-local-index b)
+                                                         (mb-block-count (svref mbs (block-mb-index b)))
+                                                         (mb-occupied-blocks (svref mbs (block-mb-index b))))))
+                        (let ((before-free (claimore-space-free-count space)))
+                          (incf peeled-objs (claimore-peel-single-block family b (svref lroots j)))
+                          (when (> (claimore-space-free-count space) before-free)
+                            (incf peeled-blocks))))
+                       ;; 3. Escaped nursery block (mature -> nursery!) promotes in O(1) to :MATURE!
+                       ((and (eq mode :auto) (block-escaped-p b))
+                        (claimore-promote-block family b)))))))
              (incf (slot-value nursery 'peeled-objects) peeled-objs)
              (incf (slot-value nursery 'mgc-collections))
              (incf (slot-value family 'mgc-pauses)))
-           ;; 3. Tier-2 OVC compaction + promotion if requested or MGC freed 0 blocks while nursery is full!
+           ;; 4. Tier-2 OVC compaction only if :OVC or (:AUTO and no reusable hole/bump space while full)!
            (when (or (eq mode :ovc)
                      (and (eq mode :auto)
                           (zerop peeled-blocks)
                           (>= (nursery-owned-count nursery)
-                              (slot-value nursery 'max-nursery-blocks))))
+                              (slot-value nursery 'max-nursery-blocks))
+                          (let ((owned (nursery-owned-blocks nursery))
+                                (ocount (nursery-owned-count nursery))
+                                (any-recyclable nil))
+                            (dotimes (j ocount (not any-recyclable))
+                              (when (claimore-block-has-free-space-p (svref owned j))
+                                (setf any-recyclable t)
+                                (return nil))))))
              (setf mutated t)
              (claimore-run-nursery-ovc family nursery roots))
            (setf completed t))
@@ -2052,9 +2341,13 @@ MODE :AUTO runs zero-scan MGC first and falls back to OVC if 0 blocks were freed
              (release-protection domain stop-owner)))))
     (values peeled-blocks peeled-objs)))
 
-;;; 11. Real Mature Generation Collection (3-Level Peeling + Fine Certification + Optional Compaction!)
-(defun claimore-compact-mature-blocks (family roots &key compact-fine)
-  "Compact sparse :MATURE blocks via OVC (skipping clean Fine blocks unless COMPACT-FINE)."
+(defun claimore-collect-nursery (family nursery roots &key (mode :auto) (acquire-stop t))
+  (%claimore-collect-nursery family nursery roots mode acquire-stop))
+
+;;; 11. Real Mature Generation Collection (3-Level Peeling + Fine Skipping + Fine-Preserving Compaction!)
+(defun claimore-compact-mature-blocks (family roots compact-fine)
+  "Compact sparse :MATURE blocks via OVC (skipping clean Fine blocks unless COMPACT-FINE).
+Rebuilds metadata ONLY on newly written target blocks (NEVER re-scanning untouched Fine blocks!)."
   (let* ((space (claimore-space-of family))
          (blocks (claimore-space-blocks space))
          (model (collector-model family))
@@ -2070,6 +2363,7 @@ MODE :AUTO runs zero-scan MGC first and falls back to OVC if 0 blocks were freed
     (when (slot-value family 'evac-failed-any)
       (fill ebits 0)
       (setf (slot-value family 'evac-failed-any) nil))
+    (setf (slot-value family 'ovc-target-count) 0)
     (dotimes (i (length blocks))
       (let ((b (svref blocks i)))
         (setf (block-in-cset-p b) nil
@@ -2080,6 +2374,13 @@ MODE :AUTO runs zero-scan MGC first and falls back to OVC if 0 blocks were freed
           (incf compact-count))))
     (when (zerop compact-count)
       (return-from claimore-compact-mature-blocks 0))
+    ;; Drop old outgoing cross-MB/SB RCs from compacted CSet blocks when NOT doing full rebuild!
+    (unless compact-fine
+      (let ((rc-dec (slot-value family 'rc-dec-visitor)))
+        (dotimes (i compact-count)
+          (let ((b (svref scratch i)))
+            (when (plusp (block-cross-mb-out-count b))
+              (scan-block-objects space b rc-dec))))))
     (setf (claimore-current-mature family) nil
           (slot-value family 'ovc-work-count) 0
           (slot-value family 'ovc-work-overflow) nil
@@ -2099,49 +2400,65 @@ MODE :AUTO runs zero-scan MGC first and falls back to OVC if 0 blocks were freed
           (map-object-references model (reference-at model addr) ov)))
       (unless (slot-value family 'ovc-work-overflow) (return))
       (setf (slot-value family 'ovc-work-overflow) nil)
-      (dotimes (i (length blocks))
-        (let ((b (svref blocks i)))
-          (cond
-            ((block-ovc-target-p b)
-             (scan-block-objects space b ov))
-            ((and (block-in-cset-p b) (slot-value family 'evac-failed-any))
-             (let ((starts (block-starts b)) (bbase (block-base b)))
-               (loop for idx = (position 1 starts) then (position 1 starts :start (1+ idx))
-                     while idx do
-                 (let ((addr (+ bbase (ash idx gshift))))
-                   (when (= 1 (sbit ebits (claimore-grain-index-of space addr)))
-                     (map-object-references model (reference-at model addr) ov))))))))))
-    (dotimes (i compact-count)
-      (let ((b (svref scratch i)))
-        (setf (svref scratch i) nil)
-        (let ((starts (block-starts b))
-              (bbase (block-base b))
-              (pinned nil))
-          (loop for idx = (position 1 starts) then (position 1 starts :start (1+ idx))
-                while idx do
-            (let ((addr (+ bbase (ash idx gshift))))
-              (if (and (slot-value family 'evac-failed-any)
-                       (= 1 (sbit ebits (claimore-grain-index-of space addr))))
-                  (setf pinned t)
-                  (claimore-clear-start space b addr))))
-          (if pinned
-              (setf (block-in-cset-p b) nil)
-              (claimore-release-block space b)))))
+      (let ((tvec (slot-value family 'ovc-targets))
+            (tcnt (slot-value family 'ovc-target-count)))
+        (dotimes (ti tcnt)
+          (scan-block-objects space (svref tvec ti) ov)))
+      (dotimes (i compact-count)
+        (let ((b (svref scratch i)))
+          (when (and (block-in-cset-p b) (slot-value family 'evac-failed-any))
+            (let ((starts (block-starts b)) (bbase (block-base b)))
+              (loop for idx = (position 1 starts) then (position 1 starts :start (1+ idx))
+                    while idx do
+                (let ((addr (+ bbase (ash idx gshift))))
+                  (when (= 1 (sbit ebits (claimore-grain-index-of space addr)))
+                    (map-object-references model (reference-at model addr) ov)))))))))
+    ;; Rebuild ONLY compacted target blocks when NOT doing Full GC rebuild (Fine blocks untouched!).
+    (let ((eb (slot-value family 'edge-builder))
+          (tvec (slot-value family 'ovc-targets))
+          (tcnt (slot-value family 'ovc-target-count)))
+      (dotimes (ti tcnt)
+        (let ((b (svref tvec ti)))
+          (setf (svref tvec ti) nil)
+          (unless compact-fine
+            (claimore-rebuild-block-metadata space b eb t))
+          (setf (block-ovc-target-p b) nil)))
+      (setf (slot-value family 'ovc-target-count) 0)
+      (dotimes (i compact-count)
+        (let ((b (svref scratch i)))
+          (setf (svref scratch i) nil)
+          (let ((starts (block-starts b))
+                (bbase (block-base b))
+                (pinned nil))
+            (loop for idx = (position 1 starts) then (position 1 starts :start (1+ idx))
+                  while idx do
+              (let ((addr (+ bbase (ash idx gshift))))
+                (if (and (slot-value family 'evac-failed-any)
+                         (= 1 (sbit ebits (claimore-grain-index-of space addr))))
+                    (setf pinned t)
+                    (claimore-clear-start space b addr))))
+            (if pinned
+                (progn
+                  (setf (block-in-cset-p b) nil)
+                  (unless compact-fine
+                    (setf (block-cross-mb-out-count b) 0
+                          (block-cross-sb-out-count b) 0)
+                    (claimore-rebuild-block-metadata space b eb t)))
+                (claimore-release-block space b)))))
+      (setf (edge-builder-update-rc eb) nil))
     (when (slot-value family 'evac-failed-any)
       (fill ebits 0)
       (setf (slot-value family 'evac-failed-any) nil))
-    (dotimes (i (length blocks))
-      (setf (block-ovc-target-p (svref blocks i)) nil))
     (incf (slot-value family 'ovc-pauses))
     compact-count))
 
 (defun claimore-collect-mature (family roots &key (compact nil))
   "Hierarchical 3-level Mature Generation collection:
-  1. Refreshes ONLY deletion-dirty mature/large blocks (skipping Fine & non-deletion blocks!).
-  2. Level-3 Superblock peel on sb-points-to (retires dead mature metablocks in O(1)!).
-  3. Level-2 Metablock peel on mb-points-to (retires dead mature/large blocks in O(1)!).
-  4. Level-1 Intra-block peel on isolated mature blocks + Fine certification of unmodified blocks!
-  5. Optional Mature OVC compaction of sparse dirty :MATURE blocks (skipping Fine!)."
+  1. Refreshes ONLY deletion-dirty mature/large blocks (skipping clean Fine blocks!).
+  2. Level-3 Superblock peel on sb-points-to (refreshing deletion-dirty MB rows first!).
+  3. Level-2 Metablock peel on mb-points-to.
+  4. Certifies unmodified surviving :MATURE blocks as Fine.
+  5. Optional Mature OVC compaction (leaves clean Fine blocks untouched!)."
   (let* ((space (claimore-space-of family))
          (blocks (claimore-space-blocks space))
          (mbs (claimore-space-metablocks space))
@@ -2154,11 +2471,10 @@ MODE :AUTO runs zero-scan MGC first and falls back to OVC if 0 blocks were freed
          (peeled-blocks 0))
     (declare (type simple-vector blocks mbs sbs) (type fixnum peeled-mbs peeled-blocks))
     (require-protection (collector-domain family) family)
-    ;; Refresh ONLY blocks where an existing pointer was actually overwritten (deletion-dirty)!
     (dotimes (i (length blocks))
       (let* ((b (svref blocks i))
              (role (block-role b)))
-        (when (or (eq role :mature) (eq role :large-start))
+        (unless (or (eq role :free) (eq role :large-cont))
           (cond
             ((block-fine-valid-p b)
              (incf (slot-value family 'fine-skips)))
@@ -2167,15 +2483,12 @@ MODE :AUTO runs zero-scan MGC first and falls back to OVC if 0 blocks were freed
     (fill broots 0)
     (fill mroots 0)
     (fill sroots 0)
-    (setf (root-marker-target-block rm) nil)
+    (setf (root-marker-nursery-line-roots rm) nil)
     (map-root-references roots rm)
-    ;; Level 3: Superblock-level metablock peeling!
     (dotimes (s (length sbs))
       (incf peeled-mbs (claimore-peel-superblock family (svref sbs s) mroots)))
-    ;; Level 2: Metablock-level mature block peeling!
     (dotimes (m (length mbs))
       (incf peeled-blocks (claimore-peel-metablock family (svref mbs m) broots nil t)))
-    ;; Level 1: Certify unmodified surviving mature blocks as Fine (skipping Fine on future pauses)!
     (dotimes (i (length blocks))
       (let* ((b (svref blocks i))
              (role (block-role b)))
@@ -2185,14 +2498,64 @@ MODE :AUTO runs zero-scan MGC first and falls back to OVC if 0 blocks were freed
             (when (zerop (block-dirty-generation b))
               (setf (block-dirty-generation b) 1))
             (setf (block-seal-generation b) (block-dirty-generation b))))))
-    ;; Optional Mature OVC compaction (leaves clean Fine blocks untouched!).
     (when compact
-      (when (plusp (claimore-compact-mature-blocks family roots :compact-fine nil))
-        (claimore-rebuild-all-metadata space (slot-value family 'edge-builder))))
+      (claimore-compact-mature-blocks family roots nil))
     (incf (slot-value family 'mature-pauses))
     (values peeled-mbs peeled-blocks)))
 
-;;; 12. Global Collections (COLLECT = Global 3-Level MGC; COLLECT-MAJOR = Full Mark + OVC + Rebuild)
+;;; 12. Real VM-Capability Zero-Copy Mature Block Remapping (va-remap + tlb-shootdown!)
+(defun claimore-remap-mature-block (family src-block dst-block)
+  "Relocate SRC-BLOCK's physical backing frames into FREE DST-BLOCK using the underlying
+MEMORY-SPACE's VA-REMAP-CAPABILITY + TLB-SHOOTDOWN-CAPABILITY (zero payload byte copy!).
+Requires SRC-BLOCK to be a :MATURE block with 0 incoming references (or caller repairs pointers
+afterward); returns DST-BLOCK."
+  (let* ((space (claimore-space-of family))
+         (model (collector-model family))
+         (mem (model-memory-space model))
+         (bsize (claimore-space-block-size space)))
+    (require-protection (collector-domain family) family)
+    (unless (and mem (typep mem 'va-remap-capability) (typep mem 'tlb-shootdown-capability))
+      (error 'clamsara-error :message "CLAIMORE-REMAP-MATURE-BLOCK requires VA-REMAP & TLB-SHOOTDOWN memory"))
+    (unless (and (eq (block-role src-block) :mature) (eq (block-role dst-block) :free))
+      (error 'clamsara-error :message "Expected :MATURE source block and :FREE destination block"))
+    ;; Remap physical backing frames from src-block VA -> dst-block VA + global TLB shootdown!
+    ;; If DST-BLOCK is already committed, decommit it first so REMAP-PAGES receives uncommitted
+    ;; destination PTEs, then re-commit the released SRC-BLOCK so FREE-STACK stays writable.
+    (let ((dst-was-mapped (and (typep mem 'paged-memory-capability)
+                               (address-mapped-p mem (block-base dst-block)))))
+      (when dst-was-mapped
+        (decommit-pages mem (block-base dst-block) bsize))
+      (remap-pages mem (block-base dst-block) (block-base src-block) bsize)
+      (shootdown-tlb mem (block-base src-block) bsize)
+      (shootdown-tlb mem (block-base dst-block) bsize)
+      (when dst-was-mapped
+        (commit-pages mem (block-base src-block) bsize :protection :rw)))
+    ;; Transfer block metadata cleanly in O(1) without copying payload bytes!
+    (let ((offset (- (block-cursor src-block) (block-base src-block)))
+          (hoff (- (block-hole-limit src-block) (block-base src-block))))
+      (setf (block-role dst-block) :mature
+            (block-owner-nursery dst-block) nil
+            (block-cursor dst-block) (+ (block-base dst-block) offset)
+            (block-hole-limit dst-block) (+ (block-base dst-block) hoff)
+            (block-allocated-objects dst-block) (block-allocated-objects src-block)
+            (block-external-rc dst-block) (block-external-rc src-block)
+            (block-cross-mb-out-count dst-block) (block-cross-mb-out-count src-block)
+            (block-cross-sb-out-count dst-block) (block-cross-sb-out-count src-block)
+            (block-spanning-count dst-block) (block-spanning-count src-block)
+            (block-dirty-generation dst-block) (max 1 (block-dirty-generation src-block))
+            (block-seal-generation dst-block) 0)
+      (replace (block-starts dst-block) (block-starts src-block))
+      (bm4-copy (block-occupied-lines dst-block) (block-occupied-lines src-block))
+      (replace (block-line-live-counts dst-block) (block-line-live-counts src-block))
+      (replace (block-line-span-counts dst-block) (block-line-span-counts src-block))
+      (claimore-activate-block-hierarchy space dst-block)
+      (decf (claimore-space-free-count space))
+      ;; Zero src-block allocated-objects before release so global allocated-count stays invariant!
+      (setf (block-allocated-objects src-block) 0)
+      (claimore-release-block space src-block))
+    dst-block))
+
+;;; 13. Global Collections (COLLECT = Global 3-Level MGC; COLLECT-MAJOR = Full Mark + OVC + Rebuild)
 (defun claimore-mark-address (family addr)
   (declare (type (unsigned-byte 64) addr))
   (let ((space (claimore-space-of family)))
@@ -2224,7 +2587,7 @@ MODE :AUTO runs zero-scan MGC first and falls back to OVC if 0 blocks were freed
 
 (defmethod collect-body ((family claimore-collector) roots)
   "Global 3-level MGC pause: refreshes ONLY deletion-dirty blocks (skipping Fine & append-only blocks),
-peels superblocks -> metablocks -> isolated blocks, and certifies surviving mature blocks Fine."
+peels superblocks -> metablocks -> isolated nursery blocks, and certifies surviving mature blocks Fine."
   (let* ((space (claimore-space-of family))
          (blocks (claimore-space-blocks space))
          (mbs (claimore-space-metablocks space))
@@ -2233,7 +2596,6 @@ peels superblocks -> metablocks -> isolated blocks, and certifies surviving matu
          (broots (slot-value family 'block-roots))
          (mroots (slot-value family 'mb-roots))
          (sroots (slot-value family 'sb-roots)))
-    ;; Refresh ONLY blocks where an existing pointer was overwritten (deletion-dirty)!
     (dotimes (i (length blocks))
       (let* ((b (svref blocks i))
              (role (block-role b)))
@@ -2246,27 +2608,36 @@ peels superblocks -> metablocks -> isolated blocks, and certifies surviving matu
     (fill broots 0)
     (fill mroots 0)
     (fill sroots 0)
-    (setf (root-marker-target-block rm) nil)
-    (map-root-references roots rm)
+    ;; Seed per-block line-roots for all registered nurseries in ONE root walk!
+    (dolist (n (claimore-nurseries family))
+      (let ((owned (nursery-owned-blocks n))
+            (ocount (nursery-owned-count n))
+            (lr (nursery-line-roots n)))
+        (dotimes (j ocount)
+          (setf (block-nursery-slot (svref owned j)) j)
+          (let ((w (svref lr j)))
+            (setf (aref w 0) 0 (aref w 1) 0 (aref w 2) 0 (aref w 3) 0)))))
+    (let ((first-n (first (claimore-nurseries family))))
+      (setf (root-marker-nursery-line-roots rm) (when first-n (nursery-line-roots first-n)))
+      (map-root-references roots rm)
+      (setf (root-marker-nursery-line-roots rm) nil))
     (begin-collection-mutation family)
-    ;; Level 3: Superblock peel (dead mature metablocks)!
     (dotimes (s (length sbs))
       (claimore-peel-superblock family (svref sbs s) mroots))
-    ;; Level 2: Metablock peel (all blocks: nursery, mature, large-start)!
     (dotimes (m (length mbs))
       (claimore-peel-metablock family (svref mbs m) broots nil nil))
-    ;; Level 1: Isolated block line peel + Fine certification on mature blocks!
     (dotimes (i (length blocks))
       (let* ((b (svref blocks i))
              (role (block-role b)))
-        (when (and (or (eq role :nursery) (eq role :mature))
-                   (zerop (block-external-rc b)))
-          (let ((mb (svref mbs (block-mb-index b))))
-            (unless (bm-column-nonempty-p (mb-points-to mb) (block-local-index b)
-                                          :exclude (block-local-index b)
-                                          :limit (mb-block-count mb)
-                                          :active-words (mb-occupied-blocks mb))
-              (claimore-peel-single-block family b roots))))
+        (when (and (eq role :nursery) (block-points-to b) (zerop (block-external-rc b)))
+          (let* ((mb (svref mbs (block-mb-index b)))
+                 (n (claimore-find-nursery-by-id family (block-owner-nursery b)))
+                 (nslot (block-nursery-slot b)))
+            (when (and n (eq n (first (claimore-nurseries family))) (>= nslot 0)
+                       (not (%bm-column-nonempty-p (mb-points-to mb) (block-local-index b)
+                                                   nil (block-local-index b)
+                                                   (mb-block-count mb) (mb-occupied-blocks mb))))
+              (claimore-peel-single-block family b (svref (nursery-line-roots n) nslot)))))
         (when (and (or (eq (block-role b) :mature) (eq (block-role b) :large-start))
                    (not (block-fine-valid-p b))
                    (not (block-deletion-dirty-p b)))
@@ -2276,9 +2647,9 @@ peels superblocks -> metablocks -> isolated blocks, and certifies surviving matu
     (incf (slot-value family 'mgc-pauses))))
 
 (defmethod collect-major-body ((family claimore-collector) roots)
-  "Exact Full STW Claimore v2 collection: exact full mark (breaks ALL unreachable cross-SB cycles),
-sweeps dead starts/blocks/large objects, compacts sparse :MATURE blocks via OVC, preserves :NURSERY
-ownership, and rebuilds exact 3-level bitmatrices, 64-bit block/SB external RCs, and Fine seals."
+  "Exact Full STW Claimore v2 collection: exact full mark, sweeps dead starts/blocks/large objects,
+compacts sparse :MATURE blocks via OVC, preserves :NURSERY ownership, resets line-hole cursors,
+and rebuilds exact 3-level points-to bitmatrices, 64-bit block/SB external RCs, and Fine seals."
   (let* ((space (claimore-space-of family))
          (blocks (claimore-space-blocks space))
          (model (collector-model family))
@@ -2289,7 +2660,6 @@ ownership, and rebuilds exact 3-level bitmatrices, 64-bit block/SB external RCs,
     (setf (slot-value family 'mark-work-count) 0
           (slot-value family 'mark-work-overflow) nil)
     (fill mbits 0)
-    ;; 1. Exact full mark from all roots.
     (map-root-references roots mvis)
     (loop
       (loop
@@ -2301,7 +2671,6 @@ ownership, and rebuilds exact 3-level bitmatrices, 64-bit block/SB external RCs,
       (loop for gidx = (position 1 mbits) then (position 1 mbits :start (1+ gidx))
             while gidx do
         (map-object-references model (reference-at model (+ (allocator-base space) (ash gidx gshift))) mvis)))
-    ;; 2. Sweep dead starts and release empty & dead large blocks!
     (begin-collection-mutation family)
     (dolist (n (claimore-nurseries family))
       (setf (nursery-current-block n) nil))
@@ -2327,13 +2696,15 @@ ownership, and rebuilds exact 3-level bitmatrices, 64-bit block/SB external RCs,
                (let ((n (claimore-find-nursery-by-id family (block-owner-nursery b))))
                  (when n (nursery-untrack-block n b))))
              (claimore-release-block space b))))))
-    ;; 3. Compact sparse :MATURE blocks via OVC if free blocks exist!
-    (claimore-compact-mature-blocks family roots :compact-fine t)
-    ;; 4. Rebuild exact 3-level bitmatrices, 64-bit block/SB external RCs, and Fine seals!
+    (claimore-compact-mature-blocks family roots t)
     (claimore-rebuild-all-metadata space (slot-value family 'edge-builder))
+    (dotimes (i (length blocks))
+      (let ((b (svref blocks i)))
+        (when (or (eq (block-role b) :nursery) (eq (block-role b) :mature))
+          (claimore-block-reset-hole-cursor space b))))
     (incf (slot-value family 'full-collections))))
 
-;;; 13. Diagnostic Verifier (3-Level Bitmatrix + Diagonal + Exact Block & SB External RC!)
+;;; 14. Diagnostic Verifier (3-Level Points-To + Matrix Budget + Exact Block & SB External RC!)
 (defclass claimore-verifier ()
   ((space :type claimore-space :initarg :space)
    (model :type object-model :initarg :model)
@@ -2354,11 +2725,13 @@ ownership, and rebuilds exact 3-level bitmatrices, 64-bit block/SB external RCs,
                    (dst-b (claimore-normalize-block space (claimore-block-of space dst-addr))))
               (cond
                 ((eq src-b dst-b)
-                 (let* ((src-start (claimore-containing-object-start space src-b src-addr))
-                        (sl (claimore-line-of space src-b src-start))
-                        (dl (claimore-line-of space dst-b dst-addr)))
-                   (unless (or (= sl dl) (bm-edge-p (block-points-to src-b) sl dl))
-                     (incf (slot-value v 'violations)))))
+                 (let ((bm (block-points-to src-b)))
+                   (when bm
+                     (let* ((src-start (claimore-containing-object-start space src-b src-addr))
+                            (sl (claimore-line-of space src-b src-start))
+                            (dl (claimore-line-of space dst-b dst-addr)))
+                       (unless (or (= sl dl) (bm-edge-p bm sl dl))
+                         (incf (slot-value v 'violations)))))))
                 ((= (block-mb-index src-b) (block-mb-index dst-b))
                  (let ((mb (svref (claimore-space-metablocks space) (block-mb-index src-b))))
                    (unless (bm-edge-p (mb-points-to mb) (block-local-index src-b) (block-local-index dst-b))
@@ -2377,9 +2750,9 @@ ownership, and rebuilds exact 3-level bitmatrices, 64-bit block/SB external RCs,
     val))
 
 (defun claimore-verify-invariants (family &key check-exact-rc)
-  "Audit the 3-level Claimore v2 heap: verifies all live pointers hit valid starts, all 3
-bitmatrix levels & diagonal-as-storage bits cover all live starts/edges, allocated/free counts
-match, and (when CHECK-EXACT-RC) block AND superblock external-rc match exact counts."
+  "Audit the 3-level Claimore v2 heap: verifies start validity, pooled nursery matrix discipline
+(NIL on mature/free/large blocks!), all 3 points-to bitmatrices, diagonal bits, object/free counts,
+and (when CHECK-EXACT-RC) exact block & superblock external-rc."
   (let* ((space (claimore-space-of family))
          (blocks (claimore-space-blocks space))
          (sbs (claimore-space-superblocks space))
@@ -2396,15 +2769,23 @@ match, and (when CHECK-EXACT-RC) block AND superblock external-rc match exact co
       (let* ((b (svref blocks i))
              (role (block-role b)))
         (cond
-          ((eq role :free) (incf free-blocks))
-          ((eq role :large-cont) nil)
+          ((eq role :free)
+           (incf free-blocks)
+           (when (block-points-to b) (incf (slot-value v 'violations))))
+          ((eq role :large-cont)
+           (when (block-points-to b) (incf (slot-value v 'violations))))
           (t
            (incf sum-objs (block-allocated-objects b))
-           (let ((starts (block-starts b)) (bbase (block-base b)) (bm (block-points-to b)))
-             (loop for idx = (position 1 starts) then (position 1 starts :start (1+ idx))
-                   while idx do
-               (unless (= 1 (bm-diagonal-bit bm (claimore-line-of space b (+ bbase (ash idx gshift)))))
-                 (incf (slot-value v 'violations)))))
+           (when (and (or (eq role :mature) (eq role :large-start))
+                      (block-points-to b))
+             (incf (slot-value v 'violations)))
+           (let ((bm (block-points-to b)))
+             (when bm
+               (let ((starts (block-starts b)) (bbase (block-base b)))
+                 (loop for idx = (position 1 starts) then (position 1 starts :start (1+ idx))
+                       while idx do
+                   (unless (= 1 (bm-diagonal-bit bm (claimore-line-of space b (+ bbase (ash idx gshift)))))
+                     (incf (slot-value v 'violations)))))))
            (scan-block-objects space b v)))))
     (unless (= sum-objs (allocated-count space))
       (incf (slot-value v 'violations)))

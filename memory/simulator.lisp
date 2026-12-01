@@ -284,17 +284,23 @@
 ;;; ---------------------------------------------------------------------------
 ;;; 2. SIMULATED-MEMORY-SPACE (sparse 57-bit page table + all 6 capabilities)
 ;;; ---------------------------------------------------------------------------
-(defstruct (sim-frame (:constructor make-sim-frame (id words)))
-  (id 0 :type (unsigned-byte 64) :read-only t)
-  (words nil :type (simple-array (unsigned-byte 64) (*)) :read-only t)
-  (refcount 1 :type fixnum))
+(defclass sim-frame ()
+  ((id :type (unsigned-byte 64) :initarg :id :initform 0 :reader sim-frame-id)
+   (words :type (simple-array (unsigned-byte 64) (*)) :initarg :words :reader sim-frame-words)
+   (refcount :type fixnum :initarg :refcount :initform 1 :accessor sim-frame-refcount)))
 
-(defstruct (sim-pte (:constructor make-sim-pte ()))
-  (frame nil :type (or null sim-frame))
-  (protection :none :type page-protection)
-  (wired-p nil :type boolean)
-  (dirty-p nil :type boolean)
-  (accessed-p nil :type boolean))
+(defun make-sim-frame (id words)
+  (make-instance 'sim-frame :id id :words words :refcount 1))
+
+(defclass sim-pte ()
+  ((frame :type (or null sim-frame) :initarg :frame :initform nil :accessor sim-pte-frame)
+   (protection :type page-protection :initarg :protection :initform :none :accessor sim-pte-protection)
+   (wired-p :type boolean :initarg :wired-p :initform nil :accessor sim-pte-wired-p)
+   (dirty-p :type boolean :initarg :dirty-p :initform nil :accessor sim-pte-dirty-p)
+   (accessed-p :type boolean :initarg :accessed-p :initform nil :accessor sim-pte-accessed-p)))
+
+(defun make-sim-pte ()
+  (make-instance 'sim-pte))
 
 (defclass simulated-memory-space (atomic-memory
                                   paged-memory-capability
@@ -347,7 +353,7 @@
                  (zerop (logand bytes mask))
                  (<= (+ base bytes) (1+ +u64-mask+)))
       (error 'memory-contract-error :space space
-             :message (format nil "Unaligned or invalid page range #x~X + #x~X" base bytes)))))
+             :message "Unaligned or invalid page range"))))
 
 (defun sim-page-number (space address)
   (ash address (- (page-shift space))))
@@ -367,14 +373,18 @@ UNMAPPED-PAGE-FAULT or PROTECTION-FAULT with a RETRY-ACCESS restart."
          (unless (eq (classify-page-fault space address access-kind) :retry)
            (restart-case
                (error 'unmapped-page-fault :space space :address address :kind access-kind)
-             (retry-access () :report "Retry the faulting memory access after installing a mapping."))))
+             (retry-access ()
+               :report (lambda (s)
+                         (write-string "Retry the faulting memory access after installing a mapping." s))))))
         ((or (eq (sim-pte-protection pte) :none)
              (and (eq access-kind :write) (eq (sim-pte-protection pte) :ro)))
          (unless (eq (classify-page-fault space address access-kind) :retry)
            (restart-case
                (error 'protection-fault :space space :address address :kind access-kind
                       :mode (sim-pte-protection pte))
-             (retry-access () :report "Retry the faulting memory access after upgrading page protection."))))
+             (retry-access ()
+               :report (lambda (s)
+                         (write-string "Retry the faulting memory access after upgrading page protection." s))))))
         (t
          (setf (sim-pte-accessed-p pte) t)
          (when (eq access-kind :write) (setf (sim-pte-dirty-p pte) t))
@@ -389,8 +399,7 @@ UNMAPPED-PAGE-FAULT or PROTECTION-FAULT with a RETRY-ACCESS restart."
     (dotimes (i count)
       (when (gethash (+ start-pg i) ptes)
         (error 'memory-contract-error :space space
-               :message (format nil "VA page #x~X is already reserved"
-                                (ash (+ start-pg i) (page-shift space))))))
+               :message "VA page is already reserved")))
     (dotimes (i count)
       (setf (gethash (+ start-pg i) ptes) (make-sim-pte))))
   (values))

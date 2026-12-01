@@ -160,27 +160,26 @@ Only allocator-owned scratch changes. No payload, roots or inventory change."
          (remaining (if retained-marks 0 (- (slot-value allocator 'end) (slot-value allocator 'cursor))))
          (hint (if retained-marks 0 (slot-value allocator 'hole-hint)))
          (hint-bytes (if retained-marks 0 (slot-value allocator 'hole-hint-bytes)))
-         (fits t))
-    (map-marked-objects source-marks source
-      (lambda (reference address)
+         (cursor (allocator-base source)))
+    (loop
+      (multiple-value-bind (reference address next present)
+          (next-marked-object source-marks source cursor)
         (declare (ignore address))
-        (when fits
-          (let ((bytes (object-span model reference)))
-            (cond ((not (eq t (allocation-request-valid-p allocator bytes)))
-                   (setf fits nil))
-                  ((> bytes remaining)
-                   (multiple-value-bind (run-start run-end next-hint next-hint-bytes)
-                       (immix-hole allocator lines bytes
-                                   (unless retained-marks (slot-value allocator 'candidates))
-                                   hint hint-bytes)
-                     (setf hint next-hint hint-bytes next-hint-bytes)
-                     (if run-start
-                         (progn (fill (the simple-bit-vector lines) 1 :start run-start :end run-end)
-                                (setf remaining (* (- run-end run-start) (immix-line-size allocator)))
-                                (decf remaining bytes))
-                         (setf fits nil))))
-                  (t (decf remaining bytes)))))))
-    fits))
+        (unless present (return t))
+        (setf cursor next)
+        (let ((bytes (object-span model reference)))
+          (unless (eq t (allocation-request-valid-p allocator bytes))
+            (return nil))
+          (when (> bytes remaining)
+            (multiple-value-bind (run-start run-end next-hint next-hint-bytes)
+                (immix-hole allocator lines bytes
+                            (unless retained-marks (slot-value allocator 'candidates))
+                            hint hint-bytes)
+              (setf hint next-hint hint-bytes next-hint-bytes)
+              (unless run-start (return nil))
+              (fill (the simple-bit-vector lines) 1 :start run-start :end run-end)
+              (setf remaining (* (- run-end run-start) (immix-line-size allocator)))))
+          (decf remaining bytes))))))
 
 (defun seal-immix (allocator)
   (setf (slot-value allocator 'cursor) 0 (slot-value allocator 'end) 0

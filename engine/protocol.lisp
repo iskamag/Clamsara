@@ -318,12 +318,14 @@ change on every copying route."
                    complete t)
              (values))
         (unless complete
-          (if (eq (collector-phase collector) :mutating)
-              (setf (slot-value collector 'phase) :failed)
-              (handler-case
-                  (progn (abort-collection collector)
-                         (setf (slot-value collector 'phase) previous))
-                (error () (setf (slot-value collector 'phase) :failed)))))))))
+          (let ((restored nil))
+            (unwind-protect
+                 (unless (eq (collector-phase collector) :mutating)
+                   (abort-collection collector)
+                   (setf (slot-value collector 'phase) previous
+                         restored t))
+              (unless restored
+                (setf (slot-value collector 'phase) :failed)))))))))
 
 (defun collect (collector roots)
   "Run the normal family operation under caller-held protection. Success

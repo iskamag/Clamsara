@@ -66,38 +66,48 @@ formatting, including the free/uninitialized representation."))
 (defmethod birth-marks-cover-p ((storage bit-marks) (allocator pool-allocator))
   (marks-cover-p storage allocator))
 
-(defgeneric map-marked-objects (storage allocator function)
-  (:documentation "Visit reference,address for every marked current allocation
-of ALLOCATOR once, in allocator inventory order. STORAGE must cover ALLOCATOR
-and protected inventory must be stable. The generic provider advances through
-the inventory; a packed provider enumerates set marks without decoding every
-dead object."))
-(defmethod map-marked-objects ((storage mark-storage) (allocator allocator) function)
-  (let ((cursor (allocator-base allocator)) (model (allocator-model allocator)))
+(defgeneric next-marked-object (storage allocator cursor)
+  (:documentation "Return reference,address,next-cursor,present-p for the first
+marked current allocation of ALLOCATOR at or after CURSOR, in allocator
+inventory order. Start at (ALLOCATOR-BASE ALLOCATOR). STORAGE must cover
+ALLOCATOR and protected inventory must be stable. The generic provider advances
+through NEXT-ALLOCATED; a packed provider jumps to set marks without decoding
+dead objects or allocating a closure."))
+(defmethod next-marked-object ((storage mark-storage) (allocator allocator) cursor)
+  (let ((model (allocator-model allocator)))
     (loop
       (multiple-value-bind (reference next present) (next-allocated allocator cursor)
-        (unless present (return))
+        (unless present (return (values nil 0 next nil)))
         (setf cursor next)
         (let ((address (reference-address model reference)))
-          (when (marked-p storage address) (funcall function reference address)))))))
-(defmethod map-marked-objects ((storage bit-marks) (allocator allocator) function)
-  (let ((base (allocator-base allocator)) (model (allocator-model allocator))
-        (stride (slot-value storage 'stride)) (bits (slot-value storage 'bits)))
-    (declare (type fixnum base stride) (type simple-bit-vector bits))
-    (loop for index = (position 1 bits) then (position 1 bits :start (1+ index))
-          while index do
-      (let ((address (+ base (* index stride))))
-        (funcall function (reference-at model address) address)))))
+          (when (marked-p storage address)
+            (return (values reference address next t))))))))
+(defmethod next-marked-object ((storage bit-marks) (allocator allocator) cursor)
+  (let* ((base (allocator-base allocator))
+         (stride (slot-value storage 'stride))
+         (bits (slot-value storage 'bits))
+         (start (ceiling (- cursor base) stride)))
+    (declare (type fixnum base stride cursor start) (type simple-bit-vector bits))
+    (let ((index (when (< start (length bits)) (position 1 bits :start start))))
+      (if index
+          (let ((address (+ base (* index stride))))
+            (values (reference-at (allocator-model allocator) address)
+                    address (+ address stride) t))
+          (values nil 0 (allocator-limit allocator) nil)))))
 
 (defun rescan-marked-region (marking allocator marks)
-  (map-marked-objects marks allocator
-    (lambda (reference address)
-      (declare (ignore address))
-      (scan-object marking reference)
-      ;; Reuse the bounded frontier during recovery, instead of leaving it
-      ;; full for the rest of the inventory pass. This is iterative:
-      ;; DRAIN-PENDING never enters overflow recovery recursively.
-      (drain-pending marking))))
+  (let ((cursor (allocator-base allocator)))
+    (loop
+      (multiple-value-bind (reference address next present)
+          (next-marked-object marks allocator cursor)
+        (declare (ignore address))
+        (unless present (return))
+        (setf cursor next)
+        (scan-object marking reference)
+        ;; Reuse the bounded frontier during recovery, instead of leaving it
+        ;; full for the rest of the inventory pass. This is iterative:
+        ;; DRAIN-PENDING never enters overflow recovery recursively.
+        (drain-pending marking)))))
 
 (defun check-mark-storage (collector storage allocator)
   (let ((domain (collector-domain collector)))

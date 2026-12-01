@@ -165,21 +165,24 @@
 (defun promote-marked-nursery (family)
   (let* ((nursery (genimmix-nursery family))
          (marks (genimmix-nursery-marks family))
+         (cursor (allocator-base nursery))
          (promoted 0) (min-target 0) (max-target 0))
-    (declare (type fixnum promoted min-target max-target))
+    (declare (type fixnum cursor promoted min-target max-target))
     ;; Packed marks replace decoding every dead nursery allocation twice.
     ;; Ascending set-bit order equals nursery allocation order.
-    (map-marked-objects marks nursery
-      (lambda (reference address)
+    (loop
+      (multiple-value-bind (reference address next present)
+          (next-marked-object marks nursery cursor)
         (declare (ignore address))
+        (unless present (return (values promoted min-target max-target)))
+        (setf cursor next)
         (multiple-value-bind (rebuilt target) (promote-immix-object family reference)
           (declare (ignore rebuilt) (type fixnum target))
           (if (zerop promoted)
               (setf min-target target max-target target)
               (setf min-target (min min-target target)
                     max-target (max max-target target)))
-          (incf promoted))))
-    (values promoted min-target max-target)))
+          (incf promoted))))))
 
 (defmethod collect-major-body ((family genimmix) roots)
   (let* ((mature (genimmix-mature family)) (marks (genimmix-mature-marks family)))

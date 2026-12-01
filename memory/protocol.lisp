@@ -17,45 +17,30 @@
 (define-condition memory-access-error (memory-error)
   ((address :initarg :address :reader memory-access-address)
    (kind :initarg :kind :reader memory-access-kind))
-  (:report (lambda (c stream)
-             (format stream "Memory ~(~A~) error at #x~X in ~S"
-                     (memory-access-kind c) (memory-access-address c) (memory-error-space c)))))
+  (:report "Memory access error"))
 
 (define-condition unmapped-page-fault (memory-access-error) ()
-  (:report (lambda (c stream)
-             (format stream "Unmapped page fault (~(~A~)) at #x~X in ~S"
-                     (memory-access-kind c) (memory-access-address c) (memory-error-space c)))))
+  (:report "Unmapped page fault"))
 
 (define-condition protection-fault (memory-access-error)
   ((mode :initarg :mode :reader protection-fault-mode))
-  (:report (lambda (c stream)
-             (format stream "Page protection fault (~(~A~) on ~S page) at #x~X in ~S"
-                     (memory-access-kind c) (protection-fault-mode c)
-                     (memory-access-address c) (memory-error-space c)))))
+  (:report "Page protection fault"))
 
 (define-condition unaligned-access-error (memory-access-error)
   ((alignment :initarg :alignment :reader unaligned-access-alignment))
-  (:report (lambda (c stream)
-             (format stream "Unaligned ~(~A~) access (requires ~D-byte alignment) at #x~X in ~S"
-                     (memory-access-kind c) (unaligned-access-alignment c)
-                     (memory-access-address c) (memory-error-space c)))))
+  (:report "Unaligned memory access"))
 
 (define-condition memory-capability-error (memory-error)
   ((capability :initarg :capability :reader memory-capability-required))
-  (:report (lambda (c stream)
-             (format stream "Memory space ~S does not provide required capability ~S"
-                     (memory-error-space c) (memory-capability-required c)))))
+  (:report "Memory space lacks required capability"))
 
 (define-condition memory-contract-error (memory-error)
-  ((message :initarg :message :initform "Memory contract violation"))
-  (:report (lambda (c stream)
-             (format stream "~A (space ~S)" (slot-value c 'message) (memory-error-space c)))))
+  ((message :initarg :message :initform "Memory contract violation" :reader memory-contract-message))
+  (:report (lambda (c stream) (write-string (memory-contract-message c) stream))))
 
 (define-condition page-wired-error (memory-error)
   ((address :initarg :address :reader page-wired-address))
-  (:report (lambda (c stream)
-             (format stream "Page at #x~X is wired and cannot be decommitted or released in ~S"
-                     (page-wired-address c) (memory-error-space c)))))
+  (:report "Wired page cannot be decommitted, remapped, or released"))
 
 ;;; Base protocol classes.
 (defclass memory-space () ())

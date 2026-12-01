@@ -47,6 +47,33 @@
                (:file "engine/genimmix"))
   :in-order-to ((asdf:test-op (asdf:test-op #:clamsara/tests))))
 
+(asdf:defsystem #:clamsara/raw-metadata
+  :description "MOP logical-role x physical-storage metadata and barriers over 64-bit memory-space"
+  :depends-on (#:clamsara #:clamsara/memory-protocol)
+  :serial t
+  :components ((:file "engine/raw-metadata")))
+
+(asdf:defsystem #:clamsara/concurrency
+  :description "TLAB fast paths, tiered barriers, scoped protection, epochs, and raw u64 work packets"
+  :depends-on (#:clamsara #:clamsara/memory-protocol #:clamsara/raw-metadata)
+  :serial t
+  :components ((:file "engine/concurrency")))
+
+(asdf:defsystem #:clamsara/raw-word-model
+  :description "Pure 64-bit tagged-word object model over clamsara/memory-protocol"
+  :depends-on (#:clamsara #:clamsara/memory-protocol #:clamsara/concurrency)
+  :serial t
+  :components ((:file "examples/raw-word-model"))
+  :in-order-to ((asdf:test-op (asdf:test-op #:clamsara/raw-word-model/tests))))
+
+(asdf:defsystem #:clamsara/raw-word-model/tests
+  :depends-on (#:clamsara/raw-word-model #:clamsara/memory-sim #:clamsara/raw-metadata #:clamsara/concurrency #:clamsara/test-harness)
+  :serial t
+  :components ((:file "test/raw-concurrency"))
+  :perform (asdf:test-op (op system)
+             (declare (ignore op system))
+             (uiop:symbol-call '#:clamsara.raw-concurrency-tests '#:run)))
+
 (asdf:defsystem #:clamsara/word-memory
   :description "Two hosted physical object formats for the Clamsara engine"
   :depends-on (#:clamsara)

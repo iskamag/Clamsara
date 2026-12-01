@@ -68,7 +68,7 @@
 
 (asdf:defsystem #:clamsara/g1
   :description "Garbage-First (G1) region-based collector with SATB concurrent marking, humongous objects, and mixed evacuation"
-  :depends-on (#:clamsara #:clamsara/regions)
+  :depends-on (#:clamsara #:clamsara/regions #:clamsara/concurrency)
   :serial t
   :components ((:file "engine/g1-package")
                (:file "engine/g1")))

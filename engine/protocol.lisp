@@ -11,9 +11,15 @@
 
 (defclass local-domain (protection-domain) ())
 
+(defun admit-protection-domain (domain)
+  "Validate cold lifecycle-cell representation on DOMAIN."
+  (unless (typep domain 'protection-domain)
+    (error "Expected a protection-domain"))
+  (require-stock-cell domain 'owner))
+
 (defun make-local-domain ()
   "Single-threaded hosted protection; no native safepoint claim."
-  (require-stock-cell (make-instance 'local-domain) 'owner))
+  (admit-protection-domain (make-instance 'local-domain)))
 
 (defgeneric acquire-protection (domain owner)
   (:documentation "Stop the domain before returning. OWNER is non-NIL.

@@ -196,10 +196,13 @@ READ-BARRIER is supplied, a failed CAS still heals a forwarded observed value.")
                     (error 'clamsara-error :message "Atomic CAS requires a raw MEMORY-SPACE model")))
          (addr (reference-location-address model location)))
     (require-capability space 'atomic-memory)
-    ;; Pre-ensure SATB capacity BEFORE committing the CAS so a winning store
-    ;; can never fail to log the overwritten pointer.
+    ;; Pre-ensure SATB capacity and run pre-store admission/publication BEFORE
+    ;; committing the CAS so illegal stores reject untouched and Strong DLG
+    ;; publishes NEW before any other actor can observe the CAS!
     (when satb-buffer
       (satb-ensure-space satb-buffer satb-flush))
+    (when barrier
+      (record-reference-pre-store barrier model location expected new))
     (multiple-value-bind (old won)
         (mem-cas-u64 space addr expected new order)
       (cond
@@ -209,7 +212,7 @@ READ-BARRIER is supplied, a failed CAS still heals a forwarded observed value.")
              (declare (ignore old-addr))
              (when ptr (satb-record satb-buffer old satb-flush))))
          (when barrier
-           (record-reference-store barrier model location old new))
+           (record-reference-post-store barrier model location old new))
          (values old t))
         (t
          (values (if (typep read-barrier 'healing-read-barrier)
@@ -402,13 +405,14 @@ Returns (VALUES start T) on fast-path hit, or (VALUES NIL NIL) on TLAB miss."
   (unless (and (typep max-stops 'fixnum) (plusp max-stops)
                (typep max-readers 'fixnum) (plusp max-readers))
     (error 'clamsara-error :message "Scoped domain capacities must be positive fixnums"))
-  (make-instance 'scoped-protection-domain
-                 :stop-owners (make-array max-stops :initial-element nil)
-                 :stop-scopes (make-array max-stops :initial-element nil)
-                 :stop-continues (make-array max-stops :initial-element nil)
-                 :reader-actors (make-array max-readers :initial-element nil)
-                 :reader-epochs (make-array max-readers :element-type '(unsigned-byte 64) :initial-element 0)
-                 :reader-depths (make-array max-readers :element-type 'fixnum :initial-element 0)))
+  (admit-protection-domain
+   (make-instance 'scoped-protection-domain
+                  :stop-owners (make-array max-stops :initial-element nil)
+                  :stop-scopes (make-array max-stops :initial-element nil)
+                  :stop-continues (make-array max-stops :initial-element nil)
+                  :reader-actors (make-array max-readers :initial-element nil)
+                  :reader-epochs (make-array max-readers :element-type '(unsigned-byte 64) :initial-element 0)
+                  :reader-depths (make-array max-readers :element-type 'fixnum :initial-element 0))))
 
 (defun domain-active-stops (domain)
   "Cold inspection helper returning active (owner scope continue-set) tuples."
@@ -485,8 +489,8 @@ Returns (VALUES start T) on fast-path hit, or (VALUES NIL NIL) on TLAB miss."
            :message "Caller does not hold an active protection stop"))
   owner)
 
-(defmethod domain-protection-held-p ((domain scoped-protection-domain) owner)
-  (and owner (not (null (find-stop-slot domain owner)))))
+;;; Whole-domain REQUIRE-PROTECTION inherits strict DOMAIN-PROTECTION-HELD-P
+;;; (requiring an :ALL stop via DOMAIN-OWNER). Scoped operations use REQUIRE-SCOPED-PROTECTION.
 
 (defmethod domain-access-permitted-p ((domain scoped-protection-domain) owner)
   (if (null owner)
@@ -649,7 +653,9 @@ Returns (VALUES start T) on fast-path hit, or (VALUES NIL NIL) on TLAB miss."
 
 (defmethod advance-and-await-epoch ((domain epoch-domain) owner
                                     &key space shootdown-base shootdown-bytes)
-  (declare (ignore owner))
+  (unless owner
+    (error 'protection-contract-error :domain domain
+           :message "Epoch advance requires a non-NIL owner"))
   (let ((target (1+ (current-epoch domain))))
     ;; Check quiescence BEFORE committing the epoch advance so a failed await
     ;; never leaves the global epoch permanently incremented.

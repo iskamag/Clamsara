@@ -30,13 +30,14 @@
   ((clients :initform nil :accessor domain-clients)))
 
 (defun make-scoped-lisp-domain (&key (max-stops 16) (max-readers 64))
-  (make-instance 'scoped-lisp-domain
-                 :stop-owners (make-array max-stops :initial-element nil)
-                 :stop-scopes (make-array max-stops :initial-element nil)
-                 :stop-continues (make-array max-stops :initial-element nil)
-                 :reader-actors (make-array max-readers :initial-element nil)
-                 :reader-epochs (make-array max-readers :element-type '(unsigned-byte 64) :initial-element 0)
-                 :reader-depths (make-array max-readers :element-type 'fixnum :initial-element 0)))
+  (admit-protection-domain
+   (make-instance 'scoped-lisp-domain
+                  :stop-owners (make-array max-stops :initial-element nil)
+                  :stop-scopes (make-array max-stops :initial-element nil)
+                  :stop-continues (make-array max-stops :initial-element nil)
+                  :reader-actors (make-array max-readers :initial-element nil)
+                  :reader-epochs (make-array max-readers :element-type '(unsigned-byte 64) :initial-element 0)
+                  :reader-depths (make-array max-readers :element-type 'fixnum :initial-element 0))))
 
 (defclass client-root-source ()
   ((client :initarg :client :reader root-source-client)))
@@ -71,8 +72,14 @@
             (maclina.vm-cross:map-execution-roots execution bridge)))
       (setf (bridge-visitor bridge) nil))))
 (defmethod map-root-references ((source client-root-source) visitor)
-  (map-single-client-roots (root-source-client source) visitor))
+  (let* ((client (root-source-client source))
+         (domain (collector-domain (runtime-family client))))
+    (unless (eq domain (visitor-domain visitor))
+      (error "Client root source domain does not match visitor domain"))
+    (map-single-client-roots client visitor)))
 (defmethod map-root-references ((domain scoped-lisp-domain) visitor)
+  (unless (eq domain (visitor-domain visitor))
+    (error "Scoped Lisp domain does not match visitor domain"))
   (dolist (client (domain-clients domain))
     (map-single-client-roots client visitor)))
 (defmethod map-root-references :after ((domain lisp-domain) visitor)
@@ -149,8 +156,11 @@
              pair))
       ;; A failed stop retains the constructor roots with its quarantined
       ;; domain. Only an idle host has acknowledged release of that custody.
-      (when (eq (hosted-state (collector-domain family)) :idle)
-        (fill inputs nil)))))
+      (let ((domain (collector-domain family)))
+        (when (if (typep domain 'hosted-domain)
+                  (eq (hosted-state domain) :idle)
+                  (null (domain-owner domain)))
+          (fill inputs nil))))))
 
 (defmethod maclina.vm-cross:listify-rest-args ((client runtime) nfixed stack argsi nargs)
   (loop with tail = nil

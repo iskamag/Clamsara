@@ -127,7 +127,8 @@
         (case kind
           ((#.+cons+ #.+ratio+ #.+complex+) (values 16 32))
           ((#.+cell+ #.+module+ #.+package+ #.+record+) (values 16 span))
-          ((#.+symbol+ #.+function+ #.+hash-table+) (values 24 span))
+          ((#.+symbol+ #.+function+) (values 24 span))
+          (#.+hash-table+ (values 32 40))
           (#.+vector+ (values 24 (+ 24 (* 8 (word-at memory (+ base 16))))))
           ((#.+string+ #.+bignum+ #.+single-float+ #.+double-float+ #.+control+) (values 0 0))
           (otherwise (error "Unknown guest object kind ~D" kind)))

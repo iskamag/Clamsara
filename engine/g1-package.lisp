@@ -1,5 +1,5 @@
 (defpackage #:clamsara.g1
-  (:use #:cl #:clamsara #:clamsara.regions)
+  (:use #:cl #:clamsara #:clamsara.regions #:clamsara.concurrency)
   (:export
    #:g1-barrier #:make-g1-barrier #:g1-barrier-space #:g1-barrier-marking-active-p
    #:g1-barrier-owner
@@ -9,5 +9,5 @@
    #:g1-humongous-reclaimed #:g1-evac-failures
    #:g1-reserve #:g1-start-concurrent-mark #:g1-mark-step #:g1-remark
    #:g1-rebuild-rsets #:g1-record-cross-region-edge #:g1-concurrent-mark-address
-   #:g1-rebuild-region-rsets))
+   #:g1-rebuild-region-rsets #:g1-full-gc-region-survived))
 (in-package #:clamsara.g1)

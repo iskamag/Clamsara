@@ -5,7 +5,7 @@
                     (#:language #:clamsara.lisp-client)
                     (#:audit #:clamsara.lisp-client-tests)
                     (#:gm #:clamsara.guest-memory))
-  (:export #:run #:run-gabriel))
+  (:export #:run #:run-gabriel #:matches-host-value-p))
 (in-package #:clamsara.guest-runtime-tests)
 
 (defclass audited-guest (audit:audit guest:guest-runtime) ())
@@ -24,7 +24,7 @@
   (adapter:evaluate client
     '(defun immediate-loop ()
        (let ((sum 0)) (dotimes (i 10000 sum) (incf sum (identity i))))))
-  (maclina.vm-cross:call-with-execution (adapter::runtime-execution client)
+  (maclina.vm-cross:call-with-execution (adapter:runtime-execution client)
     (lambda ()
       (flet ((run-loop ()
                (assert (= 49995000

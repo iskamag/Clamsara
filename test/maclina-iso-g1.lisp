@@ -189,14 +189,64 @@
                  (let ((actual (let ((*standard-output* (make-broadcast-stream))
                                      (*trace-output* (make-broadcast-stream)))
                                  (adapter:evaluate client (list entry)))))
-                   (check (clamsara.guest-runtime-tests::matches-host-value-p client actual expected))
+                   (check (clamsara.guest-runtime-tests:matches-host-value-p client actual expected))
                    (when (eq collector :iso-g1)
                      (check (zerop (iso:iso-verify-strong-dlg (adapter:runtime-family client)))))))
             (delete-package *package*)))))))
+
+(defun test-maclina-adversarial-regressions ()
+  "Regression tests for Maclina hash-table GC-move safety (C6), uninterned symbol isolation (C7),
+and Iso+G1 foreign-send rejection (M1) + post-Full-GC privacy preservation (H1)."
+  ;; 1. C6: Guest hash-table EQUAL lookup on cons keys AND record identity keys across moving GC!
+  (dolist (collector '(:genimmix :g1 :iso-g1))
+    (let ((client (guest:make-guest-runtime :collector collector :region-size 16384 :region-count 24)))
+      (adapter:evaluate client '(defun churn-ht () (dotimes (i 2500) (cons i (cons i nil)))))
+      (adapter:evaluate client '(defvar *ht* (make-hash-table)))
+      (adapter:evaluate client '(defvar *rec-key* (guest:make-record 'key-rec 2 42)))
+      ;; Structural cons key EQUAL lookup
+      (adapter:evaluate client '(setf (gethash (cons 10 (cons 20 "hi")) *ht*) 'cons-ok))
+      (check (adapter:evaluate client '(eq 'cons-ok (gethash (cons 10 (cons 20 "hi")) *ht*))))
+      ;; Record identity key survives heavy moving GC!
+      (adapter:evaluate client '(setf (gethash *rec-key* *ht*) 999))
+      (adapter:evaluate client '(churn-ht))
+      (check (= 999 (adapter:evaluate client '(gethash *rec-key* *ht*))))
+      (check (adapter:evaluate client '(eq 'cons-ok (gethash (cons 10 (cons 20 "hi")) *ht*))))
+      (check (= 2 (adapter:evaluate client '(hash-table-count *ht*))))))
+
+  ;; 2. C7 + M1 + H1: Uninterned symbols stay actor-private (no cross-actor leak!),
+  ;;    foreign-actor send is rejected, and actor privacy survives global Full GC!
+  (let* ((cluster (guest:make-iso-maclina-cluster :actor-ids '(:a :b :c)
+                                                  :region-size 16384 :region-count 32))
+         (a (guest:cluster-actor cluster :a))
+         (b (guest:cluster-actor cluster :b))
+         (c (guest:cluster-actor cluster :c))
+         (family (guest:cluster-family cluster))
+         (uninterned (make-symbol "SECRET-GENSYM")))
+    ;; Actor A and Actor B both import the same host uninterned symbol -> must NOT share A's private object!
+    (adapter:evaluate a `(defvar *ua* ',uninterned))
+    (adapter:evaluate b `(defvar *ub* ',uninterned))
+    (let ((sym-a (adapter:evaluate a '*ua*))
+          (sym-b (adapter:evaluate b '*ub*)))
+      (check (not (eq sym-a sym-b)))
+      (check (not (iso:iso-object-public-p family sym-a)))
+      (check (not (iso:iso-object-public-p family sym-b)))
+      ;; Actor A local GC moves sym-a cleanly without breaking Actor B!
+      (guest:cluster-collect-actor cluster :a)
+      (check (adapter:evaluate b '(string= (symbol-name *ub*) "SECRET-GENSYM")))
+      ;; M1: Actor B CANNOT send Actor A's private object to Actor C!
+      (let ((a-priv (adapter:evaluate a '(progn (defvar *a-only* (cons 1 2)) *a-only*))))
+        (check (not (iso:iso-object-public-p family a-priv)))
+        (check (handler-case (progn (guest:iso-send-value b c a-priv) nil)
+                 (error () t))))
+      ;; H1: Global Full GC preserves Actor A's purely private objects as private!
+      (guest:cluster-collect-global cluster :major t)
+      (check (not (iso:iso-object-public-p family (adapter:evaluate a '*a-only*))))
+      (check (zerop (iso:iso-verify-strong-dlg family))))))
 
 (defun run ()
   (let ((*checks* 0))
     (test-maclina-g1-hash-tables-satb-and-humongous)
     (test-maclina-iso-g1-multi-actor-cluster)
     (test-maclina-gabriel-on-g1-and-iso)
+    (test-maclina-adversarial-regressions)
     (report "Maclina real-workload simulator on G1 and Iso+G1")))

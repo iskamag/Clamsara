@@ -4,7 +4,8 @@
            #:scoped-lisp-domain #:make-scoped-lisp-domain #:domain-clients
            #:client-root-source #:make-client-root-source
            #:evaluate #:load-program #:collect-runtime
-           #:runtime-family #:runtime-memory #:allocation-count #:copy-count
+           #:runtime-family #:runtime-memory #:runtime-inputs #:runtime-execution
+           #:allocation-count #:copy-count
            #:minor-count #:major-count #:release-results))
 (in-package #:clamsara.maclina)
 

@@ -1,7 +1,8 @@
 (in-package #:clamsara.maclina-guest)
 
 (defmethod initialize-instance :after ((client guest-runtime) &key)
-  (setf (memory-client (adapter:runtime-memory client)) client))
+  (setf (memory-client (adapter:runtime-memory client)) client
+        (guest-actor-root-source client) (adapter:make-client-root-source client)))
 (defun program-id (client code kind)
   (or (gethash code (program-ids client))
       (setf (gethash code (program-ids client))
@@ -96,10 +97,20 @@
 (defmethod machine:compute-instance-function ((client guest-runtime) (template machine:function))
   ;; This is a compiler entry thunk, not a guest function value. After entry,
   ;; both the activation and all guest-callable functions are managed records.
+  ;; Root incoming guest ARGUMENTS across FUNCTION-RECORD in case it triggers GC!
   (lambda (&rest arguments)
-    (let* ((cell (gethash (machine:module template) (source-modules client)))
-           (function (function-record client (program-id client template :bytecode) (aref cell 0) nil)))
-      (call-bytecode client template function arguments))))
+    (if arguments
+        (let ((arg-vec (coerce arguments 'vector)))
+          (call-with-roots client arg-vec
+            (lambda (roots)
+              (let* ((cell (gethash (machine:module template) (source-modules client)))
+                     (function (function-record client (program-id client template :bytecode)
+                                                (aref cell 0) nil)))
+                (call-bytecode client template function (coerce roots 'list))))))
+        (let* ((cell (gethash (machine:module template) (source-modules client)))
+               (function (function-record client (program-id client template :bytecode)
+                                          (aref cell 0) nil)))
+          (call-bytecode client template function nil)))))
 (defmethod vm:literal-value ((client guest-runtime) activation module index)
   (declare (ignore module))
   (vector-ref client (field client (field client activation 24) 16) index))
@@ -317,6 +328,7 @@
 (defmethod collect-major-body :before ((family guest-family) roots)
   (declare (ignore roots)) (incf (slot-value family 'majors)))
 
+(defmethod allocation-refill-actions ((family g1-collector)) '(:normal :major))
 (defmethod adapter:minor-count ((family g1-collector))
   (+ (g1-young-pauses family) (g1-mixed-pauses family)))
 (defmethod adapter:major-count ((family g1-collector))
@@ -406,11 +418,28 @@
       (error "No actor ~S in cluster" id)))
 
 (defun iso-send-value (from-client to-client value)
-  "Publish VALUE under Iso Strong DLG from FROM-CLIENT and deliver to TO-CLIENT's inbox."
-  (let ((family (adapter:runtime-family from-client)))
+  "Publish VALUE under Iso Strong DLG from FROM-CLIENT and deliver to TO-CLIENT's inbox.
+Validates value ownership, domain/entity access, and rejects foreign-actor private objects."
+  (let* ((family (adapter:runtime-family from-client))
+         (domain (collector-domain family))
+         (from-actor (guest-actor from-client))
+         (to-actor (guest-actor to-client))
+         (memory (adapter:runtime-memory from-client))
+         (rspace (g1-space family)))
     (unless (eq family (adapter:runtime-family to-client))
       (error "Actors do not share one Iso+G1 cluster"))
-    (iso-publish-value family value (guest-actor from-client))
+    (language:check-value from-client value)
+    (require-access domain nil)
+    (when (typep domain 'scoped-protection-domain)
+      (require-entity-access domain (iso-actor-id from-actor))
+      (require-entity-access domain (iso-actor-id to-actor)))
+    (multiple-value-bind (addr ptr) (reference-address memory value)
+      (when (and ptr (not (region-object-public-p rspace addr)))
+        (let ((r (region-of rspace addr)))
+          (unless (eql (region-owner-actor r) (iso-actor-id from-actor))
+            (error 'clamsara-error
+                   :message "Iso isolation violation: cannot send another actor's private object")))))
+    (iso-publish-value family value from-actor)
     (setf (aref (guest-inbox to-client) 0) value)
     value))
 
@@ -419,9 +448,9 @@
   (let* ((client (cluster-actor cluster actor-id))
          (family (cluster-family cluster)))
     (maclina.vm-cross:call-with-execution
-     (adapter::runtime-execution client)
+     (adapter:runtime-execution client)
      (lambda ()
-       (iso-collect-local family (guest-actor client) (adapter:make-client-root-source client))))))
+       (iso-collect-local family (guest-actor client) (guest-actor-root-source client))))))
 
 (defun cluster-collect-global (cluster &key (major nil))
   "Run a global G1 Young/Mixed or Full GC across all actors in CLUSTER."

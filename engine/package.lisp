@@ -2,14 +2,15 @@
   (:use #:cl)
   (:export
    ;; Cold construction and explicit host protection.
-   #:protection-domain #:make-local-domain #:domain-owner
+   #:protection-domain #:make-local-domain #:admit-protection-domain #:domain-owner
    #:acquire-protection #:release-protection #:abandon-protection
    #:domain-protection-held-p #:domain-access-permitted-p
    #:require-protection #:require-access
    #:power-of-two-p #:power-of-two-shift #:exact-shift-index #:shift-start-p
    #:collector #:precise-collector #:collector-model #:collector-domain #:collector-phase
    #:collector-contains-start-p #:collector-live-count
-   #:validate-binding #:collect #:collect-body #:collect-major #:collect-major-body
+   #:validate-binding #:run-collection #:collect #:collect-body #:collect-major #:collect-major-body
+   #:check-admitted-allocator #:bind-collection-user #:bind-collection-users
    #:major-collection-supported-p #:begin-collection-mutation #:abort-collection
    #:visitor-domain #:trace-reference #:next-pending-object
    #:prepare-collection #:finish-collection #:drain-pending
@@ -49,7 +50,7 @@
    #:generation-pending-storage #:make-generation-pending
    #:region-pending-storage #:make-region-pending
    #:mark-storage-of #:pending-storage-of
-   #:remembering-model #:object-cards #:make-object-cards #:bind-object-cards
+   #:remembering-model #:model-write-barrier #:object-cards #:make-object-cards #:bind-object-cards
    #:remembered-storage #:remembered-allocator #:remembered-covers-p
    #:set-remembered #:remembered-empty-p #:next-remembered #:clear-remembered
    #:rotate-remembered #:restore-remembered #:remember-store
@@ -61,8 +62,9 @@
    #:sticky-pool-allocator #:sticky-mark-sweep #:make-sticky-mark-sweep #:sticky-cards
    ;; Shared bounded tracing and coarse write barriers.
    #:bounded-marking #:enqueue-marked #:reset-marking-work #:finish-marking-work
-   #:rescan-marked-objects #:write-barrier #:barrier-allocator #:barrier-covers-p
-   #:barrier-covers-model-p #:barrier-needs-old-value-p #:record-reference-store
+   #:rescan-marked-objects #:write-barrier #:barrier-allocator #:barrier-collector #:barrier-covers-p
+   #:barrier-covers-model-p #:barrier-needs-old-value-p
+   #:record-reference-pre-store #:record-reference-post-store #:record-reference-store
    #:initialize-write-barrier #:bind-write-barrier
    #:dirty-object-barrier #:map-dirty-objects #:clear-dirty-objects
    ;; Block/line storage and direct-promotion GenImmix.

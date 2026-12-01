@@ -80,8 +80,10 @@
          (hthresh (or humongous-threshold (ash region-size -1)))
          (regions (make-array rcount :initial-element nil))
          (requests (make-quantized-requests grain grain total-bytes)))
-    (unless (and (>= rcount 2) (<= grain hthresh region-size))
-      (error "Region space requires at least 2 regions and valid humongous threshold"))
+    (unless (and (>= rcount 2)
+                 (<= grain hthresh region-size)
+                 (< (ash total-bytes (- cshift)) (ash 1 32)))
+      (error "Region space requires >= 2 regions, valid humongous threshold, and < 2^32 cards"))
     (dotimes (i rcount)
       (let ((rbase (+ base (ash i rshift))))
         (setf (svref regions i)
@@ -176,10 +178,14 @@
 
 (defun region-clear-start (rspace region address)
   (let ((idx (region-start-index rspace region address))
-        (starts (region-starts region)))
-    (declare (type fixnum idx) (type simple-bit-vector starts))
+        (starts (region-starts region))
+        (pbits (region-public-bits region)))
+    (declare (type fixnum idx) (type simple-bit-vector starts pbits))
     (when (= 1 (sbit starts idx))
       (setf (sbit starts idx) 0)
+      (when (= 1 (sbit pbits idx))
+        (setf (sbit pbits idx) 0)
+        (decf (region-public-count region)))
       (decf (region-allocated-objects region))
       (adjust-allocated-count rspace -1)))
   nil)
@@ -192,13 +198,14 @@
         (not (eq (region-role region) :free)))))
 
 (defun region-mark-public (rspace address)
-  "Mark a private object in a :LOCAL region as public; returns T iff newly published."
+  "Mark a current private object start in a :LOCAL region as public; returns T iff newly published."
   (let ((region (region-of rspace address)))
     (when (eq (region-role region) :local)
       (let ((idx (region-start-index rspace region address))
+            (starts (region-starts region))
             (pbits (region-public-bits region)))
-        (declare (type fixnum idx) (type simple-bit-vector pbits))
-        (when (zerop (sbit pbits idx))
+        (declare (type fixnum idx) (type simple-bit-vector starts pbits))
+        (when (and (= 1 (sbit starts idx)) (zerop (sbit pbits idx)))
           (setf (sbit pbits idx) 1)
           (incf (region-public-count region))
           t)))))
@@ -274,6 +281,10 @@
 (defun prev-mark-bit-p (rspace address)
   (= 1 (sbit (region-space-prev-marks rspace) (grain-index-of rspace address))))
 
+(defun clear-prev-marks (rspace)
+  (fill (region-space-prev-marks rspace) 0)
+  (values))
+
 (defun clear-next-marks (rspace)
   (fill (region-space-next-marks rspace) 0)
   (values))
@@ -327,6 +338,8 @@
 (defun acquire-humongous-regions (rspace span-bytes &key owner-actor)
   "Reserve contiguous :FREE regions spanning SPAN-BYTES for a humongous object.
 Returns (VALUES start-region address) or (VALUES NIL NIL)."
+  (unless (and (typep span-bytes 'fixnum) (plusp span-bytes))
+    (error "Humongous span-bytes must be a positive fixnum"))
   (let* ((rsize (region-space-size rspace))
          (rshift (region-space-shift rspace))
          (rmask (region-space-mask rspace))
@@ -387,6 +400,10 @@ Returns (VALUES start-region address) or (VALUES NIL NIL)."
 (defun region-bump-available (region)
   (- (region-limit region) (region-cursor region)))
 
+(defmethod reserve ((rspace region-space) bytes &optional owner)
+  (declare (ignore bytes owner))
+  (error "REGION-SPACE allocates per-region via REGION-RESERVE, G1-RESERVE, or ISO-RESERVE"))
+
 (defun region-reserve (rspace region bytes)
   "O(1) bump allocation inside REGION; updates starts and counts."
   (declare (type fixnum bytes))
@@ -428,25 +445,30 @@ Returns (VALUES start-region address) or (VALUES NIL NIL)."
     (let* ((model (allocator-model rspace))
            (starts (region-starts region))
            (rbase (region-base region))
-           (gshift (region-space-grain-shift rspace))
-           (gmask (region-space-grain-mask rspace))
-           (start-idx (ash (- (max rbase card-start) rbase) (- gshift)))
-           (end-idx (ash (+ (- (min (region-limit region) card-end) rbase) gmask) (- gshift)))
-           (prev (when (plusp start-idx)
-                   (position 1 starts :from-end t :start 0 :end start-idx))))
-      (declare (type simple-bit-vector starts) (type fixnum gshift gmask start-idx end-idx))
-      ;; One preceding object in the same region may span across CARD-START.
-      (when prev
-        (let* ((addr (+ rbase (ash prev gshift)))
-               (ref (reference-at model addr)))
-          (when (> (+ addr (object-span model ref)) card-start)
-            (scan-object visitor ref))))
-      (loop for idx = (when (< start-idx end-idx)
-                        (position 1 starts :start start-idx :end end-idx))
-              then (position 1 starts :start (1+ idx) :end end-idx)
-            while idx do
-        (let ((addr (+ rbase (ash idx gshift))))
-          (scan-object visitor (reference-at model addr)))))))
+           (rlimit (region-limit region))
+           (cstart (max rbase card-start))
+           (cend (min rlimit card-end)))
+      (when (>= cstart cend)
+        (return-from map-region-card-objects nil))
+      (let* ((gshift (region-space-grain-shift rspace))
+             (gmask (region-space-grain-mask rspace))
+             (start-idx (ash (- cstart rbase) (- gshift)))
+             (end-idx (ash (+ (- cend rbase) gmask) (- gshift)))
+             (prev (when (plusp start-idx)
+                     (position 1 starts :from-end t :start 0 :end start-idx))))
+        (declare (type simple-bit-vector starts) (type fixnum gshift gmask start-idx end-idx))
+        ;; One preceding object in the same region may span across CSTART.
+        (when prev
+          (let* ((addr (+ rbase (ash prev gshift)))
+                 (ref (reference-at model addr)))
+            (when (> (+ addr (object-span model ref)) cstart)
+              (scan-object visitor ref))))
+        (loop for idx = (when (< start-idx end-idx)
+                          (position 1 starts :start start-idx :end end-idx))
+                then (position 1 starts :start (1+ idx) :end end-idx)
+              while idx do
+          (let ((addr (+ rbase (ash idx gshift))))
+            (scan-object visitor (reference-at model addr))))))))
 
 (defun scan-region-objects (rspace region visitor)
   "Zero-closure scan of every current start in REGION via (SCAN-OBJECT VISITOR ref)."

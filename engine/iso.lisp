@@ -8,21 +8,23 @@
 ;;;   1. Visibility /= physical placement: actor-local (:LOCAL) regions may hold
 ;;;      both private (public-bit = 0) and public (public-bit = 1) objects.
 ;;;   2. Strong DLG: no public object or cross-actor reference may ever point to
-;;;      a private object. Enforced by ISO-G1-BARRIER via iterative eager
-;;;      transitive publication before exposure — zero read barrier required.
+;;;      a private object. Enforced by ISO-G1-BARRIER pre-store via iterative
+;;;      zero-consing eager transitive publication — zero read barrier required.
 ;;;   3. Independent actor-local GC: acquires a scoped (:ENTITIES #(actor-id))
 ;;;      stop so unrelated actors keep allocating/mutating concurrently; moves
 ;;;      live private objects into fresh :LOCAL regions; leaves public objects
 ;;;      stationary and hands mixed regions off to G1 as :OLD regions.
 ;;; ---------------------------------------------------------------------------
 
-;;; 1. Iso Publication Visitor (iterative zero-recursion transitive closure)
+;;; 1. Iso Publication Visitor (iterative, zero-consing transitive closure)
 (defclass iso-publish-visitor ()
   ((rspace :type region-space :initarg :rspace)
    (model :type object-model :initarg :model)
    (barrier :type iso-g1-barrier :initarg :barrier)
    (work :type (simple-array (unsigned-byte 64) (*)) :initarg :work)
-   (count :type fixnum :initform 0)))
+   (count :type fixnum :initform 0)
+   (overflow :type boolean :initform nil)
+   (published-count :type (integer 0 *) :initform 0)))
 
 (defmethod visit-reference ((v iso-publish-visitor) owner location)
   (let* ((model (slot-value v 'model))
@@ -53,46 +55,67 @@
   (declare (type (unsigned-byte 64) address))
   (let ((rspace (slot-value v 'rspace)))
     (when (region-mark-public rspace address)
+      (incf (slot-value v 'published-count))
       (let ((work (slot-value v 'work))
             (n (slot-value v 'count)))
         (declare (type (simple-array (unsigned-byte 64) (*)) work) (type fixnum n))
-        (when (= n (length work))
-          ;; Grow cold overflow work vector cleanly if an enormous private graph publishes at once.
-          (let ((bigger (make-array (* 2 n) :element-type '(unsigned-byte 64) :initial-element 0)))
-            (replace bigger work)
-            (setf (slot-value v 'work) bigger
-                  work bigger)))
-        (setf (aref work n) address
-              (slot-value v 'count) (1+ n))))))
+        (if (< n (length work))
+            (setf (aref work n) address
+                  (slot-value v 'count) (1+ n))
+            (setf (slot-value v 'overflow) t))))))
+
+(defun iso-publish-rescan-overflow (v)
+  "Zero-consing fallback when publish work buffer overflows: rescan public bits in all :LOCAL regions."
+  (let* ((rspace (slot-value v 'rspace))
+         (model (slot-value v 'model))
+         (regions (region-space-regions rspace))
+         (gshift (region-space-grain-shift rspace)))
+    (declare (type simple-vector regions) (type fixnum gshift))
+    (setf (slot-value v 'overflow) nil)
+    (dotimes (i (length regions))
+      (let ((r (svref regions i)))
+        (when (and (eq (region-role r) :local) (plusp (region-public-count r)))
+          (let ((pbits (region-public-bits r))
+                (rbase (region-base r)))
+            (declare (type simple-bit-vector pbits))
+            (loop for idx = (position 1 pbits) then (position 1 pbits :start (1+ idx))
+                  while idx do
+              (scan-object v (reference-at model (+ rbase (ash idx gshift)))))))))))
 
 (defun iso-publish-graph (barrier root-addr)
-  "Iteratively publish ROOT-ADDR and its entire reachable private subgraph (including cycles).
-Returns number of newly published objects."
+  "Iteratively publish ROOT-ADDR and its entire reachable private subgraph (including cycles)
+with zero dynamic allocation. Returns number of newly published objects."
   (declare (type (unsigned-byte 64) root-addr))
   (let ((rspace (g1-barrier-space barrier)))
     (when (region-object-public-p rspace root-addr)
       (return-from iso-publish-graph 0))
     (let* ((v (slot-value barrier 'publish-visitor))
-           (model (allocator-model rspace))
-           (published 0))
-      (setf (slot-value v 'count) 0)
+           (model (allocator-model rspace)))
+      (setf (slot-value v 'count) 0
+            (slot-value v 'overflow) nil
+            (slot-value v 'published-count) 0)
       (iso-publish-enqueue v root-addr)
-      (loop while (plusp (slot-value v 'count)) do
-        (let* ((idx (1- (slot-value v 'count)))
-               (addr (aref (slot-value v 'work) idx)))
-          (setf (slot-value v 'count) idx)
-          (incf published)
-          (scan-object v (reference-at model addr))))
-      published)))
+      (loop
+        (loop while (plusp (slot-value v 'count)) do
+          (let* ((idx (1- (slot-value v 'count)))
+                 (addr (aref (slot-value v 'work) idx)))
+            (setf (slot-value v 'count) idx)
+            (scan-object v (reference-at model addr))))
+        (if (slot-value v 'overflow)
+            (iso-publish-rescan-overflow v)
+            (return)))
+      (slot-value v 'published-count))))
 
 ;;; 2. Iso + G1 Composed Write Barrier
 (defclass iso-g1-barrier (g1-barrier)
   ((publish-visitor :type t :initform nil)
-   (total-publications :type fixnum :initform 0 :accessor iso-barrier-publications)))
+   (total-publications :type (integer 0 *) :initform 0 :accessor iso-barrier-publications)))
 
 (defun make-iso-g1-barrier (rspace &key (satb-capacity 1024) (publish-work-capacity 1024))
-  (unless (and (typep rspace 'region-space) (typep satb-capacity 'fixnum) (plusp satb-capacity))
-    (error "Iso+G1 barrier requires a region-space and positive SATB capacity"))
+  (unless (and (typep rspace 'region-space)
+               (typep satb-capacity 'fixnum) (plusp satb-capacity)
+               (typep publish-work-capacity 'fixnum) (plusp publish-work-capacity))
+    (error "Iso+G1 barrier requires a region-space and positive SATB/publish capacities"))
   (let ((barrier (make-instance 'iso-g1-barrier
                                 :allocator rspace
                                 :space rspace
@@ -119,8 +142,10 @@ Returns number of newly published objects."
     (unless hit (error "Write location does not lie inside any current object start"))
     (+ rbase (ash hit gshift))))
 
-(defmethod record-reference-store ((barrier iso-g1-barrier) (model object-model)
-                                   location old-value new-value)
+(defmethod record-reference-pre-store ((barrier iso-g1-barrier) (model object-model)
+                                       location old-value new-value)
+  "Enforce Strong DLG and cross-actor isolation BEFORE committing the store or CAS."
+  (declare (ignore old-value))
   (let ((rspace (g1-barrier-space barrier)))
     (multiple-value-bind (dst-addr dst-ptr) (reference-address model new-value)
       (when (and dst-ptr
@@ -141,12 +166,11 @@ Returns number of newly published objects."
                   ;; Source is a public object sitting inside a :LOCAL region -> must publish target!
                   ((region-object-public-p rspace (containing-object-start rspace src-region src-addr))
                    (incf (iso-barrier-publications barrier) (iso-publish-graph barrier dst-addr)))
-                  ;; Source is private in Actor A, target is private in Actor B -> isolation violation!
+                  ;; Source is private in Actor A, target is private in Actor B -> reject BEFORE write!
                   ((not (eql (region-owner-actor src-region) (region-owner-actor dst-region)))
                    (error 'clamsara-error
                           :message "Iso isolation violation: cannot store foreign actor private object")))))))))
-    ;; Run G1 SATB pre-write + cross-region RSet post-write barrier.
-    (call-next-method)))
+    (values)))
 
 ;;; 3. Iso Actor Context & Independent Local-GC Visitor
 (defclass iso-local-gc-visitor ()
@@ -164,26 +188,48 @@ Returns number of newly published objects."
    (evac-work :type (simple-array (unsigned-byte 64) (*)) :initarg :evac-work)
    (evac-work-count :type fixnum :initform 0)
    (evac-work-overflow :type boolean :initform nil)
+   (evac-failed-bits :type (or null simple-bit-vector) :initform nil)
+   (evac-failed-any :type boolean :initform nil)
+   (stop-owner :type t :initarg :stop-owner)
+   (stop-scope :type t :initarg :stop-scope)
    (local-visitor :type t :initform nil)
-   (local-collections :type fixnum :initform 0 :reader iso-actor-local-collections)
-   (publications :type fixnum :initform 0 :reader iso-actor-publications)))
+   (local-collections :type (integer 0 *) :initform 0 :reader iso-actor-local-collections)
+   (publications :type (integer 0 *) :initform 0 :reader iso-actor-publications)))
 
 (defun make-iso-actor (id &key (max-local-regions 2) (work-capacity 2048))
-  (unless (and id (typep max-local-regions 'fixnum) (plusp max-local-regions))
-    (error 'clamsara-error :message "Iso actor requires non-NIL id and positive max-local-regions"))
+  (unless (and id
+               (typep max-local-regions 'fixnum) (plusp max-local-regions)
+               (typep work-capacity 'fixnum) (plusp work-capacity))
+    (error 'clamsara-error :message "Iso actor requires non-NIL id and positive capacities"))
   (make-instance 'iso-actor
                  :id id
                  :max-local-regions max-local-regions
-                 :evac-work (make-array work-capacity :element-type '(unsigned-byte 64) :initial-element 0)))
+                 :evac-work (make-array work-capacity :element-type '(unsigned-byte 64) :initial-element 0)
+                 :stop-owner (cons :iso-local id)
+                 :stop-scope (list :entities (vector id))))
 
 ;;; 4. Iso + G1 Collector Family (extends G1-COLLECTOR cleanly!)
+(defclass dlg-verifier ()
+  ((rspace :type region-space :initarg :rspace)
+   (model :type object-model :initarg :model)
+   (src-public :type boolean :initform nil)
+   (src-actor :type t :initform nil)
+   (violations :type (integer 0 *) :initform 0)))
+
+(defmethod visitor-domain ((v dlg-verifier))
+  (allocator-domain (slot-value v 'rspace)))
+
 (defclass iso-g1-collector (g1-collector)
-  ((actors :type list :initform nil :reader iso-actors)))
+  ((actors :type list :initform nil :reader iso-actors)
+   (dlg-verifier :type t :initform nil)))
 
 (defun make-iso-g1-collector (rspace barrier &rest g1-keys &key &allow-other-keys)
   (unless (typep barrier 'iso-g1-barrier)
     (error 'clamsara-error :message "Iso+G1 collector requires an ISO-G1-BARRIER"))
-  (apply #'make-g1-collector rspace barrier :class 'iso-g1-collector g1-keys))
+  (let ((family (apply #'make-g1-collector rspace barrier :class 'iso-g1-collector g1-keys)))
+    (setf (slot-value family 'dlg-verifier)
+          (make-instance 'dlg-verifier :rspace rspace :model (allocator-model rspace)))
+    family))
 
 (defun iso-register-actor (family actor)
   (unless (and (typep family 'iso-g1-collector) (typep actor 'iso-actor))
@@ -191,7 +237,9 @@ Returns number of newly published objects."
   (when (find (iso-actor-id actor) (iso-actors family) :key #'iso-actor-id :test #'eql)
     (error 'clamsara-error :message "Duplicate Iso actor id"))
   (setf (slot-value actor 'local-visitor)
-        (make-instance 'iso-local-gc-visitor :family family :actor actor))
+        (make-instance 'iso-local-gc-visitor :family family :actor actor)
+        (slot-value actor 'evac-failed-bits)
+        (make-array (allocation-capacity (g1-space family)) :element-type 'bit :initial-element 0))
   (push actor (slot-value family 'actors))
   actor)
 
@@ -223,10 +271,11 @@ or storing into a shared root."
         (when (and (eq (region-role r) :local) (eql (region-owner-actor r) actor-id))
           (incf n))))))
 
-(defun iso-reserve (family actor bytes)
+(defun iso-reserve (family actor bytes &key allow-grow)
   "Actor-local allocation: checks entity access (so stopped actor blocks while other actors run!),
 routes humongous objects directly to shared humongous regions, and bump-allocates private objects
-in ACTOR's :LOCAL region."
+in ACTOR's :LOCAL region. When ALLOW-GROW is true (e.g., after an actor-local GC when live
+private data genuinely exceeds MAX-LOCAL-REGIONS), a fresh :LOCAL region may be acquired if free."
   (let* ((rspace (g1-space family))
          (domain (collector-domain family))
          (actor-id (iso-actor-id actor))
@@ -246,8 +295,9 @@ in ACTOR's :LOCAL region."
                      (eql (region-owner-actor cur) actor-id)
                      (<= bytes (region-bump-available cur)))
             (return-from iso-reserve (region-reserve rspace cur bytes)))
-          (when (< (iso-actor-local-region-count rspace actor-id)
-                   (slot-value actor 'max-local-regions))
+          (when (or allow-grow
+                    (< (iso-actor-local-region-count rspace actor-id)
+                       (slot-value actor 'max-local-regions)))
             (let ((fresh (acquire-free-region rspace :local :owner-actor actor-id)))
               (when fresh
                 (setf (iso-actor-current-region actor) fresh)
@@ -288,6 +338,13 @@ in ACTOR's :LOCAL region."
           (when ok (return-from iso-local-alloc-target (values addr fresh))))))
     (values nil nil)))
 
+(defun iso-local-pin-in-place (actor rspace region addr gidx)
+  (declare (ignore rspace))
+  (setf (region-evac-failed-p region) t
+        (slot-value actor 'evac-failed-any) t
+        (sbit (the simple-bit-vector (slot-value actor 'evac-failed-bits)) gidx) 1)
+  (iso-actor-evac-push actor addr))
+
 (defun iso-local-trace-reference (v value)
   (let* ((family (slot-value v 'family))
          (actor (slot-value v 'actor))
@@ -305,28 +362,42 @@ in ACTOR's :LOCAL region."
                      (region-in-cset-p region)
                      (not (region-object-public-p rspace addr)))
           (return-from iso-local-trace-reference value))
+        ;; Validate that CSet reference points to an actual allocated start!
+        (unless (region-start-p rspace addr)
+          (error 'clamsara-error :message "Invalid non-start reference inside Iso local CSet"))
         ;; Already forwarded?
         (multiple-value-bind (target forwarded) (forwarded-address model value)
           (when forwarded
             (return-from iso-local-trace-reference (rebuild-reference model value target))))
-        (let ((span (object-span model value)))
-          (multiple-value-bind (dest dest-region) (iso-local-alloc-target family actor span)
-            (declare (ignore dest-region))
-            (unless dest
-              ;; Fallback: if 0 free regions exist, publish & keep stationary!
-              (iso-publish-graph (g1-barrier-of family) addr)
-              (return-from iso-local-trace-reference value))
-            (copy-object model value dest)
-            (install-forwarding model value dest)
-            (iso-actor-evac-push actor dest)
-            (rebuild-reference model value dest)))))))
+        ;; Already pinned in place by evacuation failure in this pause?
+        (let ((gidx (grain-index-of rspace addr))
+              (failed-bits (slot-value actor 'evac-failed-bits)))
+          (when (and (slot-value actor 'evac-failed-any)
+                     (= 1 (sbit (the simple-bit-vector failed-bits) gidx)))
+            (return-from iso-local-trace-reference value))
+          (if (evacuation-permitted-p model value)
+              (let ((span (object-span model value)))
+                (multiple-value-bind (dest dest-region) (iso-local-alloc-target family actor span)
+                  (declare (ignore dest-region))
+                  (unless dest
+                    ;; 0 free regions: pin in place cleanly and scan its slots via evac-work
+                    ;; (NEVER call iso-publish-graph mid-evacuation while tombstones exist!).
+                    (iso-local-pin-in-place actor rspace region addr gidx)
+                    (return-from iso-local-trace-reference value))
+                  (copy-object model value dest)
+                  (install-forwarding model value dest)
+                  (iso-actor-evac-push actor dest)
+                  (rebuild-reference model value dest)))
+              (progn
+                (iso-local-pin-in-place actor rspace region addr gidx)
+                value)))))))
 
 (defmethod visit-reference ((v iso-local-gc-visitor) owner location)
   (let* ((old (load-reference owner location))
          (new (iso-local-trace-reference v old)))
     (unless (eql old new)
       (store-reference owner location new))
-    ;; Maintain G1 cross-region RSet if a moved private object points into a G1 region!
+    ;; Maintain G1 cross-region RSet if a moved/pinned private object points into a G1 region!
     (when (slot-value v 'scanning-region)
       (let* ((family (slot-value v 'family))
              (model (collector-model family)))
@@ -349,6 +420,22 @@ in ACTOR's :LOCAL region."
     (multiple-value-prog1 (map-object-references model reference v)
       (setf (slot-value v 'scanning-region) prev))))
 
+(defun iso-scan-local-evac-failed (family actor region visitor)
+  "Scan ONLY pinned evacuation-failed objects in REGION (never forwarded tombstones)."
+  (let* ((rspace (g1-space family))
+         (model (collector-model family))
+         (failed-bits (slot-value actor 'evac-failed-bits))
+         (rbase (region-base region))
+         (gshift (region-space-grain-shift rspace))
+         (start-gidx (ash (- rbase (allocator-base rspace)) (- gshift)))
+         (end-gidx (ash (- (region-limit region) (allocator-base rspace)) (- gshift))))
+    (declare (type simple-bit-vector failed-bits) (type fixnum gshift start-gidx end-gidx))
+    (loop for gidx = (position 1 failed-bits :start start-gidx :end end-gidx)
+            then (position 1 failed-bits :start (1+ gidx) :end end-gidx)
+          while gidx do
+      (let ((addr (+ rbase (ash (- gidx start-gidx) gshift))))
+        (scan-object visitor (reference-at model addr))))))
+
 (defun iso-handoff-mixed-region-to-old (family region)
   "Clear dead/evacuated private starts from a mixed :LOCAL region, leaving only
 stationary public objects, and hand the region off to G1 as a shared :OLD region."
@@ -368,6 +455,7 @@ stationary public objects, and hand the region off to G1 as a shared :OLD region
     (setf (region-role region) :old
           (region-owner-actor region) nil
           (region-in-cset-p region) nil
+          (region-evac-failed-p region) nil
           (region-live-bytes region) live-bytes
           ;; Above TAMS if G1 marking is active so newly promoted public objects stay live!
           (region-tams region) (region-base region))
@@ -376,102 +464,226 @@ stationary public objects, and hand the region off to G1 as a shared :OLD region
     ;; Rebuild outgoing RSets from the stationary public objects.
     (g1-rebuild-region-rsets family region)))
 
+(defun iso-finalize-local-evac-failed (family actor region)
+  "Finalize a :LOCAL CSet region that experienced evacuation failure AFTER evac-work drained.
+All forwarded tombstones are stripped; pinned live survivors stay valid. If the region also
+contains public objects, publish its pinned survivors (now safe!) and hand off to G1 :OLD;
+otherwise retain it as a purely private :LOCAL region owned by ACTOR."
+  (let* ((rspace (g1-space family))
+         (model (collector-model family))
+         (barrier (g1-barrier-of family))
+         (starts (region-starts region))
+         (pbits (region-public-bits region))
+         (failed-bits (slot-value actor 'evac-failed-bits))
+         (rbase (region-base region))
+         (gshift (region-space-grain-shift rspace))
+         (base-gidx (ash (- rbase (allocator-base rspace)) (- gshift)))
+         (live-bytes 0))
+    ;; Strip dead and forwarded starts, retaining ONLY pinned evac-failed + stationary public objects.
+    (loop for idx = (position 1 starts) then (position 1 starts :start (1+ idx))
+          while idx do
+      (let ((gidx (+ base-gidx idx))
+            (addr (+ rbase (ash idx gshift))))
+        (if (or (= 1 (sbit pbits idx)) (= 1 (sbit failed-bits gidx)))
+            (progn
+              (setf (sbit failed-bits gidx) 0)
+              (incf live-bytes (object-span model (reference-at model addr))))
+            (region-clear-start rspace region addr))))
+    (setf (region-in-cset-p region) nil
+          (region-evac-failed-p region) nil
+          (region-live-bytes region) live-bytes
+          (region-cursor region) (region-limit region))
+    (cond
+      ((zerop (region-allocated-objects region))
+       (release-region rspace region))
+      ((plusp (region-public-count region))
+       ;; Mixed region: publish every remaining live object (zero tombstones remain!)
+       ;; before handing off to G1 :OLD so Strong DLG holds strictly.
+       (loop for idx = (position 1 starts) then (position 1 starts :start (1+ idx))
+             while idx do
+         (let ((addr (+ rbase (ash idx gshift))))
+           (unless (= 1 (sbit pbits idx))
+             (incf (iso-barrier-publications barrier) (iso-publish-graph barrier addr)))))
+       (setf (region-role region) :old
+             (region-owner-actor region) nil
+             (region-tams region) (region-base region))
+       (fill pbits 0)
+       (setf (region-public-count region) 0)
+       (g1-rebuild-region-rsets family region))
+      (t
+       ;; Purely private pinned region: retain as :LOCAL owned by ACTOR!
+       (g1-rebuild-region-rsets family region)))))
+
 (defun iso-collect-local (family actor actor-roots &key (acquire-stop t))
   "Perform an independent actor-local minor GC for ACTOR under a scoped
-(:ENTITIES #(actor-id)) stop while unrelated actors remain runnable."
+(:ENTITIES #(actor-id)) stop while unrelated actors remain runnable (zero consing)."
   (let* ((domain (collector-domain family))
          (rspace (g1-space family))
          (regions (region-space-regions rspace))
          (actor-id (iso-actor-id actor))
          (visitor (slot-value actor 'local-visitor))
-         (stop-owner (cons :iso-local actor-id))
+         (stop-owner (slot-value actor 'stop-owner))
+         (stop-scope (slot-value actor 'stop-scope))
          (stop-acquired nil)
-         (local-cset nil))
+         (cset-count 0))
+    (declare (type simple-vector regions) (type fixnum cset-count))
     (unless (find actor (iso-actors family) :test #'eq)
       (error 'clamsara-error :message "Actor is not registered with this Iso+G1 collector"))
     (unwind-protect
          (progn
            (when (and acquire-stop (typep domain 'scoped-protection-domain))
-             (acquire-scoped-protection domain stop-owner (list :entities (vector actor-id)))
+             (acquire-scoped-protection domain stop-owner stop-scope)
              (setf stop-acquired t))
-           ;; Select all :LOCAL regions belonging strictly to ACTOR.
+           ;; Select all :LOCAL regions belonging strictly to ACTOR (zero consing).
            (setf (iso-actor-current-region actor) nil
                  (slot-value actor 'evac-work-count) 0
                  (slot-value actor 'evac-work-overflow) nil
+                 (slot-value actor 'evac-failed-any) nil
                  (slot-value visitor 'scanning-region) nil)
            (dotimes (i (length regions))
              (let ((r (svref regions i)))
                (when (and (eq (region-role r) :local) (eql (region-owner-actor r) actor-id))
-                 (setf (region-in-cset-p r) t)
-                 (push r local-cset))))
-           (when local-cset
+                 (setf (region-in-cset-p r) t
+                       (region-evac-failed-p r) nil)
+                 (incf cset-count))))
+           (when (plusp cset-count)
              ;; Under Strong DLG, only ACTOR-ROOTS can reach ACTOR's private objects!
              (map-root-references actor-roots visitor)
-             ;; Drain evacuated private objects transitively.
+             ;; Drain evacuated/pinned private objects transitively until both
+             ;; evac-work and overflow are completely empty!
              (let ((model (collector-model family)))
                (loop
-                 (multiple-value-bind (addr ok) (iso-actor-evac-pop actor)
-                   (unless ok (return))
-                   (scan-object visitor (reference-at model addr))))
-               (when (slot-value actor 'evac-work-overflow)
+                 (loop
+                   (multiple-value-bind (addr ok) (iso-actor-evac-pop actor)
+                     (unless ok (return))
+                     (scan-object visitor (reference-at model addr))))
+                 (unless (slot-value actor 'evac-work-overflow)
+                   (return))
                  (setf (slot-value actor 'evac-work-overflow) nil)
                  (dotimes (i (length regions))
                    (let ((r (svref regions i)))
                      (when (and (eq (region-role r) :local)
-                                (eql (region-owner-actor r) actor-id)
-                                (not (region-in-cset-p r)))
-                       (map-region-card-objects rspace r (region-base r) (region-limit r) visitor))))))
-             ;; Release purely private regions; hand mixed (public-containing) regions to G1 :OLD!
-             (dolist (r local-cset)
-               (if (plusp (region-public-count r))
-                   (iso-handoff-mixed-region-to-old family r)
-                   (release-region rspace r)))
+                                (eql (region-owner-actor r) actor-id))
+                       (cond
+                         ((not (region-in-cset-p r))
+                          (map-region-card-objects rspace r (region-base r) (region-limit r) visitor))
+                         ((region-evac-failed-p r)
+                          (iso-scan-local-evac-failed family actor r visitor))))))))
+             ;; Finalize all CSet regions belonging strictly to ACTOR.
+             (dotimes (i (length regions))
+               (let ((r (svref regions i)))
+                 (when (and (region-in-cset-p r)
+                            (eq (region-role r) :local)
+                            (eql (region-owner-actor r) actor-id))
+                   (cond
+                     ((region-evac-failed-p r)
+                      (iso-finalize-local-evac-failed family actor r))
+                     ((plusp (region-public-count r))
+                      (iso-handoff-mixed-region-to-old family r))
+                     (t
+                      (release-region rspace r))))))
+             (when (slot-value actor 'evac-failed-any)
+               (fill (the simple-bit-vector (slot-value actor 'evac-failed-bits)) 0)
+               (setf (slot-value actor 'evac-failed-any) nil))
              (incf (slot-value actor 'local-collections))))
       (when stop-acquired
         (release-scoped-protection domain stop-owner)))
     (iso-actor-local-collections actor)))
 
-;;; Full GC on ISO-G1 resets actor current-regions safely (and preserves visibility of surviving objects).
+;;; Full GC on ISO-G1: reset actor current-regions AND preserve actor isolation on
+;;; purely private :LOCAL regions while cleanly promoting mixed :LOCAL regions to :OLD!
 (defmethod collect-major-body :before ((family iso-g1-collector) roots)
   (declare (ignore roots))
   (dolist (actor (iso-actors family))
     (setf (iso-actor-current-region actor) nil)))
 
-;;; Diagnostic verifier: asserts Strong DLG (no public object points to any private object)
-;;; and no cross-actor private-to-private pointers exist anywhere in the heap!
-(defclass dlg-verifier ()
-  ((rspace :type region-space :initarg :rspace)
-   (model :type object-model :initarg :model)
-   (src-public :type boolean :initform nil)
-   (src-actor :type t :initform nil)
-   (violations :type fixnum :initform 0)))
+(defmethod g1-full-gc-region-survived ((family iso-g1-collector) region)
+  (if (eq (region-role region) :local)
+      (if (plusp (region-public-count region))
+          ;; Mixed :LOCAL region surviving Full GC: publish all remaining live starts
+          ;; (dead starts were already cleared in step 2) and convert cleanly to :OLD!
+          (let* ((rspace (g1-space family))
+                 (barrier (g1-barrier-of family))
+                 (starts (region-starts region))
+                 (pbits (region-public-bits region))
+                 (rbase (region-base region))
+                 (gshift (region-space-grain-shift rspace)))
+            (loop for idx = (position 1 starts) then (position 1 starts :start (1+ idx))
+                  while idx do
+              (when (zerop (sbit pbits idx))
+                (incf (iso-barrier-publications barrier)
+                      (iso-publish-graph barrier (+ rbase (ash idx gshift))))))
+            (setf (region-role region) :old
+                  (region-owner-actor region) nil
+                  (region-live-bytes region) (region-marked-bytes region))
+            (fill pbits 0)
+            (setf (region-public-count region) 0))
+          ;; Purely private :LOCAL region: PRESERVE actor isolation & ownership!
+          (setf (region-live-bytes region) (region-marked-bytes region)))
+      (call-next-method)))
 
+;;; Diagnostic verifier: asserts Strong DLG (no public object points to any private object),
+;;; no cross-actor private-to-private pointers, no dangling/non-start references,
+;;; exact public-bits/public-count integrity, and optional actor root isolation!
 (defmethod visit-reference ((v dlg-verifier) owner location)
   (let* ((model (slot-value v 'model))
          (rspace (slot-value v 'rspace))
          (val (load-reference owner location)))
     (multiple-value-bind (dst-addr ptr) (reference-address model val)
       (when (and ptr (<= (allocator-base rspace) dst-addr) (< dst-addr (allocator-limit rspace)))
-        (let* ((dst-region (region-of rspace dst-addr))
-               (dst-public (region-object-public-p rspace dst-addr)))
-          (when (and (slot-value v 'src-public) (not dst-public))
-            (incf (slot-value v 'violations)))
-          (when (and (not (slot-value v 'src-public)) (not dst-public)
-                     (not (eql (slot-value v 'src-actor) (region-owner-actor dst-region))))
-            (incf (slot-value v 'violations))))))
+        (if (not (region-start-p rspace dst-addr))
+            ;; Dangling pointer into freed region, cleared start, interior, or :humongous-cont!
+            (incf (slot-value v 'violations))
+            (let* ((dst-region (region-of rspace dst-addr))
+                   (dst-public (region-object-public-p rspace dst-addr)))
+              (when (and (slot-value v 'src-public) (not dst-public))
+                (incf (slot-value v 'violations)))
+              (when (and (not (slot-value v 'src-public)) (not dst-public)
+                         (not (eql (slot-value v 'src-actor) (region-owner-actor dst-region))))
+                (incf (slot-value v 'violations)))))))
     val))
 
-(defun iso-verify-strong-dlg (family)
-  "Audit the entire heap and return 0 iff Strong DLG and actor isolation hold everywhere."
+(defun iso-verify-strong-dlg (family &key actor-roots)
+  "Audit the entire heap (and optional ACTOR-ROOTS alist ((actor . roots) ...)) and
+return 0 iff Strong DLG, actor isolation, start validity, and public-bit metadata hold."
   (let* ((rspace (g1-space family))
          (regions (region-space-regions rspace))
          (model (collector-model family))
-         (v (make-instance 'dlg-verifier :rspace rspace :model model)))
-    (dotimes (i (length regions) (slot-value v 'violations))
-      (let ((r (svref regions i)))
-        (unless (or (eq (region-role r) :free) (eq (region-role r) :humongous-cont))
-          (map-region-objects rspace r
-                              (lambda (ref addr)
-                                (setf (slot-value v 'src-public) (region-object-public-p rspace addr)
-                                      (slot-value v 'src-actor) (region-owner-actor r))
-                                (map-object-references model ref v))))))))
+         (gshift (region-space-grain-shift rspace))
+         (v (slot-value family 'dlg-verifier)))
+    (declare (type simple-vector regions) (type fixnum gshift))
+    (setf (slot-value v 'violations) 0)
+    (dotimes (i (length regions))
+      (let* ((r (svref regions i))
+             (role (region-role r)))
+        (unless (or (eq role :free) (eq role :humongous-cont))
+          (let ((starts (region-starts r))
+                (pbits (region-public-bits r))
+                (rbase (region-base r)))
+            (declare (type simple-bit-vector starts pbits))
+            ;; Verify public-bits subset of starts and public-count accuracy on :LOCAL regions.
+            (when (eq role :local)
+              (let ((pcount 0))
+                (declare (type fixnum pcount))
+                (loop for idx = (position 1 pbits) then (position 1 pbits :start (1+ idx))
+                      while idx do
+                  (incf pcount)
+                  (when (zerop (sbit starts idx))
+                    (incf (slot-value v 'violations))))
+                (unless (= pcount (region-public-count r))
+                  (incf (slot-value v 'violations)))))
+            ;; Zero-closure scan of every live start in R.
+            (loop for idx = (position 1 starts) then (position 1 starts :start (1+ idx))
+                  while idx do
+              (let ((addr (+ rbase (ash idx gshift))))
+                (setf (slot-value v 'src-public) (region-object-public-p rspace addr)
+                      (slot-value v 'src-actor) (region-owner-actor r))
+                (map-object-references model (reference-at model addr) v)))))))
+    ;; Optional actor-root isolation audit.
+    (dolist (entry actor-roots)
+      (let ((actor (car entry))
+            (roots (cdr entry)))
+        (setf (slot-value v 'src-public) nil
+              (slot-value v 'src-actor) (iso-actor-id actor))
+        (map-root-references roots v)))
+    (slot-value v 'violations)))

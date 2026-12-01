@@ -23,5 +23,5 @@
    #:region-reserve #:region-bump-available
    #:map-region-objects #:map-region-card-objects
    #:next-mark-bit-p #:set-next-mark-bit #:prev-mark-bit-p
-   #:clear-next-marks #:clear-region-marks #:swap-region-mark-bitmaps))
+   #:clear-prev-marks #:clear-next-marks #:clear-region-marks #:swap-region-mark-bitmaps))
 (in-package #:clamsara.regions)

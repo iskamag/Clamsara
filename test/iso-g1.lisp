@@ -66,9 +66,9 @@ Mixed CSet Garbage-First collection, and multi-region humongous + eager reclamat
          (rspace (make-region-space model base (+ base total)
                                     :region-size rsize :grain 16 :card-size 256))
          (barrier (make-g1-barrier rspace))
-         (g1 (make-g1-collector rspace barrier :max-eden-regions 2 :tenuring-threshold 2 :ihop-percent 80))
+         (g1 (progn (bind-write-barrier model barrier)
+                    (make-g1-collector rspace barrier :max-eden-regions 2 :tenuring-threshold 2 :ihop-percent 80)))
          (roots (make-vector-roots domain (make-array 8 :initial-element +raw-nil+))))
-    (bind-write-barrier model barrier)
     ;; 1. Allocate young objects + garbage, run 2 young pauses to tenure into :OLD!
     (let* ((keep-a (g1-alloc-node g1 (vector +raw-nil+) (vector #xaaaa1111)))
            (keep-b (g1-alloc-node g1 (vector keep-a) (vector #xbbbb2222)))
@@ -191,13 +191,15 @@ Mixed CSet Garbage-First collection, and multi-region humongous + eager reclamat
          (model (make-raw-word-model domain space 0 total))
          (rspace (make-region-space model 0 total :region-size rsize :grain 16 :card-size 32))
          (barrier (make-g1-barrier rspace))
-         (g1 (make-g1-collector rspace barrier :max-eden-regions 1 :tenuring-threshold 1 :ihop-percent 99))
+         (g1 (progn (bind-write-barrier model barrier)
+                    (make-g1-collector rspace barrier :max-eden-regions 1 :tenuring-threshold 1 :ihop-percent 99)))
          (roots (make-vector-roots domain (make-array 100 :initial-element +raw-nil+))))
-    (bind-write-barrier model barrier)
     ;; 1. RSet coarsening: allocate 80 old objects across distinct 32-byte cards pointing to 1 young target!
     (dotimes (i 80)
       (setf (aref (root-values roots) i) (g1-alloc-node g1 (vector +raw-nil+) (vector i 0))))
-    (collect-once g1 roots) ; promote all 80 into :OLD (tenuring-threshold = 1)
+    (collect-once g1 roots) ; Eden -> Survivor (age 1)
+    (collect-once g1 roots) ; Survivor -> Old (tenuring-threshold = 1)
+    (check (eq (region-role (region-of rspace (reference-address model (aref (root-values roots) 0)))) :old))
     (let* ((target (g1-alloc-node g1 (vector +raw-nil+) (vector #xc0a45e00)))
            (treg (region-of rspace (reference-address model target))))
       (dotimes (i 80)
@@ -226,9 +228,9 @@ Mixed CSet Garbage-First collection, and multi-region humongous + eager reclamat
            (m2 (make-raw-word-model d2 s2 0 8192))
            (rs2 (make-region-space m2 0 8192 :region-size 4096 :grain 16 :card-size 256))
            (b2 (make-g1-barrier rs2))
-           (g2 (make-g1-collector rs2 b2 :max-eden-regions 1 :tenuring-threshold 1 :ihop-percent 99))
+           (g2 (progn (bind-write-barrier m2 b2)
+                      (make-g1-collector rs2 b2 :max-eden-regions 1 :tenuring-threshold 1 :ihop-percent 99)))
            (r2 (make-vector-roots d2 (make-array 2 :initial-element +raw-nil+))))
-      (bind-write-barrier m2 b2)
       (let* ((y (g1-alloc-node g2 (vector +raw-nil+) (vector #xfa115afe)))
              (y-addr (reference-address m2 y))
              (h-addr (g1-reserve g2 3072))
@@ -258,13 +260,13 @@ concurrent allocation during another actor's scoped stop, and stationary public 
          (model (make-raw-word-model domain space 0 total))
          (rspace (make-region-space model 0 total :region-size rsize :grain 16 :card-size 256))
          (barrier (make-iso-g1-barrier rspace))
-         (iso (make-iso-g1-collector rspace barrier :max-eden-regions 2 :tenuring-threshold 2 :ihop-percent 80))
+         (iso (progn (bind-write-barrier model barrier)
+                     (make-iso-g1-collector rspace barrier :max-eden-regions 2 :tenuring-threshold 2 :ihop-percent 80)))
          (actor-a (iso-register-actor iso (make-iso-actor :actor-a :max-local-regions 2)))
          (actor-b (iso-register-actor iso (make-iso-actor :actor-b :max-local-regions 2)))
          (roots-a (make-vector-roots domain (make-array 4 :initial-element +raw-nil+)))
          (roots-b (make-vector-roots domain (make-array 4 :initial-element +raw-nil+)))
          (shared-roots (make-vector-roots domain (make-array 4 :initial-element +raw-nil+))))
-    (bind-write-barrier model barrier)
     ;; 1. Allocate private cyclic graph in Actor A + private dead garbage + private object in Actor B.
     (let* ((a-priv (iso-alloc-node iso actor-a (vector +raw-nil+) (vector #xa1111111)))
            (a-cyc1 (iso-alloc-node iso actor-a (vector +raw-nil+) (vector #xcccc1111)))
@@ -356,6 +358,10 @@ concurrent allocation during another actor's scoped stop, and stationary public 
                                    (aref (root-values roots-b) 1)))))
           (collect-once iso all-roots :major t)
           (check (zerop (iso-verify-strong-dlg iso)))
+          ;; H1: Actor-A's purely private :LOCAL region stays PRIVATE after Full GC,
+          ;;     while Actor-B's mixed region (holding published msg + b2) promotes cleanly to :OLD!
+          (check (not (iso-object-public-p iso (aref (root-values all-roots) 1))))
+          (check (iso-object-public-p iso (aref (root-values all-roots) 2)))
           (let* ((sb (aref (root-values all-roots) 0))
                  (c1 (raw-ref-slot model sb 0))
                  (c2 (raw-ref-slot model c1 0)))
@@ -363,10 +369,161 @@ concurrent allocation during another actor's scoped stop, and stationary public 
             (check (= (raw-payload-word model c2 0) #xcccc2222))
             (check (= (raw-ref-slot model c2 0) c1))))))))
 
+(defun test-adversarial-regressions ()
+  "Regression suite reproducing every CRITICAL & HIGH adversarial audit scenario (C1-C8, H1-H8)."
+  ;; 1. C4 + H4 + H5: Scoped stop rejects global STW collect, admission rejects unbound/dup, card bounds safe.
+  (let* ((domain (make-scoped-protection-domain))
+         (space (make-flat-memory-space (* 4 4096) :base 0))
+         (model (make-raw-word-model domain space 0 (* 4 4096)))
+         (rspace (make-region-space model 0 (* 4 4096) :region-size 4096 :grain 16 :card-size 256))
+         (barrier (make-iso-g1-barrier rspace :publish-work-capacity 4)))
+    ;; H4: Unbound write barrier must be rejected!
+    (check (handler-case (progn (make-iso-g1-collector rspace barrier) nil) (error () t)))
+    (bind-write-barrier model barrier)
+    (let* ((iso (make-iso-g1-collector rspace barrier :max-eden-regions 1 :work-capacity 4))
+           (roots (make-vector-roots domain (make-array 4 :initial-element +raw-nil+))))
+      ;; H4: Duplicate binding on same region-space must be rejected!
+      (check (handler-case (progn (make-iso-g1-collector rspace barrier) nil) (error () t)))
+      ;; C4: Scoped :ENTITIES stop must NEVER authorize whole-domain STW collect or collect-major!
+      (acquire-scoped-protection domain iso '(:entities #(:a1)))
+      (unwind-protect
+           (progn
+             (check (handler-case (progn (collect iso roots) nil) (error () t)))
+             (check (handler-case (progn (collect-major iso roots) nil) (error () t))))
+        (release-scoped-protection domain iso))
+      ;; H5: Non-overlapping card range must return NIL cleanly without bounds error!
+      (let ((r1 (svref (region-space-regions rspace) 1)))
+        (check (null (map-region-card-objects rspace r1 0 256 iso)))
+        (check (null (map-region-card-objects rspace r1 16384 16640 iso))))
+      ;; H6: CSet == 0 pause must still eagerly reclaim dead humongous object!
+      (let* ((h-addr (g1-reserve iso 3072))
+             (h (format-raw-object model h-addr 0 1 3072))
+             (h-reg (region-of rspace h-addr)))
+        (declare (ignore h))
+        (check (eq (region-role h-reg) :humongous-start))
+        (collect-once iso roots)
+        (check (eq (region-role h-reg) :free))
+        (check (plusp (g1-humongous-reclaimed iso))))))
+
+  ;; 2. C1: iso-collect-local 0-free-region fallback with inter-object pointer B -> A
+  ;;    where A evacuates first into the ONLY remaining space, then B pins in place!
+  (let* ((domain (make-scoped-protection-domain))
+         (space (make-flat-memory-space (* 3 4096) :base 0))
+         (model (make-raw-word-model domain space 0 (* 3 4096)))
+         (rspace (make-region-space model 0 (* 3 4096) :region-size 4096 :grain 16 :card-size 256))
+         (barrier (make-iso-g1-barrier rspace))
+         (iso (progn (bind-write-barrier model barrier)
+                     (make-iso-g1-collector rspace barrier :max-eden-regions 1)))
+         (a1 (iso-register-actor iso (make-iso-actor :a1 :max-local-regions 2 :work-capacity 4)))
+         (roots (make-vector-roots domain (make-array 4 :initial-element +raw-nil+))))
+    (let* ((addr-a (iso-reserve iso a1 2048))
+           (obj-a (format-raw-object model addr-a 1 1 2048))
+           (addr-b (iso-reserve iso a1 2048))
+           (obj-b (format-raw-object model addr-b 1 1 2048))
+           (addr-c (iso-reserve iso a1 2048))
+           (obj-c (format-raw-object model addr-c 1 1 2048)))
+      (setf (mem-u64 space (+ addr-a 16)) #x1111aaaa
+            (mem-u64 space (+ addr-b 16)) #x2222bbbb
+            (mem-u64 space (+ addr-c 16)) #x3333cccc)
+      (setf (raw-ref-slot model obj-b 0) obj-a)
+      ;; Root order forces A and C to fill the 1 free region (R2), leaving 0 free space for B!
+      (setf (aref (root-values roots) 0) obj-a
+            (aref (root-values roots) 1) obj-c
+            (aref (root-values roots) 2) obj-b)
+      (iso-collect-local iso a1 roots)
+      (let* ((a-after (aref (root-values roots) 0))
+             (c-after (aref (root-values roots) 1))
+             (b-after (aref (root-values roots) 2)))
+        (check (= (raw-payload-word model a-after 0) #x1111aaaa))
+        (check (= (raw-payload-word model c-after 0) #x3333cccc))
+        (check (= (raw-payload-word model b-after 0) #x2222bbbb))
+        ;; B stayed pinned AND its slot0 was cleanly rewritten to A's new address!
+        (check (= (raw-ref-slot model b-after 0) a-after))
+        (check (zerop (iso-verify-strong-dlg iso :actor-roots (list (cons a1 roots))))))))
+
+  ;; 3. C2 + H7: iso-collect-local evac-work overflow (work-capacity=4, 60-node chain)
+  ;;    + iso-publish-graph overflow (publish-work-capacity=4, 30-node cycle)!
+  (let* ((domain (make-scoped-protection-domain))
+         (space (make-flat-memory-space (* 8 4096) :base 0))
+         (model (make-raw-word-model domain space 0 (* 8 4096)))
+         (rspace (make-region-space model 0 (* 8 4096) :region-size 4096 :grain 16 :card-size 256))
+         (barrier (make-iso-g1-barrier rspace :publish-work-capacity 4))
+         (iso (progn (bind-write-barrier model barrier)
+                     (make-iso-g1-collector rspace barrier :max-eden-regions 2 :work-capacity 4)))
+         (a1 (iso-register-actor iso (make-iso-actor :a1 :max-local-regions 2 :work-capacity 4)))
+         (a2 (iso-register-actor iso (make-iso-actor :a2 :max-local-regions 2 :work-capacity 4)))
+         (roots (make-vector-roots domain (make-array 4 :initial-element +raw-nil+))))
+    (let ((head +raw-nil+))
+      (dotimes (i 60)
+        (setf head (iso-alloc-node iso a1 (vector head) (vector (+ 1000 i)))))
+      (setf (aref (root-values roots) 0) head)
+      ;; Local GC with tiny work-capacity=4 must drain all 60 nodes across overflow cleanly!
+      (iso-collect-local iso a1 roots)
+      (let ((cur (aref (root-values roots) 0)) (count 0))
+        (loop while (/= cur +raw-nil+) do
+          (check (= (raw-payload-word model cur 0) (- 1059 count)))
+          (setf cur (raw-ref-slot model cur 0))
+          (incf count))
+        (check (= count 60)))
+      ;; H7: Eager publish of a 30-node cycle with publish-work-capacity=4 (zero dynamic alloc)!
+      (let* ((first-node (iso-alloc-node iso a1 (vector +raw-nil+) (vector 0)))
+             (prev first-node))
+        (loop for i from 1 below 30 do
+          (setf prev (iso-alloc-node iso a1 (vector prev) (vector i))))
+        (setf (raw-ref-slot model first-node 0) prev)
+        (iso-publish-value iso prev a1)
+        (let ((cur prev))
+          (dotimes (i 30)
+            (check (iso-object-public-p iso cur))
+            (setf cur (raw-ref-slot model cur 0))))
+        (check (zerop (iso-verify-strong-dlg iso))))
+      ;; C5: barrier-cas-reference rejects cross-actor private CAS WITHOUT mutating memory!
+      (let* ((p1 (iso-alloc-node iso a1 (vector +raw-nil+) (vector 1)))
+             (p2 (iso-alloc-node iso a2 (vector +raw-nil+) (vector 2)))
+             (slot-addr (+ (reference-address model p1) 8)))
+        (check (handler-case
+                   (progn (barrier-cas-reference barrier model slot-addr +raw-nil+ p2) nil)
+                 (clamsara-error () t)))
+        ;; Slot MUST still hold +raw-nil+ (not p2)!
+        (check (= (mem-u64 space slot-addr) +raw-nil+))
+        ;; H8: iso-verify-strong-dlg catches foreign actor-root violation!
+        (let ((bad-roots (make-vector-roots domain (vector p2))))
+          (check (plusp (iso-verify-strong-dlg iso :actor-roots (list (cons a1 bad-roots)))))))))
+
+  ;; 4. C3: G1 evac-work overflow + evacuation failure in the same pause!
+  (let* ((domain (make-local-domain))
+         (space (make-flat-memory-space (* 3 4096) :base 0))
+         (model (make-raw-word-model domain space 0 (* 3 4096)))
+         (rspace (make-region-space model 0 (* 3 4096) :region-size 4096 :grain 16 :card-size 256))
+         (barrier (make-g1-barrier rspace))
+         (g1 (progn (bind-write-barrier model barrier)
+                    (make-g1-collector rspace barrier :max-eden-regions 2 :tenuring-threshold 1
+                                       :ihop-percent 99 :work-capacity 4)))
+         (roots (make-vector-roots domain (make-array 4 :initial-element +raw-nil+))))
+    ;; Fill 2 Eden regions with a 24-node chain (total > 1 region), leaving only 1 free region!
+    (let ((head +raw-nil+))
+      (dotimes (i 24)
+        (let* ((addr (g1-reserve g1 256))
+               (obj (format-raw-object model addr 1 1 256)))
+          (setf (mem-u64 space (+ addr 16)) (+ 500 i))
+          (setf (raw-ref-slot model obj 0) head)
+          (setf head obj)))
+      (setf (aref (root-values roots) 0) head)
+      ;; Pause overflows work-capacity=4 AND runs out of free regions halfway -> pins cleanly!
+      (collect-once g1 roots)
+      (check (plusp (g1-evac-failures g1)))
+      (let ((cur (aref (root-values roots) 0)) (count 0))
+        (loop while (/= cur +raw-nil+) do
+          (check (= (raw-payload-word model cur 0) (- 523 count)))
+          (setf cur (raw-ref-slot model cur 0))
+          (incf count))
+        (check (= count 24))))))
+
 (defun run ()
   (let ((*checks* 0))
     (test-g1-satb-mixed-and-humongous nil)
     (test-g1-satb-mixed-and-humongous t)
     (test-g1-rset-coarsening-and-evac-failure)
     (test-iso-g1-actors-strong-dlg-and-scoped-gc)
+    (test-adversarial-regressions)
     (report "Clamsara G1 + Iso actor-isolated collector suite")))

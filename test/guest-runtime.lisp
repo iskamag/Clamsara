@@ -52,7 +52,7 @@
           (let ((before (sb-ext:get-bytes-consed)))
             (run-vecs-and-recs)
             (let ((bytes (- (sb-ext:get-bytes-consed) before)))
-              (assert (< bytes 65536))
+              (assert (zerop bytes))
               (format t "~&GUEST-ALLOCATION 2000 managed vectors+records host bytes=~D~%" bytes))))))))
 
 (defun run ()
@@ -126,7 +126,17 @@
                  (and (= big (* (expt 2 50) (expt 2 50)))
                       (= (numerator rat) 1) (= (denominator rat) 2)
                       (= flt 3.75d0)
-                      (= (realpart cpx) -5) (= (imagpart cpx) 10)))))
+                      (= (realpart cpx) -5) (= (imagpart cpx) 10)
+                      ;; CLHS IMAGPART preserves float format for real float arguments
+                      (eql (imagpart 1.5f0) 0.0f0)
+                      (eql (imagpart 1.5d0) 0.0d0)
+                      ;; Bitwise ops on bignums & fixnums installed and managed
+                      (= (ash 1 80) (expt 2 80))
+                      (= (logand (logior #xff00 #x00ff) #x0ff0) #x0ff0)
+                      ;; Deep COPY-TREE (> 2048 depth) uses guest VM stack, never overflows shadow root stack!
+                      (let ((xs nil))
+                        (dotimes (i 2500) (setf xs (cons i xs)))
+                        (= 2500 (length (copy-tree xs))))))))
     (assert (handler-case
                 (progn (language:export-value client (adapter:evaluate client '(list 1 2))) nil)
               (error () t)))

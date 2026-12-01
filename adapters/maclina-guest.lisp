@@ -85,7 +85,7 @@
                    (aref (aref (literal-context client) 0) 0) nil))
 (defmethod maclina.compile:store-literal ((client guest-runtime) module index value)
   (if (or (gm:guest-reference-p value) (null value) (eq value t)
-          (typep value 'fixnum) (characterp value))
+          (guest-fixnum-p value) (characterp value))
       (progn
         (setf (vector-ref client (field client (aref (gethash module (source-modules client)) 0) 16) index)
               (language:check-value client value))
@@ -185,29 +185,52 @@
     ((member name '(+ - * / 1+ 1- = /= < > <= >= zerop plusp minusp oddp evenp
                    mod rem floor ceiling truncate round abs min max expt sqrt
                    ash logand logior logxor lognot))
-     (let ((predicate-p (member name '(= /= < > <= >= zerop plusp minusp oddp evenp))))
-       (lambda (&rest arguments)
-         (declare (dynamic-extent arguments))
-         ;; Fast path: immediate 61-bit fixnums stay 100% unboxed with 0 B host consing!
-         (if (every #'guest-fixnum-p arguments)
-             (if predicate-p
-                 (apply function arguments)
-                 (multiple-value-bind (r1 r2) (apply function arguments)
-                   (if (member name '(floor ceiling truncate round))
-                       (with-guest-roots client ((g1 (host->guest-number client r1)))
-                         (let ((g2 (host->guest-number client r2)))
-                           (values g1 g2)))
-                       (host->guest-number client r1))))
-             ;; Managed guest numeric tower path: decode managed boxes, compute, re-box into guest heap!
-             (let ((decoded (mapcar (lambda (x) (guest-number->host client x)) arguments)))
-               (if predicate-p
-                   (apply function decoded)
-                   (multiple-value-bind (r1 r2) (apply function decoded)
-                     (if (member name '(floor ceiling truncate round))
-                         (with-guest-roots client ((g1 (host->guest-number client r1)))
-                           (let ((g2 (host->guest-number client r2)))
-                             (values g1 g2)))
-                         (host->guest-number client r1)))))))))
+     (let ((predicate-p (member name '(= /= < > <= >= zerop plusp minusp oddp evenp)))
+           (two-val-p (member name '(floor ceiling truncate round))))
+       (flet ((wrap-result (r1 r2)
+                (if two-val-p
+                    (with-guest-roots client ((g1 (host->guest-number client r1)))
+                      (let ((g2 (host->guest-number client r2)))
+                        (values g1 g2)))
+                    (host->guest-number client r1))))
+         (lambda (&rest arguments)
+           (declare (dynamic-extent arguments))
+           ;; Zero-consing 1-arg / 2-arg paths + immediate 61-bit fixnum fast path!
+           (let ((a1 (first arguments))
+                 (a2 (second arguments))
+                 (rest2 (cddr arguments)))
+             (cond
+               ((and arguments (null (cdr arguments)))
+                (let ((h1 (if (guest-fixnum-p a1) a1 (guest-number->host client a1))))
+                  (if predicate-p
+                      (funcall function h1)
+                      (multiple-value-bind (r1 r2) (funcall function h1)
+                        (wrap-result r1 r2)))))
+               ((and (cdr arguments) (null rest2))
+                (let ((h1 (if (guest-fixnum-p a1) a1 (guest-number->host client a1)))
+                      (h2 (if (guest-fixnum-p a2) a2 (guest-number->host client a2))))
+                  (if predicate-p
+                      (funcall function h1 h2)
+                      (multiple-value-bind (r1 r2) (funcall function h1 h2)
+                        (wrap-result r1 r2)))))
+               ((every #'guest-fixnum-p arguments)
+                (if predicate-p
+                    (apply function arguments)
+                    (multiple-value-bind (r1 r2) (apply function arguments)
+                      (wrap-result r1 r2))))
+               (t
+                (let ((decoded (mapcar (lambda (x) (guest-number->host client x)) arguments)))
+                  (if predicate-p
+                      (apply function decoded)
+                      (multiple-value-bind (r1 r2) (apply function decoded)
+                        (wrap-result r1 r2)))))))))))
+    ((eq name 'get-internal-real-time)
+     (lambda () (host->guest-number client (get-internal-real-time))))
+    ((eq name '%report-time)
+     (lambda (start)
+       (format *trace-output* "~&Elapsed ~,3F seconds~%"
+               (/ (- (get-internal-real-time) (guest-number->host client start))
+                  internal-time-units-per-second))))
     ((eq name 'eql)
      (lambda (a b) (guest-eql client a b)))
     ((eq name 'symbolp)
@@ -323,8 +346,12 @@
                                  (t (error "Not a guest number")))))
       (install 'imagpart (lambda (x)
                            (cond ((guest-complex-p client x) (field client x 24))
+                                 ((guest-single-float-p client x) (make-guest-single-float client 0.0f0))
+                                 ((guest-double-float-p client x) (make-guest-double-float client 0.0d0))
                                  ((guest-real-p client x) 0)
                                  (t (error "Not a guest number")))))
+      (dolist (op '(ash logand logior logxor lognot))
+        (install op (fdefinition op)))
       (install 'complex (lambda (re &optional (im 0))
                           (host->guest-number client (complex (guest-number->host client re)
                                                               (guest-number->host client im)))))
@@ -345,9 +372,23 @@
       (install '(setf record-ref) (lambda (v r i) (setf (guest-record-ref client r i) v)))
       (install 'make-hash-table
                (lambda (&rest keys)
+                 (when (oddp (length keys))
+                   (error "Odd number of keyword arguments to MAKE-HASH-TABLE"))
                  (let ((size 16))
                    (loop for (k v) on keys by #'cddr do
-                     (when (eq (source-symbol client k) :size) (setf size v)))
+                     (let ((ksym (source-symbol client k)))
+                       (case ksym
+                         (:size
+                          (unless (and (guest-fixnum-p v) (>= v 0))
+                            (error "MAKE-HASH-TABLE :SIZE must be a non-negative fixnum"))
+                          (setf size v))
+                         (:test
+                          (let ((tsym (if (eql (guest-kind client v) gm:+symbol+)
+                                          (source-symbol client v)
+                                          nil)))
+                            (unless (or (null tsym) (member tsym '(eq eql equal)))
+                              (error "Unsupported MAKE-HASH-TABLE :TEST"))))
+                         (otherwise nil))))
                    (make-guest-hash-table client size))))
       (install 'hash-table-p (lambda (x) (guest-hash-table-p client x)))
       (install 'hash-table-count (lambda (ht) (guest-hash-table-count client ht)))
@@ -356,16 +397,6 @@
                                  (setf (guest-gethash client key ht default) val)))
       (install 'remhash (lambda (key ht) (guest-remhash client key ht)))
       (install 'clrhash (lambda (ht) (guest-clrhash client ht)))
-      (install 'copy-tree
-               (lambda (tree)
-                 (labels ((copy (x)
-                            (if (language:cons-value-p client x)
-                                (with-guest-roots client ((node x) (c nil))
-                                  (setf c (copy (language:car-value client node)))
-                                  (let ((d (copy (language:cdr-value client node))))
-                                    (language:cons-value client c d)))
-                                x)))
-                   (copy tree))))
       (install 'recv-inbox (lambda () (aref (guest-inbox client) 0))))))
 
 (defclass guest-family (genimmix)

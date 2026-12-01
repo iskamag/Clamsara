@@ -8,20 +8,25 @@
 
 #+sb-thread
 (defun run-parallel (nthreads worker-fn)
-  "Launch NTHREADS real OS threads synchronized at a start gate and join all results."
-  (let* ((gate (sb-thread:make-mutex :name "mt-start-gate"))
-         (ready 0)
-         (go-flag nil)
+  "Launch NTHREADS real OS threads synchronized at an atomic start gate and join all results."
+  (let* ((sync (make-array 2 :element-type '(unsigned-byte 64) :initial-element 0))
          (errors nil)
          (err-lock (sb-thread:make-mutex :name "mt-err-lock"))
          (results (make-array nthreads :initial-element nil))
          (threads nil))
+    (declare (type (simple-array (unsigned-byte 64) (2)) sync))
     (dotimes (tid nthreads)
       (let ((id tid))
         (push (sb-thread:make-thread
                (lambda ()
-                 (sb-thread:with-mutex (gate) (incf ready))
-                 (loop until go-flag do (sb-thread:thread-yield))
+                 (loop
+                   (let* ((old (aref sync 0))
+                          (prev (sb-ext:cas (aref sync 0) old (1+ old))))
+                     (when (= prev old) (return))))
+                 (loop
+                   (sb-thread:barrier (:memory))
+                   (when (= 1 (aref sync 1)) (return))
+                   (sb-thread:thread-yield))
                  (handler-case
                      (setf (svref results id) (funcall worker-fn id))
                    (error (e)
@@ -29,8 +34,11 @@
                        (push (cons id (princ-to-string e)) errors)))))
                :name (format nil "clamsara-mt-~D" id))
               threads)))
-    (loop until (= ready nthreads) do (sb-thread:thread-yield))
-    (setf go-flag t)
+    (loop
+      (sb-thread:barrier (:memory))
+      (when (= (aref sync 0) nthreads) (return))
+      (sb-thread:thread-yield))
+    (sb-ext:cas (aref sync 1) 0 1)
     (sb-thread:barrier (:memory))
     (dolist (th threads) (sb-thread:join-thread th))
     (when errors
@@ -114,23 +122,42 @@
 
 #+sb-thread
 (defun test-mt-barrier-cas-and-healing-storm ()
-  "8 OS threads racing BARRIER-CAS-REFERENCE + HEALING-READ-BARRIER on shared raw slots."
+  "8 OS threads racing BARRIER-CAS-REFERENCE + HEALING-READ-BARRIER + real VA-CARD-BARRIER & SATB."
   (let* ((nthreads 8)
          (iters 5000)
          (domain (make-scoped-protection-domain))
-         (mem (make-flat-memory-space 4096 :base 0))
-         (model (make-raw-word-model domain mem 0 4096))
+         (heap-bytes 4096)
+         (card-bytes 64)
+         (mem (make-flat-memory-space (+ heap-bytes card-bytes) :base 0))
+         (model (make-raw-word-model domain mem 0 heap-bytes))
+         (alloc (make-bump-allocator model 0 heap-bytes))
+         (card-barrier (make-va-card-barrier mem heap-bytes alloc :card-size 64))
          (read-barrier (make-instance 'healing-read-barrier :space mem))
          (counter-addr 64)
          (heal-src (format-raw-object model 128 1 1 32))
          (heal-dst (format-raw-object model 192 1 1 32))
-         (heal-slot 256))
+         (other-obj (format-raw-object model 320 1 1 32))
+         (heal-slot 256)
+         (fail-cas-slot 384))
+    (bind-write-barrier model card-barrier)
+    (clear-dirty-objects card-barrier)
     (setf (mem-u64 mem counter-addr) (encode-raw-fixnum 0)
           (mem-u64 mem (+ 192 16)) #x9ea1ed01
-          (mem-u64 mem heal-slot) heal-src)
+          (mem-u64 mem heal-slot) heal-src
+          (mem-u64 mem fail-cas-slot) heal-src)
     (try-install-forwarding model heal-src 192)
+    ;; Verify failed BARRIER-CAS-REFERENCE heals forwarded observed pointer & NEVER triggers SATB/card!
+    (let ((satb (make-satb-buffer 16)))
+      (multiple-value-bind (observed won)
+          (barrier-cas-reference card-barrier model fail-cas-slot other-obj other-obj
+                                 :order :acq-rel :satb-buffer satb :read-barrier read-barrier)
+        (check (not won))
+        (check (= observed heal-dst))
+        (check (= (mem-u64 mem fail-cas-slot) heal-dst))
+        (check (zerop (satb-buffer-count satb)))
+        (check (zerop (mem-u8 mem (+ heap-bytes (ash fail-cas-slot -6)))))))
     ;; 8 threads concurrently increment the tagged fixnum counter via barrier-cas-reference
-    ;; AND race to heal heal-slot via healing-read-barrier!
+    ;; WITH a live VA-CARD-BARRIER AND race to heal heal-slot via healing-read-barrier!
     (let ((results (run-parallel
                     nthreads
                     (lambda (tid)
@@ -142,19 +169,54 @@
                             (let* ((cur (mem-atomic-load-u64 mem counter-addr :acquire))
                                    (next (encode-raw-fixnum (1+ (decode-raw-fixnum cur)))))
                               (multiple-value-bind (old won)
-                                  (barrier-cas-reference nil model counter-addr cur next
+                                  (barrier-cas-reference card-barrier model counter-addr cur next
                                                          :order :acq-rel :read-barrier read-barrier)
                                 (declare (ignore old))
                                 (when won
                                   (incf wins)
                                   (return)))))))))))
-      ;; Exact linearizable counter total: 8 * 5000 = 40,000!
+      ;; Exact linearizable counter total: 8 * 5000 = 40,000, and card dirtied!
       (check (= (decode-raw-fixnum (mem-u64 mem counter-addr)) (* nthreads iters)))
+      (check (= 1 (mem-u8 mem (+ heap-bytes (ash counter-addr -6)))))
       ;; Slot healed to canonical destination!
       (check (= (mem-u64 mem heal-slot) heal-dst))
       (dotimes (tid nthreads)
         (check (= (car (svref results tid)) iters))
         (check (= (cdr (svref results tid)) heal-dst))))))
+
+#+sb-thread
+(defun test-mt-subword-no-tearing-and-sim-atomics ()
+  "8 OS threads writing adjacent bytes in shared 64-bit words (C2.1) + simulated-memory-space
+hardware CAS/fetch-add on high-half VA #xFFFF800000000000 (C2.2)."
+  (let* ((nthreads 8)
+         (nwords 512)
+         (mem (make-flat-memory-space (* nwords 8) :base 0)))
+    ;; Thread tid owns byte lane `tid` (0..7) in EVERY 64-bit word! Zero tearing allowed!
+    (run-parallel
+     nthreads
+     (lambda (tid)
+       (dotimes (pass 4)
+         (dotimes (w nwords)
+           (setf (mem-u8 mem (+ (* w 8) tid)) (logand (+ (* 17 tid) w pass 1) #xff))))))
+    (dotimes (w nwords)
+      (dotimes (tid nthreads)
+        (check (= (mem-u8 mem (+ (* w 8) tid)) (logand (+ (* 17 tid) w 3 1) #xff))))))
+  ;; High-half simulated-memory-space hardware atomics (fetch-add + adjacent-byte writes)!
+  (let* ((nthreads 8)
+         (iters 2000)
+         (va #xffff800000000000)
+         (sim (make-simulated-memory-space :page-size 4096)))
+    (reserve-va-range sim va 4096)
+    (commit-pages sim va 4096 :protection :rw)
+    (run-parallel
+     nthreads
+     (lambda (tid)
+       (dotimes (k iters)
+         (mem-fetch-add-u64 sim va 1 :acq-rel))
+       (setf (mem-u8 sim (+ va 64 tid)) (+ #xa0 tid))))
+    (check (= (mem-atomic-load-u64 sim va :acquire) (* nthreads iters)))
+    (dotimes (tid nthreads)
+      (check (= (mem-u8 sim (+ va 64 tid)) (+ #xa0 tid))))))
 
 #+sb-thread
 (defun test-mt-parallel-work-packet-trace ()
@@ -257,8 +319,8 @@ pauses while Actors 1..3 concurrently allocate and mutate private chains in thei
          (iso (make-iso-g1-collector rspace barrier :max-eden-regions 2))
          (actors (make-array nthreads))
          (root-objs (make-array nthreads))
-         ;; Global lock ONLY around region-space free-list / stop-table admission;
-         ;; per-actor bump allocation, formatting, and mutation run concurrently!
+         ;; Mutex serializes shared region-space reservation & stop-table updates;
+         ;; object formatting, payload mutation, and private chaining run concurrently across OS threads!
          (region-lock (sb-thread:make-mutex :name "iso-region-lock")))
     (declare (ignore _))
     (dotimes (i nthreads)
@@ -310,6 +372,7 @@ pauses while Actors 1..3 concurrently allocate and mutate private chains in thei
       (test-mt-forwarding-cas-storm)
       (test-mt-raw-bit-marks-claim-storm)
       (test-mt-barrier-cas-and-healing-storm)
+      (test-mt-subword-no-tearing-and-sim-atomics)
       (test-mt-parallel-work-packet-trace)
       (test-mt-concurrent-iso-actors))
     (report "Clamsara live multi-threaded SBCL hardware-atomic stress suite")))

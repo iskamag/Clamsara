@@ -73,14 +73,54 @@
          (shift (ash (logand off 7) 3)))
     (ldb (byte 8 shift) word)))
 
+(defun words-fence (order)
+  "Emit a hardware memory barrier matching C11 ORDER semantics on SBCL.
+Uses full :MEMORY barrier for :ACQUIRE, :RELEASE, :ACQ-REL, and :SEQ-CST so
+LoadStore/LoadLoad/StoreStore ordering holds across x86-64, ARM64, and RISC-V."
+  #+sbcl
+  (unless (eq order :relaxed)
+    (sb-thread:barrier (:memory)))
+  #-sbcl
+  (declare (ignore order))
+  (values))
+
+(defun words-store-u8 (words idx shift value)
+  (declare (type (simple-array (unsigned-byte 64) (*)) words)
+           (type fixnum idx shift) (type (unsigned-byte 8) value))
+  #+sbcl
+  (loop
+    (let* ((old (aref words idx))
+           (new (dpb value (byte 8 shift) old))
+           (prev (sb-ext:cas (aref words idx) old new)))
+      (when (= prev old)
+        (return value))))
+  #-sbcl
+  (progn
+    (setf (aref words idx) (dpb value (byte 8 shift) (aref words idx)))
+    value))
+
+(defun words-store-u32 (words idx shift value)
+  (declare (type (simple-array (unsigned-byte 64) (*)) words)
+           (type fixnum idx shift) (type (unsigned-byte 32) value))
+  #+sbcl
+  (loop
+    (let* ((old (aref words idx))
+           (new (dpb value (byte 32 shift) old))
+           (prev (sb-ext:cas (aref words idx) old new)))
+      (when (= prev old)
+        (return value))))
+  #-sbcl
+  (progn
+    (setf (aref words idx) (dpb value (byte 32 shift) (aref words idx)))
+    value))
+
 (defmethod (setf mem-u8) (value (space flat-memory-space) address)
   (check-type value u8)
   (let* ((off (flat-offset space address 1 :write))
          (words (flat-space-words space))
          (idx (ash off -3))
          (shift (ash (logand off 7) 3)))
-    (setf (aref words idx) (dpb value (byte 8 shift) (aref words idx)))
-    value))
+    (words-store-u8 words idx shift value)))
 
 (defmethod mem-u32 ((space flat-memory-space) address)
   (check-alignment space address 4 :read)
@@ -96,8 +136,7 @@
          (words (flat-space-words space))
          (idx (ash off -3))
          (shift (if (zerop (logand off 4)) 0 32)))
-    (setf (aref words idx) (dpb value (byte 32 shift) (aref words idx)))
-    value))
+    (words-store-u32 words idx shift value)))
 
 (defmethod mem-u64 ((space flat-memory-space) address)
   (check-alignment space address 8 :read)
@@ -155,22 +194,17 @@
 (defmethod mem-atomic-load-u64 ((space flat-memory-space) address order)
   (check-memory-order space order)
   (let ((val (mem-u64 space address)))
-    #+sbcl
-    (case order
-      ((:acquire :acq-rel) (sb-thread:barrier (:read)))
-      (:seq-cst (sb-thread:barrier (:memory))))
+    (unless (eq order :relaxed)
+      (words-fence order))
     val))
 
 (defmethod mem-atomic-store-u64 ((space flat-memory-space) address value order)
   (check-memory-order space order)
-  #+sbcl
-  (case order
-    ((:release :acq-rel) (sb-thread:barrier (:write)))
-    (:seq-cst (sb-thread:barrier (:memory))))
+  (unless (eq order :relaxed)
+    (words-fence order))
   (prog1 (setf (mem-u64 space address) value)
-    #+sbcl
     (when (eq order :seq-cst)
-      (sb-thread:barrier (:memory)))))
+      (words-fence :seq-cst))))
 
 (defmethod mem-cas-u64 ((space flat-memory-space) address expected new order)
   (check-memory-order space order)
@@ -274,12 +308,7 @@
 
 (defmethod mem-fence ((space flat-memory-space) order)
   (check-memory-order space order)
-  #+sbcl
-  (case order
-    (:acquire (sb-thread:barrier (:read)))
-    (:release (sb-thread:barrier (:write)))
-    ((:acq-rel :seq-cst) (sb-thread:barrier (:memory))))
-  (values))
+  (words-fence order))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 2. SIMULATED-MEMORY-SPACE (sparse 57-bit page table + all 6 capabilities)
@@ -668,8 +697,7 @@ UNMAPPED-PAGE-FAULT or PROTECTION-FAULT with a RETRY-ACCESS restart."
          (words (sim-frame-words (sim-pte-frame pte)))
          (idx (ash off -3))
          (shift (ash (logand off 7) 3)))
-    (setf (aref words idx) (dpb value (byte 8 shift) (aref words idx)))
-    value))
+    (words-store-u8 words idx shift value)))
 
 (defmethod mem-u32 ((space simulated-memory-space) address)
   (check-alignment space address 4 :read)
@@ -687,8 +715,7 @@ UNMAPPED-PAGE-FAULT or PROTECTION-FAULT with a RETRY-ACCESS restart."
          (words (sim-frame-words (sim-pte-frame pte)))
          (idx (ash off -3))
          (shift (if (zerop (logand off 4)) 0 32)))
-    (setf (aref words idx) (dpb value (byte 32 shift) (aref words idx)))
-    value))
+    (words-store-u32 words idx shift value)))
 
 (defmethod mem-u64 ((space simulated-memory-space) address)
   (check-alignment space address 8 :read)
@@ -743,11 +770,18 @@ UNMAPPED-PAGE-FAULT or PROTECTION-FAULT with a RETRY-ACCESS restart."
 
 (defmethod mem-atomic-load-u64 ((space simulated-memory-space) address order)
   (check-memory-order space order)
-  (mem-u64 space address))
+  (let ((val (mem-u64 space address)))
+    (unless (eq order :relaxed)
+      (words-fence order))
+    val))
 
 (defmethod mem-atomic-store-u64 ((space simulated-memory-space) address value order)
   (check-memory-order space order)
-  (setf (mem-u64 space address) value))
+  (unless (eq order :relaxed)
+    (words-fence order))
+  (prog1 (setf (mem-u64 space address) value)
+    (when (eq order :seq-cst)
+      (words-fence :seq-cst))))
 
 (defmethod mem-cas-u64 ((space simulated-memory-space) address expected new order)
   (check-memory-order space order)
@@ -756,11 +790,16 @@ UNMAPPED-PAGE-FAULT or PROTECTION-FAULT with a RETRY-ACCESS restart."
   (check-alignment space address 8 :write)
   (let* ((pte (sim-resolve-page space address :write))
          (words (sim-frame-words (sim-pte-frame pte)))
-         (idx (ash (logand address (slot-value space 'page-mask)) -3))
-         (old (aref words idx)))
-    (if (= old expected)
-        (progn (setf (aref words idx) new) (values old t))
-        (values old nil))))
+         (idx (ash (logand address (slot-value space 'page-mask)) -3)))
+    (declare (type (simple-array (unsigned-byte 64) (*)) words) (type fixnum idx))
+    #+sbcl
+    (let ((prev (sb-ext:cas (aref words idx) expected new)))
+      (values prev (= prev expected)))
+    #-sbcl
+    (let ((old (aref words idx)))
+      (if (= old expected)
+          (progn (setf (aref words idx) new) (values old t))
+          (values old nil)))))
 
 (defmethod mem-fetch-add-u64 ((space simulated-memory-space) address delta order)
   (check-memory-order space order)
@@ -768,10 +807,19 @@ UNMAPPED-PAGE-FAULT or PROTECTION-FAULT with a RETRY-ACCESS restart."
   (check-alignment space address 8 :write)
   (let* ((pte (sim-resolve-page space address :write))
          (words (sim-frame-words (sim-pte-frame pte)))
-         (idx (ash (logand address (slot-value space 'page-mask)) -3))
-         (old (aref words idx)))
-    (setf (aref words idx) (logand (+ old delta) +u64-mask+))
-    old))
+         (idx (ash (logand address (slot-value space 'page-mask)) -3)))
+    (declare (type (simple-array (unsigned-byte 64) (*)) words) (type fixnum idx))
+    #+sbcl
+    (loop
+      (let* ((old (aref words idx))
+             (new (logand (+ old delta) +u64-mask+))
+             (prev (sb-ext:cas (aref words idx) old new)))
+        (when (= prev old)
+          (return old))))
+    #-sbcl
+    (let ((old (aref words idx)))
+      (setf (aref words idx) (logand (+ old delta) +u64-mask+))
+      old)))
 
 (defmethod mem-atomic-or-u8 ((space simulated-memory-space) address mask order)
   (check-memory-order space order)
@@ -780,11 +828,21 @@ UNMAPPED-PAGE-FAULT or PROTECTION-FAULT with a RETRY-ACCESS restart."
          (off (logand address (slot-value space 'page-mask)))
          (words (sim-frame-words (sim-pte-frame pte)))
          (idx (ash off -3))
-         (shift (ash (logand off 7) 3))
-         (word (aref words idx))
-         (old (ldb (byte 8 shift) word)))
-    (setf (aref words idx) (dpb (logior old mask) (byte 8 shift) word))
-    old))
+         (shift (ash (logand off 7) 3)))
+    (declare (type (simple-array (unsigned-byte 64) (*)) words) (type fixnum idx shift))
+    #+sbcl
+    (loop
+      (let* ((word (aref words idx))
+             (old (ldb (byte 8 shift) word))
+             (new-word (dpb (logior old mask) (byte 8 shift) word))
+             (prev (sb-ext:cas (aref words idx) word new-word)))
+        (when (= prev word)
+          (return old))))
+    #-sbcl
+    (let* ((word (aref words idx))
+           (old (ldb (byte 8 shift) word)))
+      (setf (aref words idx) (dpb (logior old mask) (byte 8 shift) word))
+      old)))
 
 (defmethod mem-atomic-or-u64 ((space simulated-memory-space) address mask order)
   (check-memory-order space order)
@@ -792,10 +850,19 @@ UNMAPPED-PAGE-FAULT or PROTECTION-FAULT with a RETRY-ACCESS restart."
   (check-alignment space address 8 :write)
   (let* ((pte (sim-resolve-page space address :write))
          (words (sim-frame-words (sim-pte-frame pte)))
-         (idx (ash (logand address (slot-value space 'page-mask)) -3))
-         (old (aref words idx)))
-    (setf (aref words idx) (logior old mask))
-    old))
+         (idx (ash (logand address (slot-value space 'page-mask)) -3)))
+    (declare (type (simple-array (unsigned-byte 64) (*)) words) (type fixnum idx))
+    #+sbcl
+    (loop
+      (let* ((old (aref words idx))
+             (new (logior old mask))
+             (prev (sb-ext:cas (aref words idx) old new)))
+        (when (= prev old)
+          (return old))))
+    #-sbcl
+    (let ((old (aref words idx)))
+      (setf (aref words idx) (logior old mask))
+      old)))
 
 (defmethod mem-atomic-and-u64 ((space simulated-memory-space) address mask order)
   (check-memory-order space order)
@@ -803,11 +870,20 @@ UNMAPPED-PAGE-FAULT or PROTECTION-FAULT with a RETRY-ACCESS restart."
   (check-alignment space address 8 :write)
   (let* ((pte (sim-resolve-page space address :write))
          (words (sim-frame-words (sim-pte-frame pte)))
-         (idx (ash (logand address (slot-value space 'page-mask)) -3))
-         (old (aref words idx)))
-    (setf (aref words idx) (logand old mask))
-    old))
+         (idx (ash (logand address (slot-value space 'page-mask)) -3)))
+    (declare (type (simple-array (unsigned-byte 64) (*)) words) (type fixnum idx))
+    #+sbcl
+    (loop
+      (let* ((old (aref words idx))
+             (new (logand old mask))
+             (prev (sb-ext:cas (aref words idx) old new)))
+        (when (= prev old)
+          (return old))))
+    #-sbcl
+    (let ((old (aref words idx)))
+      (setf (aref words idx) (logand old mask))
+      old)))
 
 (defmethod mem-fence ((space simulated-memory-space) order)
   (check-memory-order space order)
-  (values))
+  (words-fence order))

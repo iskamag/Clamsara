@@ -194,14 +194,14 @@
                      (check (zerop (iso:iso-verify-strong-dlg (adapter:runtime-family client)))))
                    (when (eq collector :claimore)
                      (check (zerop (clamsara.claimore:claimore-verify-invariants
-                                    (adapter:runtime-family client)))))))
+                                    (adapter:runtime-family client) :check-exact-rc t))))))
             (delete-package *package*)))))))
 
 (defun test-maclina-adversarial-regressions ()
   "Regression tests for Maclina hash-table GC-move safety (C6), uninterned symbol isolation (C7),
 and Iso+G1 foreign-send rejection (M1) + post-Full-GC privacy preservation (H1)."
   ;; 1. C6: Guest hash-table EQUAL lookup on cons keys AND record identity keys across moving GC!
-  (dolist (collector '(:genimmix :g1 :iso-g1))
+  (dolist (collector '(:genimmix :g1 :iso-g1 :claimore))
     (let ((client (guest:make-guest-runtime :collector collector :region-size 16384 :region-count 24)))
       (adapter:evaluate client '(defun churn-ht () (dotimes (i 2500) (cons i (cons i nil)))))
       (adapter:evaluate client '(defvar *ht* (make-hash-table)))

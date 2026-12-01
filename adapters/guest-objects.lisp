@@ -73,11 +73,16 @@
   (loop for root across (package-roots client) do (vm:visit-root visitor root 0)))
 
 (defun hosted-idle-p (client)
-  "True when the client's protection domain is idle (no active global stop)."
-  (let ((domain (collector-domain (adapter:runtime-family client))))
-    (if (typep domain 'hosted-domain)
-        (eq (hosted-state domain) :idle)
-        (null (domain-owner domain)))))
+  "True when the client's collector is not failed and its protection domain has no active stop."
+  (let* ((family (adapter:runtime-family client))
+         (domain (collector-domain family)))
+    (and (not (eq (collector-phase family) :failed))
+         (cond
+           ((typep domain 'hosted-domain) (eq (hosted-state domain) :idle))
+           ((typep domain 'scoped-protection-domain)
+            (and (null (domain-owner domain))
+                 (zerop (domain-active-stop-count domain))))
+           (t (null (domain-owner domain)))))))
 
 (defmacro with-guest-roots (client bindings &body body)
   "Zero-host-consing GC root frame on CLIENT's preallocated shadow root stack.
@@ -190,7 +195,7 @@ to its live root-stack slot so moving GCs update it transparently with 0 B host 
        (let ((target-nursery (if shared nil nursery)))
          (when (and target-nursery (<= bytes (claimore-space-large-threshold (claimore-space-of family))))
            (claimore-collect-nursery family target-nursery (guest-actor-root-source client) :mode :auto)
-           (multiple-value-bind (addr ok) (claimore-reserve family target-nursery bytes :allow-grow t)
+           (multiple-value-bind (addr ok) (claimore-reserve family target-nursery bytes)
              (when ok (return-from runtime-refill-collect (values addr t)))))
          (dolist (major '(nil t))
            (acquire-protection domain family)
@@ -549,13 +554,16 @@ index-based for symbols, and address-based (with GC rehash epoch tracking) for i
 (defun guest-hash-table-count (client ht) (raw client (check-kind client ht gm:+hash-table+) 16))
 
 (defun guest-rehash (client ht &key (grow t))
-  "Rehash HT on the guest heap with 0 B host consing (shadow root stack)."
+  "Rehash HT on the guest heap with 0 B host consing (shadow root stack).
+Captures START-EPOCH before hashing keys so any moving GC during rehash triggers retry!"
   (let* ((old-buckets (field client ht 32))
          (old-cap (vector-length client old-buckets))
          (new-cap (if grow (* old-cap 2) old-cap)))
     (with-guest-roots client ((h ht) (ob old-buckets) (nb nil) (chain nil) (entry nil))
-      (let ((any-addr nil))
+      (let ((any-addr nil)
+            (start-epoch (current-copy-epoch client)))
         (setf nb (make-vector client new-cap nil))
+        (setf start-epoch (current-copy-epoch client))
         (dotimes (i old-cap)
           (setf chain (vector-ref client ob i))
           (loop while chain do
@@ -571,7 +579,7 @@ index-based for symbols, and address-based (with GC rehash epoch tracking) for i
                          (new-node (language:cons-value client entry head)))
                     (setf (vector-ref client nb idx) new-node)))))))
         (setf (field client h 32) nb
-              (raw client h 24) (if any-addr (current-copy-epoch client) 0))
+              (raw client h 24) (if any-addr start-epoch 0))
         h))))
 
 (defun guest-ht-needs-rehash-p (client ht)

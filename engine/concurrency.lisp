@@ -186,8 +186,10 @@ entries if VISITOR signals an error."
 (defgeneric barrier-cas-reference (barrier model location expected new
                                    &key order satb-buffer satb-flush read-barrier)
   (:documentation "Atomic CAS on raw 64-bit reference LOCATION honoring barrier semantics.
-Returns (VALUES old-word won-p). Failed CAS NEVER triggers write/SATB barriers; when
-READ-BARRIER is supplied, a failed CAS still heals a forwarded observed value."))
+Returns (VALUES old-word won-p). Pre-store admission/Strong-DLG publication runs before CAS so
+illegal stores reject untouched and Strong DLG publishes NEW before visibility; failed CAS
+NEVER triggers post-store barriers or SATB logging, and heals forwarded observed values when
+READ-BARRIER is supplied."))
 
 (defmethod barrier-cas-reference (barrier (model object-model) location expected new
                                   &key (order :acq-rel) satb-buffer satb-flush read-barrier)

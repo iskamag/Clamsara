@@ -52,8 +52,29 @@
   ((space :type memory-space :initarg :space :reader raw-model-space)
    (base :type (unsigned-byte 64) :initarg :base :reader raw-model-base)
    (limit :type (integer 1 #x10000000000000000) :initarg :limit :reader raw-model-limit)
-   (copies :type (integer 0 *) :initform 0 :reader raw-model-copies)
-   (scans :type (integer 0 *) :initform 0 :reader raw-model-scans)))
+   ;; Atomic 64-bit stats: index 0 = copies, index 1 = scans (thread-safe under parallel GC!).
+   (stats :type (simple-array (unsigned-byte 64) (2))
+          :initform (make-array 2 :element-type '(unsigned-byte 64) :initial-element 0))))
+
+(defun raw-model-copies (model)
+  (aref (slot-value model 'stats) 0))
+
+(defun raw-model-scans (model)
+  (aref (slot-value model 'stats) 1))
+
+(defun raw-stat-incf (model idx)
+  (declare (type fixnum idx))
+  (let ((stats (slot-value model 'stats)))
+    (declare (type (simple-array (unsigned-byte 64) (2)) stats))
+    #+sbcl
+    (loop
+      (let* ((old (aref stats idx))
+             (new (logand (1+ old) #xffffffffffffffff))
+             (prev (sb-ext:cas (aref stats idx) old new)))
+        (when (= prev old)
+          (return new))))
+    #-sbcl
+    (incf (aref stats idx))))
 
 (defun make-raw-word-model (domain space base limit)
   (unless (and (typep space 'memory-space)
@@ -92,14 +113,14 @@
 
 (defmethod object-span ((model raw-word-model) reference)
   (declare (type (unsigned-byte 64) reference))
-  (let ((header (mem-u64 (raw-model-space model) (logand reference +raw-addr-mask+))))
+  (let ((header (read-raw-header (raw-model-space model) (logand reference +raw-addr-mask+))))
     (unless (zerop (logand header 7))
       (error "Cannot read object-span of forwarded or free raw header"))
     (ldb (byte 32 0) header)))
 
 (defun raw-ref-count (model reference)
   (declare (type (unsigned-byte 64) reference))
-  (let ((header (mem-u64 (raw-model-space model) (logand reference +raw-addr-mask+))))
+  (let ((header (read-raw-header (raw-model-space model) (logand reference +raw-addr-mask+))))
     (unless (zerop (logand header 7))
       (error "Cannot read ref-count of forwarded or free raw header"))
     (ldb (byte 32 32) header)))
@@ -168,7 +189,7 @@ REFERENCE, returns the winning destination and NIL."
       (setf (mem-u64 space destination) header)
       (when (> span 8)
         (mem-copy space (+ destination 8) (+ source 8) (- span 8)))))
-  (incf (slot-value model 'copies)))
+  (raw-stat-incf model 0))
 
 (defmethod initialize-free-cell ((model raw-word-model) address next)
   (let ((space (raw-model-space model)))
@@ -209,7 +230,7 @@ REFERENCE, returns the winning destination and NIL."
 
 (defmethod map-object-references ((model raw-word-model) reference visitor)
   (declare (type (unsigned-byte 64) reference))
-  (incf (slot-value model 'scans))
+  (raw-stat-incf model 1)
   (let* ((address (logand reference +raw-addr-mask+))
          (count (raw-ref-count model reference)))
     (dotimes (i count)

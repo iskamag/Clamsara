@@ -119,13 +119,17 @@
   (unless (eq (genimmix-mode family) :minor-mark)
     (rescan-marked-region family (genimmix-mature family) (genimmix-mature-marks family))))
 
-(defun finish-genimmix (family)
+(defmethod abort-collection ((family genimmix))
+  ;; Clear marks left by an aborted major :MARK pass so promoting minors
+  ;; can keep relying on clean MATURE-MARKS between collections.
+  (when (eq (genimmix-mode family) :mark)
+    (clear-marks (genimmix-mature-marks family)))
+  (reset-marking-work family))
+
+(defmethod finish-collection ((family genimmix))
   ;; Every nursery survivor is now mature; no old-to-young edge remains.
   (reset-bump (genimmix-nursery family) family)
   (clear-dirty-objects (genimmix-barrier family)))
-
-(defmethod finish-collection ((family genimmix))
-  (finish-genimmix family))
 
 (defmethod collect-body ((family genimmix) roots)
   ;; Read-only young closure uses old dirty objects as incoming roots. Exact

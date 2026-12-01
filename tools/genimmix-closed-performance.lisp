@@ -30,6 +30,9 @@
     (clamsara:genimmix clamsara::nursery clamsara::mature clamsara::barrier
                        clamsara::mature-marks clamsara::nursery-marks)
     (clamsara:bounded-marking clamsara::work)
+    (clamsara:region-pending-storage clamsara::model clamsara::gray)
+    (clamsara::index-set clamsara::root clamsara::leaf)
+    (clamsara::index-set-level clamsara::parent clamsara::child)
     (clamsara:allocator clamsara::model clamsara::requests)
     (clamsara:object-model clamsara::domain)
     (clamsara:write-barrier clamsara::allocator)

@@ -15,7 +15,7 @@
 (defstruct (guest-reference (:constructor %reference (memory offset))
                            (:conc-name reference-))
   (memory nil :read-only t) (offset 0 :type fixnum :read-only t))
-(defclass guest-memory (remembering-model object-model)
+(defclass guest-memory (remembering-model)
   ((words :initarg :words :reader words)
    (references :accessor references)
    (copies :initform 0 :reader copy-count)))

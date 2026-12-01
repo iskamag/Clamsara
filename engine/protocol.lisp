@@ -400,9 +400,6 @@ change."))
 (defmethod store-reference ((roots vector-roots) location value)
   (setf (aref (root-values roots) location) value))
 
-(defun power-of-two-p (n)
-  (and (integerp n) (plusp n) (zerop (logand n (1- n)))))
-
 (defun validate-extent (model base limit)
   (let ((quantum (allocation-quantum model)))
     (unless (and (power-of-two-p quantum)

@@ -12,7 +12,7 @@
 ;;; Their host storage is additional to the reported managed arena capacity.
 (defstruct (pair-reference (:constructor %pair-reference (memory address)))
   (memory nil :read-only t) (address 0 :type fixnum :read-only t))
-(defclass lisp-memory (remembering-model object-model)
+(defclass lisp-memory (remembering-model)
   ((words :initarg :words :reader memory-words)
    (references :initarg :references :reader memory-references)
    (copies :initform 0 :reader copy-count)))

@@ -15,7 +15,7 @@
                                    (clamsara.shared-entry::verify-case (clamsara:mark-sweep clamsara:vector-roots)))))
        (roles (append *roles* '((clamsara:mark-sweep clamsara::allocator clamsara::marks clamsara::pending)
                                (clamsara:sticky-mark-sweep clamsara::cards)
-                               (clamsara:pool-pending clamsara::allocator clamsara::gray)
+                               (clamsara:region-pending-storage clamsara::gray)
                                (clamsara:object-cards clamsara::active clamsara::incoming)
                                (clamsara::index-set clamsara::root clamsara::leaf)
                                (clamsara::index-set-level clamsara::parent clamsara::child)))))

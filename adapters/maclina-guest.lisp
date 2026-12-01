@@ -8,14 +8,13 @@
       (setf (gethash code (program-ids client))
             (vector-push-extend (vector kind code) (programs client)))))
 (defun function-record (client id module environment &optional name)
-  (call-with-roots client (vector module environment name)
-    (lambda (roots)
-      (let ((function (allocate client gm:+function+ 48)))
-        (setf (raw client function 16) id
-              (field client function 24) (aref roots 0)
-              (field client function 32) (aref roots 1)
-              (field client function 40) (aref roots 2))
-        function))))
+  (with-guest-roots client ((mod module) (env environment) (nm name))
+    (let ((function (allocate client gm:+function+ 48)))
+      (setf (raw client function 16) id
+            (field client function 24) mod
+            (field client function 32) env
+            (field client function 40) nm)
+      function)))
 (defun function-program (client function)
   (aref (programs client) (raw client (check-kind client function gm:+function+) 16)))
 
@@ -134,10 +133,9 @@
   (loop for value in values for i from 0
         do (setf (vector-ref client (field client closure 32) i) value)))
 (defmethod vm:make-lexical-cell ((client guest-runtime) value)
-  (call-with-roots client (vector value)
-    (lambda (roots)
-      (let ((cell (allocate client gm:+cell+ 32)))
-        (setf (field client cell 16) (aref roots 0)) cell))))
+  (with-guest-roots client ((val value))
+    (let ((cell (allocate client gm:+cell+ 32)))
+      (setf (field client cell 16) val) cell)))
 (defmethod vm:lexical-cell-value ((client guest-runtime) cell) (field client cell 16))
 (defmethod (setf vm:lexical-cell-value) (value (client guest-runtime) cell)
   (setf (field client cell 16) value))
@@ -185,18 +183,41 @@
 (defun adapt-primitive (client name function)
   (cond
     ((member name '(+ - * / 1+ 1- = /= < > <= >= zerop plusp minusp oddp evenp
-                   mod rem floor ceiling truncate round abs min max expt sqrt))
-     (lambda (&rest arguments)
-       (declare (dynamic-extent arguments))
-       ;; Immediate integer arithmetic is a machine primitive. Boxed arithmetic
-       ;; is deliberately rejected until it has a managed implementation.
-       (unless (every (lambda (x) (and (typep x 'fixnum) (typep x '(signed-byte 61)))) arguments)
-         (error "Boxed numeric arithmetic is not yet implemented"))
-       ;; CALL-FUNCTION checks all returned values, including boxed overflow.
-       (apply function arguments)))
+                   mod rem floor ceiling truncate round abs min max expt sqrt
+                   ash logand logior logxor lognot))
+     (let ((predicate-p (member name '(= /= < > <= >= zerop plusp minusp oddp evenp))))
+       (lambda (&rest arguments)
+         (declare (dynamic-extent arguments))
+         ;; Fast path: immediate 61-bit fixnums stay 100% unboxed with 0 B host consing!
+         (if (every #'guest-fixnum-p arguments)
+             (if predicate-p
+                 (apply function arguments)
+                 (multiple-value-bind (r1 r2) (apply function arguments)
+                   (if (member name '(floor ceiling truncate round))
+                       (with-guest-roots client ((g1 (host->guest-number client r1)))
+                         (let ((g2 (host->guest-number client r2)))
+                           (values g1 g2)))
+                       (host->guest-number client r1))))
+             ;; Managed guest numeric tower path: decode managed boxes, compute, re-box into guest heap!
+             (let ((decoded (mapcar (lambda (x) (guest-number->host client x)) arguments)))
+               (if predicate-p
+                   (apply function decoded)
+                   (multiple-value-bind (r1 r2) (apply function decoded)
+                     (if (member name '(floor ceiling truncate round))
+                         (with-guest-roots client ((g1 (host->guest-number client r1)))
+                           (let ((g2 (host->guest-number client r2)))
+                             (values g1 g2)))
+                         (host->guest-number client r1)))))))))
+    ((eq name 'eql)
+     (lambda (a b) (guest-eql client a b)))
     ((eq name 'symbolp)
      (lambda (value) (or (null value) (eq value t) (eql (guest-kind client value) gm:+symbol+))))
-    ((member name '(numberp integerp)) (lambda (value) (typep value 'fixnum)))
+    ((eq name 'numberp) (lambda (value) (guest-number-p client value)))
+    ((eq name 'integerp) (lambda (value) (guest-integer-p client value)))
+    ((eq name 'rationalp) (lambda (value) (guest-rational-p client value)))
+    ((eq name 'floatp) (lambda (value) (guest-float-p client value)))
+    ((eq name 'realp) (lambda (value) (guest-real-p client value)))
+    ((eq name 'complexp) (lambda (value) (guest-complex-p client value)))
     ((eq name 'fdefinition)
      (lambda (value) (clostrum:fdefinition client (language:environment client) (function-name client value))))
     ((equal name '(setf fdefinition))
@@ -282,7 +303,37 @@
                      (dotimes (i length string) (setf (string-ref client string i) initial))))))
       (install 'char (lambda (string index) (string-ref client string index)))
       (install '(setf char) (lambda (value string index) (setf (string-ref client string index) value)))
-      ;; Rich managed runtime library: hash-tables, records, equality, strings, and list ops.
+      ;; Rich managed runtime library: numeric tower, hash-tables, records, equality, strings, and list ops.
+      (install 'eql (lambda (a b) (guest-eql client a b)))
+      (install 'rationalp (lambda (x) (guest-rational-p client x)))
+      (install 'floatp (lambda (x) (guest-float-p client x)))
+      (install 'realp (lambda (x) (guest-real-p client x)))
+      (install 'complexp (lambda (x) (guest-complex-p client x)))
+      (install 'numerator (lambda (x)
+                            (cond ((guest-ratio-p client x) (field client x 16))
+                                  ((guest-integer-p client x) x)
+                                  (t (error "Not a guest rational")))))
+      (install 'denominator (lambda (x)
+                              (cond ((guest-ratio-p client x) (field client x 24))
+                                    ((guest-integer-p client x) 1)
+                                    (t (error "Not a guest rational")))))
+      (install 'realpart (lambda (x)
+                           (cond ((guest-complex-p client x) (field client x 16))
+                                 ((guest-real-p client x) x)
+                                 (t (error "Not a guest number")))))
+      (install 'imagpart (lambda (x)
+                           (cond ((guest-complex-p client x) (field client x 24))
+                                 ((guest-real-p client x) 0)
+                                 (t (error "Not a guest number")))))
+      (install 'complex (lambda (re &optional (im 0))
+                          (host->guest-number client (complex (guest-number->host client re)
+                                                              (guest-number->host client im)))))
+      (install 'float (lambda (n &optional proto)
+                        (host->guest-number client
+                                            (if proto
+                                                (float (guest-number->host client n)
+                                                       (guest-number->host client proto))
+                                                (float (guest-number->host client n))))))
       (install 'char= (lambda (a b) (char= a b)))
       (install 'string= (lambda (a b) (guest-string= client a b)))
       (install 'equal (lambda (a b) (guest-equal client a b)))
@@ -309,11 +360,10 @@
                (lambda (tree)
                  (labels ((copy (x)
                             (if (language:cons-value-p client x)
-                                (call-with-roots client (vector x nil)
-                                  (lambda (r)
-                                    (setf (aref r 1) (copy (language:car-value client (aref r 0))))
-                                    (let ((d (copy (language:cdr-value client (aref r 0)))))
-                                      (language:cons-value client (aref r 1) d))))
+                                (with-guest-roots client ((node x) (c nil))
+                                  (setf c (copy (language:car-value client node)))
+                                  (let ((d (copy (language:cdr-value client node))))
+                                    (language:cons-value client c d)))
                                 x)))
                    (copy tree))))
       (install 'recv-inbox (lambda () (aref (guest-inbox client) 0))))))
@@ -334,12 +384,18 @@
 (defmethod adapter:major-count ((family g1-collector))
   (g1-full-collections family))
 
+(defmethod allocation-refill-actions ((family claimore-collector)) '(:normal :major))
+(defmethod adapter:minor-count ((family claimore-collector))
+  (+ (claimore-mgc-pauses family) (claimore-ovc-pauses family)))
+(defmethod adapter:major-count ((family claimore-collector))
+  (claimore-full-collections family))
+
 (defun make-guest-runtime (&key (collector :genimmix)
                                 (nursery-bytes 32768) (mature-bytes (* 16 32768))
                                 (region-size 32768) (region-count 24)
                                 (client-class 'guest-runtime)
                                 (stack-size 65536))
-  "Construct a Maclina guest runtime backed by :GENIMMIX (default), :G1, or :ISO-G1."
+  "Construct a Maclina guest runtime backed by :GENIMMIX (default), :G1, :ISO-G1, or :CLAIMORE."
   (ecase collector
     (:genimmix
      (let* ((domain (make-hosted-domain :class 'adapter:lisp-domain))
@@ -378,6 +434,20 @@
             (client (adapter:make-client family memory :class client-class
                                          :stack-size stack-size
                                          :initargs (list :actor actor))))
+       (install-arrays-and-symbols client)
+       client))
+    (:claimore
+     (let* ((domain (adapter:make-scoped-lisp-domain))
+            (end (* region-size region-count))
+            (memory (change-class (gm:make-guest-memory domain end) 'guest-memory))
+            (cspace (make-claimore-space memory 0 end :block-size region-size :grain 16 :blocks-per-mb 8))
+            (barrier (make-claimore-barrier cspace))
+            (family (progn (bind-write-barrier memory barrier)
+                           (make-claimore-collector cspace barrier)))
+            (nursery (claimore-register-nursery family (make-claimore-nursery :main :max-nursery-blocks 4)))
+            (client (adapter:make-client family memory :class client-class
+                                         :stack-size stack-size
+                                         :initargs (list :nursery nursery))))
        (install-arrays-and-symbols client)
        client))))
 

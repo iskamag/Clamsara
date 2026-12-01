@@ -476,9 +476,22 @@ sustain liveness. Writes surviving live bitset into OUT-WORDS and returns (VALUE
   (eq (allocator-model (claimore-barrier-space barrier)) model))
 (defmethod barrier-needs-old-value-p ((barrier claimore-barrier)) t)
 
+(defun claimore-containing-object-start (space block interior-addr)
+  "Find the exact start address of the object containing INTERIOR-ADDR inside BLOCK."
+  (declare (type (unsigned-byte 64) interior-addr))
+  (let* ((bbase (block-base block))
+         (gshift (claimore-space-grain-shift space))
+         (idx (ash (- interior-addr bbase) (- gshift)))
+         (starts (block-starts block))
+         (hit (position 1 starts :from-end t :start 0 :end (min (1+ idx) (length starts)))))
+    (declare (type fixnum gshift idx) (type simple-bit-vector starts))
+    (if hit (+ bbase (ash hit gshift)) interior-addr)))
+
 (defun claimore-record-edge (space src-addr dst-addr &key (update-rc t))
   "Record directed pointer edge SRC-ADDR -> DST-ADDR in block/metablock bitmatrices
-and (when UPDATE-RC) increment destination block's 64-bit external-rc on cross-MB edges."
+and (when UPDATE-RC) increment destination block's 64-bit external-rc on cross-MB edges.
+Intra-block source rows are attributed to the CONTAINING OBJECT'S start line so multi-line
+objects (e.g. vectors/modules) never lose outgoing edges during 256x256 descending peel!"
   (declare (type (unsigned-byte 64) src-addr dst-addr))
   (when (and (claimore-address-in-space-p space src-addr)
              (claimore-address-in-space-p space dst-addr))
@@ -486,11 +499,12 @@ and (when UPDATE-RC) increment destination block's 64-bit external-rc on cross-M
            (dst-b (claimore-normalize-block space (claimore-block-of space dst-addr))))
       (unless (or (eq (block-role src-b) :free) (eq (block-role dst-b) :free))
         (cond
-          ;; Intra-block edge -> exact 256x256 block-points-to!
+          ;; Intra-block edge -> exact 256x256 block-points-to from containing object's start line!
           ((eq src-b dst-b)
-           (bm-set-edge (block-points-to src-b)
-                        (claimore-line-of space src-b src-addr)
-                        (claimore-line-of space dst-b dst-addr)))
+           (let ((src-start (claimore-containing-object-start space src-b src-addr)))
+             (bm-set-edge (block-points-to src-b)
+                          (claimore-line-of space src-b src-start)
+                          (claimore-line-of space dst-b dst-addr))))
           ;; Intra-metablock cross-block edge -> exact 256x256 mb-points-to!
           ((= (block-mb-index src-b) (block-mb-index dst-b))
            (let ((mb (svref (claimore-space-metablocks space) (block-mb-index src-b))))
@@ -1036,7 +1050,20 @@ or all non-free blocks in MB (global MGC). Returns count of peeled dead blocks."
   (let* ((old (load-reference owner location))
          (new (claimore-ovc-trace-ref v old)))
     (unless (eql old new)
-      (store-reference owner location new))
+      (store-reference owner location new)
+      ;; If repairing a heap slot in a non-CSet block, record the new edge in bitmatrices
+      ;; and invalidate its Fine certificate so mb-points-to stays 100% sound!
+      (let* ((family (slot-value v 'family))
+             (model (collector-model family))
+             (space (claimore-space-of family)))
+        (when (eq owner model)
+          (let ((src-addr (reference-location-address model location)))
+            (when (claimore-address-in-space-p space src-addr)
+              (let ((src-b (claimore-normalize-block space (claimore-block-of space src-addr))))
+                (block-mark-dirty src-b)
+                (multiple-value-bind (dst-addr ptr) (reference-address model new)
+                  (when ptr
+                    (claimore-record-edge space src-addr dst-addr :update-rc nil)))))))))
     new))
 
 (defun claimore-run-nursery-ovc (family nursery roots)
@@ -1417,8 +1444,9 @@ preserves :NURSERY ownership, and rebuilds exact bitmatrices, 64-bit external RC
                    (dst-b (claimore-normalize-block space (claimore-block-of space dst-addr))))
               (cond
                 ((eq src-b dst-b)
-                 (let ((sl (claimore-line-of space src-b src-addr))
-                       (dl (claimore-line-of space dst-b dst-addr)))
+                 (let* ((src-start (claimore-containing-object-start space src-b src-addr))
+                        (sl (claimore-line-of space src-b src-start))
+                        (dl (claimore-line-of space dst-b dst-addr)))
                    (unless (or (= sl dl) (bm-edge-p (block-points-to src-b) sl dl))
                      (incf (slot-value v 'violations)))))
                 ((= (block-mb-index src-b) (block-mb-index dst-b))

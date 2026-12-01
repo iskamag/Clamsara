@@ -1,13 +1,13 @@
 (defpackage #:clamsara.maclina-guest
   (:use #:cl #:clamsara #:clamsara.threst-hosted #:clamsara.concurrency
-        #:clamsara.regions #:clamsara.g1 #:clamsara.iso)
+        #:clamsara.regions #:clamsara.g1 #:clamsara.iso #:clamsara.claimore)
   (:local-nicknames (#:gm #:clamsara.guest-memory)
                     (#:language #:clamsara.lisp-client)
                     (#:adapter #:clamsara.maclina)
                     (#:vm #:maclina.vm-cross)
                     (#:machine #:maclina.machine))
   (:export #:guest-runtime #:make-guest-runtime #:write-guest #:guest-kind
-           #:guest-actor #:guest-inbox #:iso-maclina-cluster #:make-iso-maclina-cluster
+           #:guest-actor #:guest-nursery #:guest-inbox #:iso-maclina-cluster #:make-iso-maclina-cluster
            #:cluster-family #:cluster-memory #:cluster-domain #:cluster-actors
            #:cluster-actor #:iso-send-value #:cluster-collect-actor #:cluster-collect-global
            #:make-record #:record-p #:record-tag #:record-length #:record-ref #:recv-inbox))
@@ -21,12 +21,16 @@
 
 (defclass guest-runtime (adapter:runtime)
   ((actor :initarg :actor :initform nil :accessor guest-actor)
+   (nursery :initarg :nursery :initform nil :accessor guest-nursery)
    (actor-root-source :initform nil :accessor guest-actor-root-source)
    (local-uninterned-refs :initform (make-hash-table :test #'eq) :reader local-uninterned-refs)
    (shared-tables :initarg :shared-tables :initform (make-instance 'guest-shared-tables)
                   :reader guest-shared-tables)
    (inbox :initform (vector nil) :reader guest-inbox)
    (roots :initform nil :accessor guest-roots)
+   ;; Preallocated shadow root stack for 0-byte host-consing GC root protection!
+   (root-stack :initform (make-array 4096 :initial-element nil) :reader guest-root-stack)
+   (root-sp :initform 0 :accessor guest-root-sp)
    (constant-names :initform (vector nil nil) :reader constant-names)
    (programs :initform (make-array 64 :adjustable t :fill-pointer 0) :reader programs)
    (program-ids :initform (make-hash-table :test #'eq) :reader program-ids)
@@ -59,6 +63,9 @@
 (defmethod adapter:copy-count ((memory guest-memory)) (gm:copy-count memory))
 
 (defmethod vm:map-client-roots :after ((client guest-runtime) visitor)
+  (let ((stack (guest-root-stack client))
+        (sp (guest-root-sp client)))
+    (dotimes (i sp) (vm:visit-root visitor stack i)))
   (dolist (roots (guest-roots client))
     (dotimes (i (length roots)) (vm:visit-root visitor roots i)))
   (vm:visit-root visitor (guest-inbox client) 0)
@@ -71,6 +78,34 @@
     (if (typep domain 'hosted-domain)
         (eq (hosted-state domain) :idle)
         (null (domain-owner domain)))))
+
+(defmacro with-guest-roots (client bindings &body body)
+  "Zero-host-consing GC root frame on CLIENT's preallocated shadow root stack.
+BINDINGS is a list of (var init-form) pairs; each VAR is bound via SYMBOL-MACROLET
+to its live root-stack slot so moving GCs update it transparently with 0 B host consing."
+  (let ((cvar (gensym "CLIENT"))
+        (svar (gensym "STACK"))
+        (bvar (gensym "BASE"))
+        (n (length bindings)))
+    `(let* ((,cvar ,client)
+            (,svar (guest-root-stack ,cvar))
+            (,bvar (guest-root-sp ,cvar)))
+       (declare (type simple-vector ,svar) (type fixnum ,bvar))
+       (when (> (+ ,bvar ,n) (length ,svar))
+         (error "Guest shadow root stack overflow"))
+       (setf (guest-root-sp ,cvar) (+ ,bvar ,n))
+       (unwind-protect
+            (progn
+              ,@(loop for (var init) in bindings for k from 0
+                      collect `(setf (svref ,svar (+ ,bvar ,k)) ,init))
+              (symbol-macrolet
+                  ,(loop for (var nil) in bindings for k from 0
+                         collect `(,var (svref ,svar (+ ,bvar ,k))))
+                ,@body))
+         (when (hosted-idle-p ,cvar)
+           (fill ,svar nil :start ,bvar :end (+ ,bvar ,n))
+           (setf (guest-root-sp ,cvar) ,bvar))))))
+
 (defun call-with-roots (client roots thunk)
   (push roots (guest-roots client))
   (unwind-protect (funcall thunk roots)
@@ -91,19 +126,23 @@
 
 (defun runtime-reserve-bytes (client bytes &optional shared)
   (let ((family (adapter:runtime-family client))
-        (actor (guest-actor client)))
+        (actor (guest-actor client))
+        (nursery (guest-nursery client)))
     (cond
       ((and actor (not shared) (typep family 'iso-g1-collector))
        (iso-reserve family actor bytes))
       ((typep family 'g1-collector)
        (g1-reserve family bytes))
+      ((typep family 'claimore-collector)
+       (claimore-reserve family (if shared nil nursery) bytes))
       (t
        (reserve (mutator-allocator family) bytes)))))
 
 (defun runtime-refill-collect (client bytes &optional shared)
   (let* ((family (adapter:runtime-family client))
          (domain (collector-domain family))
-         (actor (guest-actor client)))
+         (actor (guest-actor client))
+         (nursery (guest-nursery client)))
     (cond
       ((and actor (not shared) (typep family 'iso-g1-collector))
        ;; First try independent actor-local GC for non-humongous allocations!
@@ -147,6 +186,21 @@
          (multiple-value-bind (addr ok) (g1-reserve family bytes)
            (when ok (return-from runtime-refill-collect (values addr t)))))
        (values nil nil))
+      ((typep family 'claimore-collector)
+       (let ((target-nursery (if shared nil nursery)))
+         (when (and target-nursery (<= bytes (claimore-space-large-threshold (claimore-space-of family))))
+           (claimore-collect-nursery family target-nursery (guest-actor-root-source client) :mode :auto)
+           (multiple-value-bind (addr ok) (claimore-reserve family target-nursery bytes :allow-grow t)
+             (when ok (return-from runtime-refill-collect (values addr t)))))
+         (dolist (major '(nil t))
+           (acquire-protection domain family)
+           (unwind-protect
+                (if major (collect-major family domain) (collect family domain))
+             (unless (eq (collector-phase family) :failed)
+               (release-protection domain family)))
+           (multiple-value-bind (addr ok) (claimore-reserve family target-nursery bytes :allow-grow t)
+             (when ok (return-from runtime-refill-collect (values addr t)))))
+         (values nil nil)))
       (t
        (dolist (major '(nil t))
          (collect-hosted family :major major)
@@ -197,11 +251,10 @@
 
 (defun make-vector (client length &optional initial)
   (check-type length (integer 0))
-  (call-with-roots client (vector initial)
-    (lambda (roots)
-      (let ((array (allocate client gm:+vector+ (+ 24 (* length 8)))))
-        (setf (raw client array 16) length)
-        (dotimes (i length array) (setf (field client array (+ 24 (* 8 i))) (aref roots 0)))))))
+  (with-guest-roots client ((init initial))
+    (let ((array (allocate client gm:+vector+ (+ 24 (* length 8)))))
+      (setf (raw client array 16) length)
+      (dotimes (i length array) (setf (field client array (+ 24 (* 8 i))) init)))))
 (defun vector-length (client array) (raw client (check-kind client array gm:+vector+) 16))
 (defun vector-ref (client array index)
   (unless (and (typep index '(integer 0)) (< index (vector-length client array)))
@@ -250,16 +303,14 @@
       (unless cell
         ;; Allocate name and package BEFORE registering in SOURCE-PACKAGES so OOM
         ;; can never leave a poisoned #(NIL) entry behind.
-        (let ((name (import-string client (package-name package) t)))
-          (call-with-roots client (vector name nil)
-            (lambda (roots)
-              (let ((pkg (allocate client gm:+package+ 32 t)))
-                (setf (aref roots 1) pkg
-                      (field client pkg 16) (aref roots 0))
-                (maybe-publish-shared client (aref roots 1))
-                (setf cell (vector (aref roots 1))
-                      (gethash package (source-packages client)) cell)
-                (vector-push-extend cell (package-roots client)))))))
+        (with-guest-roots client ((name (import-string client (package-name package) t))
+                                  (pkg nil))
+          (setf pkg (allocate client gm:+package+ 32 t)
+                (field client pkg 16) name)
+          (maybe-publish-shared client pkg)
+          (setf cell (vector pkg)
+                (gethash package (source-packages client)) cell)
+          (vector-push-extend cell (package-roots client))))
       (aref cell 0))))
 (defun current-object-p (client object)
   ;; Exact O(1) inventory membership via the collector family's public protocol.
@@ -281,35 +332,154 @@
     (when (and old (current-object-p client old)
                (eql (guest-kind client old) gm:+symbol+) (= index (raw client old 16)))
       (return-from import-symbol old))
-    (call-with-roots client (vector nil nil nil)
-      (lambda (roots)
-        (setf (aref roots 0) (import-package client (symbol-package symbol))
-              (aref roots 1) (import-string client (symbol-name symbol) interned-p)
-              (aref roots 2) (allocate client gm:+symbol+ 48 interned-p))
-        (let ((value (aref roots 2)))
-          (setf (raw client value 16) index
-                (field client value 24) (aref roots 1)
-                (field client value 32) (aref roots 0))
-          (if interned-p
-              (setf (aref entry 1) value)
-              (setf (gethash symbol (local-uninterned-refs client)) value)))
-        (when (aref roots 0)
-          (let ((link (allocate client gm:+cons+ 32 t)))
-            (setf (field client link 16) (aref roots 2)
-                  (field client link 24) (field client (aref roots 0) 24)
-                  (field client (aref roots 0) 24) link)
-            (maybe-publish-shared client (aref roots 2))))
-        (aref roots 2)))))
+    (with-guest-roots client ((pkg nil) (sname nil) (sym nil))
+      (setf pkg (import-package client (symbol-package symbol))
+            sname (import-string client (symbol-name symbol) interned-p)
+            sym (allocate client gm:+symbol+ 48 interned-p))
+      (setf (raw client sym 16) index
+            (field client sym 24) sname
+            (field client sym 32) pkg)
+      (if interned-p
+          (setf (aref entry 1) sym)
+          (setf (gethash symbol (local-uninterned-refs client)) sym))
+      (when pkg
+        (let ((link (allocate client gm:+cons+ 32 t)))
+          (setf (field client link 16) sym
+                (field client link 24) (field client pkg 24)
+                (field client pkg 24) link)
+          (maybe-publish-shared client sym)))
+      sym)))
+
+;;; Managed guest numeric tower (+bignum+, +single-float+, +double-float+, +ratio+, +complex+)
+;;; Every boxed numeric value lives 100% inside Clamsara's managed guest arena!
+(defun guest-fixnum-p (value)
+  (and (typep value 'fixnum) (typep value '(signed-byte 61))))
+
+(defun guest-bignum-p (client value) (eql (guest-kind client value) gm:+bignum+))
+(defun guest-single-float-p (client value) (eql (guest-kind client value) gm:+single-float+))
+(defun guest-double-float-p (client value) (eql (guest-kind client value) gm:+double-float+))
+(defun guest-float-p (client value)
+  (let ((k (guest-kind client value)))
+    (or (eql k gm:+single-float+) (eql k gm:+double-float+))))
+(defun guest-ratio-p (client value) (eql (guest-kind client value) gm:+ratio+))
+(defun guest-complex-p (client value) (eql (guest-kind client value) gm:+complex+))
+(defun guest-integer-p (client value)
+  (or (guest-fixnum-p value) (guest-bignum-p client value)))
+(defun guest-rational-p (client value)
+  (or (guest-integer-p client value) (guest-ratio-p client value)))
+(defun guest-real-p (client value)
+  (or (guest-rational-p client value) (guest-float-p client value)))
+(defun guest-number-p (client value)
+  (or (guest-real-p client value) (guest-complex-p client value)))
+
+(defun single-float-to-u32 (f)
+  #+sbcl (ldb (byte 32 0) (sb-kernel:single-float-bits f))
+  #-sbcl (error "Portable IEEE single-float bits not implemented"))
+(defun u32-to-single-float (bits)
+  #+sbcl (let ((signed (if (logbitp 31 bits) (- bits #x100000000) bits)))
+           (sb-kernel:make-single-float signed))
+  #-sbcl (error "Portable IEEE single-float bits not implemented"))
+
+(defun double-float-to-u64 (f)
+  #+sbcl (logior (ash (ldb (byte 32 0) (sb-kernel:double-float-high-bits f)) 32)
+                 (ldb (byte 32 0) (sb-kernel:double-float-low-bits f)))
+  #-sbcl (error "Portable IEEE double-float bits not implemented"))
+(defun u64-to-double-float (bits)
+  #+sbcl (let* ((hi32 (ldb (byte 32 32) bits))
+                (hi (if (logbitp 31 hi32) (- hi32 #x100000000) hi32))
+                (lo (ldb (byte 32 0) bits)))
+           (sb-kernel:make-double-float hi lo))
+  #-sbcl (error "Portable IEEE double-float bits not implemented"))
+
+(defun make-guest-bignum (client integer)
+  (when (guest-fixnum-p integer)
+    (return-from make-guest-bignum integer))
+  (let* ((neg (minusp integer))
+         (mag (abs integer))
+         (nlimbs (max 1 (ceiling (integer-length mag) 64)))
+         (obj (allocate client gm:+bignum+ (+ 24 (* nlimbs 8)))))
+    (setf (raw client obj 16) (logior (ash nlimbs 1) (if neg 1 0)))
+    (dotimes (i nlimbs obj)
+      (setf (raw client obj (+ 24 (* i 8))) (ldb (byte 64 (* i 64)) mag)))))
+
+(defun read-guest-bignum (client obj)
+  (let* ((meta (raw client obj 16))
+         (neg (logbitp 0 meta))
+         (nlimbs (ash meta -1))
+         (mag 0))
+    (dotimes (i nlimbs)
+      (setf mag (logior mag (ash (raw client obj (+ 24 (* i 8))) (* i 64)))))
+    (if neg (- mag) mag)))
+
+(defun make-guest-single-float (client f)
+  (let ((obj (allocate client gm:+single-float+ 32)))
+    (setf (raw client obj 16) (single-float-to-u32 (coerce f 'single-float)))
+    obj))
+
+(defun make-guest-double-float (client f)
+  (let ((obj (allocate client gm:+double-float+ 32)))
+    (setf (raw client obj 16) (double-float-to-u64 (coerce f 'double-float)))
+    obj))
+
+(defun make-guest-ratio (client num den)
+  (with-guest-roots client ((n (make-guest-bignum client num))
+                            (d (make-guest-bignum client den)))
+    (let ((obj (allocate client gm:+ratio+ 32)))
+      (setf (field client obj 16) n
+            (field client obj 24) d)
+      obj)))
+
+(defun make-guest-complex (client re im)
+  (with-guest-roots client ((r (host->guest-number client re))
+                            (i (host->guest-number client im)))
+    (let ((obj (allocate client gm:+complex+ 32)))
+      (setf (field client obj 16) r
+            (field client obj 24) i)
+      obj)))
+
+(defun host->guest-number (client number)
+  "Convert a transient host numeric result into an immediate fixnum or managed guest box."
+  (cond
+    ((guest-fixnum-p number) number)
+    ((integerp number) (make-guest-bignum client number))
+    ((typep number 'single-float) (make-guest-single-float client number))
+    ((typep number 'double-float) (make-guest-double-float client number))
+    ((typep number 'ratio) (make-guest-ratio client (numerator number) (denominator number)))
+    ((complexp number) (make-guest-complex client (realpart number) (imagpart number)))
+    (t (error "Unsupported numeric type ~S" (type-of number)))))
+
+(defun guest-number->host (client value)
+  "Decode an immediate fixnum or managed guest numeric box for transient primitive arithmetic."
+  (cond
+    ((guest-fixnum-p value) value)
+    ((gm:guest-reference-p value)
+     (case (guest-kind client value)
+       (#.gm:+bignum+ (read-guest-bignum client value))
+       (#.gm:+single-float+ (u32-to-single-float (raw client value 16)))
+       (#.gm:+double-float+ (u64-to-double-float (raw client value 16)))
+       (#.gm:+ratio+ (/ (guest-number->host client (field client value 16))
+                        (guest-number->host client (field client value 24))))
+       (#.gm:+complex+ (complex (guest-number->host client (field client value 16))
+                                (guest-number->host client (field client value 24))))
+       (otherwise (error "Not a guest number"))))
+    (t (error "Not a guest number: ~S" value))))
+
+(defun guest-eql (client a b)
+  (cond ((eql a b) t)
+        ((and (guest-number-p client a) (guest-number-p client b))
+         (let ((ka (guest-kind client a)) (kb (guest-kind client b)))
+           (and (eql ka kb)
+                (eql (guest-number->host client a) (guest-number->host client b)))))
+        (t nil)))
 
 ;;; Managed guest records (lightweight structs) & managed hash tables!
 (defun make-guest-record (client tag length &optional initial)
   (check-type length (integer 0))
-  (call-with-roots client (vector tag initial)
-    (lambda (roots)
-      (let ((rec (allocate client gm:+record+ (+ 24 (* length 8)))))
-        (setf (field client rec 16) (aref roots 0))
-        (dotimes (i length rec)
-          (setf (field client rec (+ 24 (* i 8))) (aref roots 1)))))))
+  (with-guest-roots client ((rtag tag) (init initial))
+    (let ((rec (allocate client gm:+record+ (+ 24 (* length 8)))))
+      (setf (field client rec 16) rtag)
+      (dotimes (i length rec)
+        (setf (field client rec (+ 24 (* i 8))) init)))))
 
 (defun guest-record-p (client value) (eql (guest-kind client value) gm:+record+))
 (defun guest-record-tag (client rec) (field client (check-kind client rec gm:+record+) 16))
@@ -332,7 +502,7 @@
           (return nil))))))
 
 (defun guest-equal (client a b)
-  (cond ((eql a b) t)
+  (cond ((guest-eql client a b) t)
         ((and (language:cons-value-p client a) (language:cons-value-p client b))
          (and (guest-equal client (language:car-value client a) (language:car-value client b))
               (guest-equal client (language:cdr-value client a) (language:cdr-value client b))))
@@ -341,12 +511,13 @@
         (t nil)))
 
 (defun guest-hash-key (client key &optional (depth 8))
-  "Return (VALUES hash-code address-based-p). Structural for EQUAL types (conses/strings),
+  "Return (VALUES hash-code address-based-p). Structural for EQUAL types (conses/strings/numbers),
 index-based for symbols, and address-based (with GC rehash epoch tracking) for identity keys."
   (cond ((null key) (values 1 nil))
         ((eq key t) (values 3 nil))
         ((integerp key) (values (logand (abs key) #x3fffffff) nil))
         ((characterp key) (values (char-code key) nil))
+        ((guest-number-p client key) (values (logand (sxhash (guest-number->host client key)) #x3fffffff) nil))
         ((eql (guest-kind client key) gm:+symbol+) (values (raw client key 16) nil))
         ((eql (guest-kind client key) gm:+string+)
          (let ((h 5381) (len (string-length client key)))
@@ -366,48 +537,42 @@ index-based for symbols, and address-based (with GC rehash epoch tracking) for i
 
 (defun make-guest-hash-table (client &optional (size 16))
   (let ((cap (max 8 (if (power-of-two-p size) size (ash 1 (integer-length size))))))
-    (call-with-roots client (vector nil)
-      (lambda (roots)
-        (setf (aref roots 0) (make-vector client cap nil))
-        (let ((ht (allocate client gm:+hash-table+ 48)))
-          ;; +16 = count, +24 = address-hashed copy-epoch (0 = none), +32 = buckets vector
-          (setf (raw client ht 16) 0
-                (raw client ht 24) 0
-                (field client ht 32) (aref roots 0))
-          ht)))))
+    (with-guest-roots client ((buckets (make-vector client cap nil)))
+      (let ((ht (allocate client gm:+hash-table+ 48)))
+        ;; +16 = count, +24 = address-hashed copy-epoch (0 = none), +32 = buckets vector
+        (setf (raw client ht 16) 0
+              (raw client ht 24) 0
+              (field client ht 32) buckets)
+        ht))))
 
 (defun guest-hash-table-p (client obj) (eql (guest-kind client obj) gm:+hash-table+))
 (defun guest-hash-table-count (client ht) (raw client (check-kind client ht gm:+hash-table+) 16))
 
 (defun guest-rehash (client ht &key (grow t))
-  "Rehash HT on the guest heap (2x capacity when GROW is true, else same capacity after GC move).
-Returns the current (possibly moved) HT reference."
+  "Rehash HT on the guest heap with 0 B host consing (shadow root stack)."
   (let* ((old-buckets (field client ht 32))
          (old-cap (vector-length client old-buckets))
          (new-cap (if grow (* old-cap 2) old-cap)))
-    (call-with-roots client (vector ht old-buckets nil nil nil)
-      (lambda (roots)
-        (let ((any-addr nil))
-          (setf (aref roots 2) (make-vector client new-cap nil))
-          (dotimes (i old-cap)
-            (let ((chain (vector-ref client (aref roots 1) i)))
-              (setf (aref roots 3) chain)
-              (loop while (aref roots 3) do
-                (let* ((node (aref roots 3))
-                       (entry (language:car-value client node))
-                       (k (language:car-value client entry)))
-                  (multiple-value-bind (h addr-p) (guest-hash-key client k)
-                    (when addr-p (setf any-addr t))
-                    (let ((idx (logand h (1- new-cap))))
-                      (setf (aref roots 3) (language:cdr-value client node)
-                            (aref roots 4) entry)
-                      (let* ((nb (aref roots 2))
-                             (head (vector-ref client nb idx))
-                             (new-node (language:cons-value client (aref roots 4) head)))
-                        (setf (vector-ref client (aref roots 2) idx) new-node))))))))
-          (setf (field client (aref roots 0) 32) (aref roots 2)
-                (raw client (aref roots 0) 24) (if any-addr (current-copy-epoch client) 0))
-          (aref roots 0))))))
+    (with-guest-roots client ((h ht) (ob old-buckets) (nb nil) (chain nil) (entry nil))
+      (let ((any-addr nil))
+        (setf nb (make-vector client new-cap nil))
+        (dotimes (i old-cap)
+          (setf chain (vector-ref client ob i))
+          (loop while chain do
+            (let* ((node chain)
+                   (ent (language:car-value client node))
+                   (k (language:car-value client ent)))
+              (multiple-value-bind (hv addr-p) (guest-hash-key client k)
+                (when addr-p (setf any-addr t))
+                (let ((idx (logand hv (1- new-cap))))
+                  (setf chain (language:cdr-value client node)
+                        entry ent)
+                  (let* ((head (vector-ref client nb idx))
+                         (new-node (language:cons-value client entry head)))
+                    (setf (vector-ref client nb idx) new-node)))))))
+        (setf (field client h 32) nb
+              (raw client h 24) (if any-addr (current-copy-epoch client) 0))
+        h))))
 
 (defun guest-ht-needs-rehash-p (client ht)
   (let ((epoch (raw client ht 24)))
@@ -416,11 +581,10 @@ Returns the current (possibly moved) HT reference."
 (defun guest-gethash (client key ht &optional default)
   (check-kind client ht gm:+hash-table+)
   (when (guest-ht-needs-rehash-p client ht)
-    (call-with-roots client (vector ht key default)
-      (lambda (roots)
-        (loop while (guest-ht-needs-rehash-p client (aref roots 0)) do
-          (setf (aref roots 0) (guest-rehash client (aref roots 0) :grow nil)))
-        (setf ht (aref roots 0) key (aref roots 1) default (aref roots 2)))))
+    (with-guest-roots client ((h ht) (k key) (d default))
+      (loop while (guest-ht-needs-rehash-p client h) do
+        (setf h (guest-rehash client h :grow nil)))
+      (setf ht h key k default d)))
   (let* ((buckets (field client ht 32))
          (cap (vector-length client buckets))
          (idx (logand (guest-hash-key client key) (1- cap)))
@@ -435,64 +599,56 @@ Returns the current (possibly moved) HT reference."
   (declare (ignore default))
   (check-kind client ht gm:+hash-table+)
   (when (guest-ht-needs-rehash-p client ht)
-    (call-with-roots client (vector ht key value)
-      (lambda (roots)
-        (loop while (guest-ht-needs-rehash-p client (aref roots 0)) do
-          (setf (aref roots 0) (guest-rehash client (aref roots 0) :grow nil)))
-        (setf ht (aref roots 0) key (aref roots 1) value (aref roots 2)))))
-  (multiple-value-bind (h addr-p) (guest-hash-key client key)
+    (with-guest-roots client ((h ht) (k key) (v value))
+      (loop while (guest-ht-needs-rehash-p client h) do
+        (setf h (guest-rehash client h :grow nil)))
+      (setf ht h key k value v)))
+  (multiple-value-bind (hv addr-p) (guest-hash-key client key)
     (let* ((buckets (field client ht 32))
            (cap (vector-length client buckets))
-           (idx (logand h (1- cap)))
+           (idx (logand hv (1- cap)))
            (chain (vector-ref client buckets idx)))
       (loop for node = chain then (language:cdr-value client node) while node do
         (let ((entry (language:car-value client node)))
           (when (guest-equal client (language:car-value client entry) key)
             (setf (language:cdr-value client entry) value)
             (return-from guest-gethash value))))
-      (call-with-roots client (vector ht key value nil)
-        (lambda (roots)
-          (let* ((h (aref roots 0))
-                 (cnt (raw client h 16))
-                 (b (field client h 32)))
-            (when (>= (* (1+ cnt) 4) (* (vector-length client b) 3))
-              (setf (aref roots 0) (guest-rehash client h :grow t))))
-          (let ((entry (language:cons-value client (aref roots 1) (aref roots 2))))
-            (setf (aref roots 3) entry)
-            ;; Ensure table wasn't invalidated by GC during cons allocation!
-            (loop while (guest-ht-needs-rehash-p client (aref roots 0)) do
-              (setf (aref roots 0) (guest-rehash client (aref roots 0) :grow nil)))
-            (let* ((ht-now (aref roots 0))
-                   (b (field client ht-now 32))
-                   (cap (vector-length client b)))
-              (multiple-value-bind (h2 addr-p2) (guest-hash-key client (aref roots 1))
-                (when (and (or addr-p addr-p2) (zerop (raw client (aref roots 0) 24)))
-                  (setf (raw client (aref roots 0) 24) (current-copy-epoch client)))
-                (let* ((idx (logand h2 (1- cap)))
-                       (head (vector-ref client b idx))
-                       (node (language:cons-value client (aref roots 3) head)))
-                  (if (guest-ht-needs-rehash-p client (aref roots 0))
-                      (progn
-                        ;; Insert into bucket 0 temporarily then immediately rehash all entries.
-                        (let* ((b2 (field client (aref roots 0) 32))
-                               (h0 (vector-ref client b2 0)))
-                          (setf (language:cdr-value client node) h0
-                                (vector-ref client b2 0) node
-                                (raw client (aref roots 0) 16) (1+ (raw client (aref roots 0) 16))))
-                        (loop while (guest-ht-needs-rehash-p client (aref roots 0)) do
-                          (setf (aref roots 0) (guest-rehash client (aref roots 0) :grow nil))))
-                      (setf (vector-ref client (field client (aref roots 0) 32) idx) node
-                            (raw client (aref roots 0) 16) (1+ (raw client (aref roots 0) 16))))))))
-          (aref roots 2))))))
+      (with-guest-roots client ((h ht) (k key) (v value) (ent nil))
+        (let* ((cnt (raw client h 16))
+               (b (field client h 32)))
+          (when (>= (* (1+ cnt) 4) (* (vector-length client b) 3))
+            (setf h (guest-rehash client h :grow t))))
+        (setf ent (language:cons-value client k v))
+        (loop while (guest-ht-needs-rehash-p client h) do
+          (setf h (guest-rehash client h :grow nil)))
+        (let* ((b (field client h 32))
+               (cap (vector-length client b)))
+          (multiple-value-bind (h2 addr-p2) (guest-hash-key client k)
+            (when (and (or addr-p addr-p2) (zerop (raw client h 24)))
+              (setf (raw client h 24) (current-copy-epoch client)))
+            (let* ((idx (logand h2 (1- cap)))
+                   (head (vector-ref client b idx))
+                   (node (language:cons-value client ent head)))
+              (if (guest-ht-needs-rehash-p client h)
+                  (progn
+                    (let* ((b2 (field client h 32))
+                           (h0 (vector-ref client b2 0)))
+                      (setf (language:cdr-value client node) h0
+                            (vector-ref client b2 0) node
+                            (raw client h 16) (1+ (raw client h 16))))
+                    (loop while (guest-ht-needs-rehash-p client h) do
+                      (setf h (guest-rehash client h :grow nil))))
+                  (setf (vector-ref client (field client h 32) idx) node
+                        (raw client h 16) (1+ (raw client h 16)))))))
+        v))))
 
 (defun guest-remhash (client key ht)
   (check-kind client ht gm:+hash-table+)
   (when (guest-ht-needs-rehash-p client ht)
-    (call-with-roots client (vector ht key)
-      (lambda (roots)
-        (loop while (guest-ht-needs-rehash-p client (aref roots 0)) do
-          (setf (aref roots 0) (guest-rehash client (aref roots 0) :grow nil)))
-        (setf ht (aref roots 0) key (aref roots 1)))))
+    (with-guest-roots client ((h ht) (k key))
+      (loop while (guest-ht-needs-rehash-p client h) do
+        (setf h (guest-rehash client h :grow nil)))
+      (setf ht h key k)))
   (let* ((buckets (field client ht 32))
          (cap (vector-length client buckets))
          (idx (logand (guest-hash-key client key) (1- cap)))
@@ -531,6 +687,7 @@ Returns the current (possibly moved) HT reference."
            (unless present
              (setf index (vector-push-extend nil roots) (gethash value table) index)
              (cond ((stringp value) (setf (aref roots index) (import-string client value)))
+                   ((numberp value) (setf (aref roots index) (host->guest-number client value)))
                    ((consp value)
                     (setf (aref roots index) (language:cons-value client nil nil))
                     (let ((car (import-literal client (car value) table roots)))
@@ -561,6 +718,8 @@ Returns the current (possibly moved) HT reference."
                  (#.gm:+symbol+
                   (let ((name (field client value 24)))
                     (dotimes (i (string-length client name)) (write-char (string-ref client name i) stream))))
+                 ((#.gm:+bignum+ #.gm:+single-float+ #.gm:+double-float+ #.gm:+ratio+ #.gm:+complex+)
+                  (write (guest-number->host client value) :stream stream))
                  (#.gm:+cons+
                   (if (gethash value active) (write-string "#<cycle>" stream)
                       (progn

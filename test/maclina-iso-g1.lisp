@@ -171,8 +171,8 @@
                      (= 9 (aref (cdr *c-priv*) 5))))))))
 
 (defun test-maclina-gabriel-on-g1-and-iso ()
-  "Run real Gabriel benchmarks (div2, destru, deriv, takl) on BOTH G1 and Iso+G1!"
-  (dolist (collector '(:g1 :iso-g1))
+  "Run real Gabriel benchmarks (div2, destru, deriv, takl) on G1, Iso+G1, AND Claimore v2!"
+  (dolist (collector '(:g1 :iso-g1 :claimore))
     (dolist (program '(("takl" "TESTTAKL") ("div2" "TESTDIV2")
                        ("destru" "TESTDESTRU") ("deriv" "TESTDERIV")))
       (destructuring-bind (name entry-name) program
@@ -191,7 +191,10 @@
                                  (adapter:evaluate client (list entry)))))
                    (check (clamsara.guest-runtime-tests:matches-host-value-p client actual expected))
                    (when (eq collector :iso-g1)
-                     (check (zerop (iso:iso-verify-strong-dlg (adapter:runtime-family client)))))))
+                     (check (zerop (iso:iso-verify-strong-dlg (adapter:runtime-family client)))))
+                   (when (eq collector :claimore)
+                     (check (zerop (clamsara.claimore:claimore-verify-invariants
+                                    (adapter:runtime-family client)))))))
             (delete-package *package*)))))))
 
 (defun test-maclina-adversarial-regressions ()

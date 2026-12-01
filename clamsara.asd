@@ -160,8 +160,8 @@
   :components ((:file "adapters/maclina-memory") (:file "adapters/maclina")))
 
 (asdf:defsystem #:clamsara/maclina
-  :description "Maclina execution with Clamsara-owned guest objects (GenImmix, G1, and Iso+G1)"
-  :depends-on (#:clamsara/maclina/base #:clamsara/guest-memory #:clamsara/regions #:clamsara/g1 #:clamsara/iso)
+  :description "Maclina execution with Clamsara-owned guest objects (GenImmix, G1, Iso+G1, and Claimore v2)"
+  :depends-on (#:clamsara/maclina/base #:clamsara/guest-memory #:clamsara/regions #:clamsara/g1 #:clamsara/iso #:clamsara/claimore)
   :serial t
   :components ((:file "adapters/guest-objects") (:file "adapters/maclina-guest"))
   :in-order-to ((asdf:test-op (asdf:test-op #:clamsara/maclina/tests))))

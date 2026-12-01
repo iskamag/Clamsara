@@ -270,7 +270,42 @@
                      (setf (raw client string 16) length)
                      (dotimes (i length string) (setf (string-ref client string i) initial))))))
       (install 'char (lambda (string index) (string-ref client string index)))
-      (install '(setf char) (lambda (value string index) (setf (string-ref client string index) value))))))
+      (install '(setf char) (lambda (value string index) (setf (string-ref client string index) value)))
+      ;; Rich managed runtime library: hash-tables, records, equality, strings, and list ops.
+      (install 'char= (lambda (a b) (char= a b)))
+      (install 'string= (lambda (a b) (guest-string= client a b)))
+      (install 'equal (lambda (a b) (guest-equal client a b)))
+      (install 'make-record (lambda (tag length &optional initial) (make-guest-record client tag length initial)))
+      (install 'record-p (lambda (x) (guest-record-p client x)))
+      (install 'record-tag (lambda (r) (guest-record-tag client r)))
+      (install 'record-length (lambda (r) (guest-record-length client r)))
+      (install 'record-ref (lambda (r i) (guest-record-ref client r i)))
+      (install '(setf record-ref) (lambda (v r i) (setf (guest-record-ref client r i) v)))
+      (install 'make-hash-table
+               (lambda (&rest keys)
+                 (let ((size 16))
+                   (loop for (k v) on keys by #'cddr do
+                     (when (eq (source-symbol client k) :size) (setf size v)))
+                   (make-guest-hash-table client size))))
+      (install 'hash-table-p (lambda (x) (guest-hash-table-p client x)))
+      (install 'hash-table-count (lambda (ht) (guest-hash-table-count client ht)))
+      (install 'gethash (lambda (key ht &optional default) (guest-gethash client key ht default)))
+      (install '(setf gethash) (lambda (val key ht &optional default)
+                                 (setf (guest-gethash client key ht default) val)))
+      (install 'remhash (lambda (key ht) (guest-remhash client key ht)))
+      (install 'clrhash (lambda (ht) (guest-clrhash client ht)))
+      (install 'copy-tree
+               (lambda (tree)
+                 (labels ((copy (x)
+                            (if (language:cons-value-p client x)
+                                (call-with-roots client (vector x nil)
+                                  (lambda (r)
+                                    (setf (aref r 1) (copy (language:car-value client (aref r 0))))
+                                    (let ((d (copy (language:cdr-value client (aref r 0)))))
+                                      (language:cons-value client (aref r 1) d))))
+                                x)))
+                   (copy tree))))
+      (install 'recv-inbox (lambda () (aref (guest-inbox client) 0))))))
 
 (defclass guest-family (genimmix)
   ((minors :initform 0 :reader adapter:minor-count)
@@ -281,21 +316,122 @@
       (when (= majors (adapter:major-count family)) (incf (slot-value family 'minors))))))
 (defmethod collect-major-body :before ((family guest-family) roots)
   (declare (ignore roots)) (incf (slot-value family 'majors)))
-(defun make-guest-runtime (&key (nursery-bytes 32768) (mature-bytes (* 16 32768))
-                               (client-class 'guest-runtime)
-                               (stack-size 65536))
-  (let* ((domain (make-hosted-domain :class 'adapter:lisp-domain))
-         (end (+ nursery-bytes mature-bytes))
+
+(defmethod adapter:minor-count ((family g1-collector))
+  (+ (g1-young-pauses family) (g1-mixed-pauses family)))
+(defmethod adapter:major-count ((family g1-collector))
+  (g1-full-collections family))
+
+(defun make-guest-runtime (&key (collector :genimmix)
+                                (nursery-bytes 32768) (mature-bytes (* 16 32768))
+                                (region-size 32768) (region-count 24)
+                                (client-class 'guest-runtime)
+                                (stack-size 65536))
+  "Construct a Maclina guest runtime backed by :GENIMMIX (default), :G1, or :ISO-G1."
+  (ecase collector
+    (:genimmix
+     (let* ((domain (make-hosted-domain :class 'adapter:lisp-domain))
+            (end (+ nursery-bytes mature-bytes))
+            (memory (change-class (gm:make-guest-memory domain end) 'guest-memory))
+            (nursery (make-bounded-bump-allocator memory 0 nursery-bytes 32768))
+            (mature (make-immix-allocator memory nursery-bytes end :block-size 32768 :line-size 128))
+            (barrier (make-immix-line-barrier mature))
+            (family (progn (bind-write-barrier memory barrier)
+                           (change-class (make-genimmix nursery mature barrier) 'guest-family)))
+            (client (adapter:make-client family memory :class client-class
+                                         :stack-size stack-size)))
+       (install-arrays-and-symbols client)
+       client))
+    (:g1
+     (let* ((domain (adapter:make-scoped-lisp-domain))
+            (end (* region-size region-count))
+            (memory (change-class (gm:make-guest-memory domain end) 'guest-memory))
+            (rspace (make-region-space memory 0 end :region-size region-size :grain 16 :card-size 256))
+            (barrier (make-g1-barrier rspace))
+            (family (progn (bind-write-barrier memory barrier)
+                           (make-g1-collector rspace barrier :max-eden-regions 2 :tenuring-threshold 2)))
+            (client (adapter:make-client family memory :class client-class
+                                         :stack-size stack-size)))
+       (install-arrays-and-symbols client)
+       client))
+    (:iso-g1
+     (let* ((domain (adapter:make-scoped-lisp-domain))
+            (end (* region-size region-count))
+            (memory (change-class (gm:make-guest-memory domain end) 'guest-memory))
+            (rspace (make-region-space memory 0 end :region-size region-size :grain 16 :card-size 256))
+            (barrier (make-iso-g1-barrier rspace))
+            (family (progn (bind-write-barrier memory barrier)
+                           (make-iso-g1-collector rspace barrier :max-eden-regions 2 :tenuring-threshold 2)))
+            (actor (iso-register-actor family (make-iso-actor :main :max-local-regions 2)))
+            (client (adapter:make-client family memory :class client-class
+                                         :stack-size stack-size
+                                         :initargs (list :actor actor))))
+       (install-arrays-and-symbols client)
+       client))))
+
+;;; Multi-actor Iso+G1 Maclina simulation cluster!
+(defclass iso-maclina-cluster ()
+  ((domain :initarg :domain :reader cluster-domain)
+   (memory :initarg :memory :reader cluster-memory)
+   (family :initarg :family :reader cluster-family)
+   (actors :initarg :actors :reader cluster-actors)))
+
+(defun make-iso-maclina-cluster (&key (actor-ids '(:actor-1 :actor-2))
+                                      (region-size 32768) (region-count 32)
+                                      (max-local-regions 2) (stack-size 65536))
+  "Create a multi-actor Maclina Lisp cluster sharing one Iso+G1 heap and symbol table."
+  (let* ((domain (adapter:make-scoped-lisp-domain))
+         (end (* region-size region-count))
+         (tables (make-instance 'guest-shared-tables))
          (memory (change-class (gm:make-guest-memory domain end) 'guest-memory))
-         (nursery (make-bounded-bump-allocator memory 0 nursery-bytes 32768))
-         (mature (make-immix-allocator memory nursery-bytes end :block-size 32768 :line-size 128))
-         (barrier (make-immix-line-barrier mature))
+         (rspace (make-region-space memory 0 end :region-size region-size :grain 16 :card-size 256))
+         (barrier (make-iso-g1-barrier rspace))
          (family (progn (bind-write-barrier memory barrier)
-                        (change-class (make-genimmix nursery mature barrier) 'guest-family)))
-         (client (adapter:make-client family memory :class client-class
-                                     :stack-size stack-size)))
-    (install-arrays-and-symbols client)
-    client))
+                        (make-iso-g1-collector rspace barrier :max-eden-regions 2 :tenuring-threshold 2)))
+         (clients nil))
+    (setf (memory-shared-tables memory) tables)
+    (dolist (id actor-ids)
+      (let* ((actor (iso-register-actor family (make-iso-actor id :max-local-regions max-local-regions)))
+             (client (adapter:make-client family memory :class 'guest-runtime
+                                          :stack-size stack-size
+                                          :initargs (list :actor actor :shared-tables tables))))
+        (install-arrays-and-symbols client)
+        (push (cons id client) clients)))
+    (make-instance 'iso-maclina-cluster
+                   :domain domain :memory memory :family family
+                   :actors (nreverse clients))))
+
+(defun cluster-actor (cluster id)
+  (or (cdr (assoc id (cluster-actors cluster) :test #'eql))
+      (error "No actor ~S in cluster" id)))
+
+(defun iso-send-value (from-client to-client value)
+  "Publish VALUE under Iso Strong DLG from FROM-CLIENT and deliver to TO-CLIENT's inbox."
+  (let ((family (adapter:runtime-family from-client)))
+    (unless (eq family (adapter:runtime-family to-client))
+      (error "Actors do not share one Iso+G1 cluster"))
+    (iso-publish-value family value (guest-actor from-client))
+    (setf (aref (guest-inbox to-client) 0) value)
+    value))
+
+(defun cluster-collect-actor (cluster actor-id)
+  "Run an independent actor-local GC on ACTOR-ID without pausing other actors."
+  (let* ((client (cluster-actor cluster actor-id))
+         (family (cluster-family cluster)))
+    (maclina.vm-cross:call-with-execution
+     (adapter::runtime-execution client)
+     (lambda ()
+       (iso-collect-local family (guest-actor client) (adapter:make-client-root-source client))))))
+
+(defun cluster-collect-global (cluster &key (major nil))
+  "Run a global G1 Young/Mixed or Full GC across all actors in CLUSTER."
+  (let ((family (cluster-family cluster))
+        (domain (cluster-domain cluster)))
+    (acquire-protection domain family)
+    (unwind-protect
+         (if major (collect-major family domain) (collect family domain))
+      (unless (eq (collector-phase family) :failed)
+        (release-protection domain family)))))
 
 (defun adapter:make-runtime (&rest arguments)
   "Construct the Clamsara-owned guest runtime; no host-backed guest objects."

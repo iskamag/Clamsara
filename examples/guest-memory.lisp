@@ -5,7 +5,7 @@
            #:initialize-object #:memory-bytes #:copy-count
            #:+cons+ #:+vector+ #:+string+ #:+symbol+ #:+function+ #:+cell+
            #:+module+ #:+package+ #:+bignum+ #:+single-float+ #:+double-float+
-           #:+ratio+ #:+complex+ #:+control+))
+           #:+ratio+ #:+complex+ #:+control+ #:+record+ #:+hash-table+))
 (in-package #:clamsara.guest-memory)
 
 ;;; Every payload word is an unsigned 64-bit integer. No host cons, string,
@@ -37,6 +37,8 @@
   (defconstant +ratio+ 12)
   (defconstant +complex+ 13)
   (defconstant +control+ 14)
+  (defconstant +record+ 15)
+  (defconstant +hash-table+ 16)
   (defconstant +forwarded+ #xffffffffffffffff)
   (defconstant +free+ #xfffffffffffffffe))
 
@@ -112,7 +114,7 @@
   (let ((minimum (if (or (= kind +symbol+) (= kind +function+)) 48 32)))
     (unless (and (<= minimum bytes) (zerop (mod bytes 16)))
       (error "Invalid object extent")))
-  (unless (<= +cons+ kind +control+)
+  (unless (<= +cons+ kind +hash-table+)
     (error "Invalid object kind"))
   (fill (words memory) 2 :start (word-index address) :end (word-index (+ address bytes)))
   (setf (word-at memory address) kind (word-at memory (+ address 8)) bytes)
@@ -124,8 +126,8 @@
     (multiple-value-bind (start end)
         (case kind
           ((#.+cons+ #.+ratio+ #.+complex+) (values 16 32))
-          ((#.+cell+ #.+module+ #.+package+) (values 16 span))
-          ((#.+symbol+ #.+function+) (values 24 span))
+          ((#.+cell+ #.+module+ #.+package+ #.+record+) (values 16 span))
+          ((#.+symbol+ #.+function+ #.+hash-table+) (values 24 span))
           (#.+vector+ (values 24 (+ 24 (* 8 (word-at memory (+ base 16))))))
           ((#.+string+ #.+bignum+ #.+single-float+ #.+double-float+ #.+control+) (values 0 0))
           (otherwise (error "Unknown guest object kind ~D" kind)))

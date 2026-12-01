@@ -24,6 +24,26 @@
    (busy :initform nil :accessor runtime-busy)))
 
 (defclass lisp-domain (hosted-domain) ((client :accessor domain-client)))
+
+;;; Multi-actor scoped domain for G1 and Iso+G1 Maclina simulations.
+(defclass scoped-lisp-domain (scoped-protection-domain)
+  ((clients :initform nil :accessor domain-clients)))
+
+(defun make-scoped-lisp-domain (&key (max-stops 16) (max-readers 64))
+  (make-instance 'scoped-lisp-domain
+                 :stop-owners (make-array max-stops :initial-element nil)
+                 :stop-scopes (make-array max-stops :initial-element nil)
+                 :stop-continues (make-array max-stops :initial-element nil)
+                 :reader-actors (make-array max-readers :initial-element nil)
+                 :reader-epochs (make-array max-readers :element-type '(unsigned-byte 64) :initial-element 0)
+                 :reader-depths (make-array max-readers :element-type 'fixnum :initial-element 0)))
+
+(defclass client-root-source ()
+  ((client :initarg :client :reader root-source-client)))
+
+(defun make-client-root-source (client)
+  (make-instance 'client-root-source :client client))
+
 (defclass root-bridge ()
   ((visitor :initform nil :accessor bridge-visitor)
    (source :initform nil :accessor bridge-source)
@@ -40,12 +60,23 @@
   (setf (bridge-source bridge) source (bridge-active bridge) t)
   (unwind-protect (visit-reference (bridge-visitor bridge) bridge location)
     (setf (bridge-source bridge) nil (bridge-active bridge) nil)))
-(defmethod map-root-references :after ((domain lisp-domain) visitor)
-  (let* ((client (domain-client domain)) (bridge (runtime-bridge client)))
+(defun map-single-client-roots (client visitor)
+  (let ((bridge (runtime-bridge client))
+        (execution (runtime-execution client)))
     (setf (bridge-visitor bridge) visitor)
     (unwind-protect
-         (maclina.vm-cross:map-execution-roots (runtime-execution client) bridge)
+         (maclina.vm-cross:call-with-execution
+          execution
+          (lambda ()
+            (maclina.vm-cross:map-execution-roots execution bridge)))
       (setf (bridge-visitor bridge) nil))))
+(defmethod map-root-references ((source client-root-source) visitor)
+  (map-single-client-roots (root-source-client source) visitor))
+(defmethod map-root-references ((domain scoped-lisp-domain) visitor)
+  (dolist (client (domain-clients domain))
+    (map-single-client-roots client visitor)))
+(defmethod map-root-references :after ((domain lisp-domain) visitor)
+  (map-single-client-roots (domain-client domain) visitor))
 
 ;;; Clostrum's public cell factories and access protocol own global storage.
 ;;; No environment hash tables or VM slots are inspected here.
@@ -198,20 +229,25 @@
           (clostrum:fdefinition client (runtime-environment client) 'makunbound) makunbound))
   (clamsara.lisp-client:install-cons-library client))
 
-(defun make-client (family memory &key (class 'runtime) (stack-size 65536))
+(defun make-client (family memory &key (class 'runtime) (stack-size 65536) initargs)
   "Bind a hosted execution client to supplied collector services.
-The domain must be a LISP-DOMAIN. CLASS can supply another implementation of
-CLAMSARA.LISP-CLIENT's representation operations. No heap geometry is chosen here."
+The domain must be a LISP-DOMAIN or SCOPED-LISP-DOMAIN. CLASS can supply another
+implementation of CLAMSARA.LISP-CLIENT's representation operations."
   (let* ((domain (collector-domain family))
-         (client (make-instance class :family family :memory memory
-                               :actions (coerce (allocation-refill-actions family) 'simple-vector))))
-    (unless (and (typep domain 'lisp-domain) (eq memory (collector-model family)))
+         (client (apply #'make-instance class :family family :memory memory
+                        :actions (coerce (allocation-refill-actions family) 'simple-vector)
+                        initargs)))
+    (unless (and (or (typep domain 'lisp-domain) (typep domain 'scoped-lisp-domain))
+                 (eq memory (collector-model family)))
       (error "Execution domain/model do not match the supplied collector"))
-    (when (slot-boundp domain 'client) (error "Domain already belongs to an execution"))
+    (cond
+      ((typep domain 'lisp-domain)
+       (when (slot-boundp domain 'client) (error "Domain already belongs to an execution"))
+       (setf (domain-client domain) client))
+      ((typep domain 'scoped-lisp-domain)
+       (push client (domain-clients domain))))
     (validate-binding family)
-    (setf (domain-client domain) client
-          (runtime-bridge client)
-          (make-instance 'root-bridge)
+    (setf (runtime-bridge client) (make-instance 'root-bridge)
           (runtime-execution client)
           (maclina.vm-cross:make-execution client :stack-size stack-size))
     (install-language client)
@@ -247,6 +283,16 @@ serialized; guest heap fields admit no foreign captures."
   (clamsara.lisp-client:load-source client path))
 (defun collect-runtime (client &key (major t))
   (when (runtime-busy client) (error "Reentrant Lisp collection"))
-  (maclina.vm-cross:call-with-execution
-   (runtime-execution client)
-   (lambda () (collect-hosted (runtime-family client) :major major))))
+  (let* ((family (runtime-family client))
+         (domain (collector-domain family)))
+    (maclina.vm-cross:call-with-execution
+     (runtime-execution client)
+     (lambda ()
+       (if (typep domain 'hosted-domain)
+           (collect-hosted family :major major)
+           (progn
+             (acquire-protection domain family)
+             (unwind-protect
+                  (if major (collect-major family domain) (collect family domain))
+               (unless (eq (collector-phase family) :failed)
+                 (release-protection domain family)))))))))

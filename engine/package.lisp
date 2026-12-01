@@ -3,7 +3,9 @@
   (:export
    ;; Cold construction and explicit host protection.
    #:protection-domain #:make-local-domain #:domain-owner
-   #:acquire-protection #:release-protection #:abandon-protection #:require-protection
+   #:acquire-protection #:release-protection #:abandon-protection
+   #:require-protection #:require-access
+   #:power-of-two-p #:power-of-two-shift #:exact-shift-index #:shift-start-p
    #:collector #:precise-collector #:collector-model #:collector-domain #:collector-phase
    #:validate-binding #:collect #:collect-body #:collect-major #:collect-major-body
    #:major-collection-supported-p #:begin-collection-mutation #:abort-collection
@@ -23,6 +25,8 @@
    #:valid-request-p #:requests-aligned-p #:requests-cover-p #:allocator-requests
    #:allocation-route-covers-p
    #:allocation-request-valid-p #:reserve #:next-allocated #:allocator-start-p
+   #:allocator-start-stride #:allocator-slot-count #:map-allocator-range
+   #:allocator-tlab-supported-p #:lease-tlab-span #:retire-tlab-span #:tlab-publish-object
    #:release-object #:allocator-reclaimable-p #:prepare-pool-reservation
    #:free-cell-minimum-span #:initialize-free-cell #:free-cell-p #:free-cell-next
    #:bump-allocator #:make-bump-allocator #:bump-cursor #:reset-bump

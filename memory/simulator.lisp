@@ -18,7 +18,12 @@
 (defun check-memory-order (space order)
   (unless (member order '(:relaxed :acquire :release :acq-rel :seq-cst))
     (error 'memory-contract-error :space space
-           :message (format nil "Invalid memory order ~S" order))))
+           :message "Invalid memory order")))
+
+(defun check-byte-count (space bytes)
+  (unless (and (integerp bytes) (>= bytes 0))
+    (error 'memory-contract-error :space space
+           :message "Byte count must be a non-negative integer")))
 
 (defun check-alignment (space address alignment kind)
   (declare (type (unsigned-byte 64) address) (type fixnum alignment))
@@ -33,7 +38,7 @@
 ;;; ---------------------------------------------------------------------------
 (defclass flat-memory-space (atomic-memory)
   ((base :type (unsigned-byte 64) :initarg :base :reader flat-space-base)
-   (limit :type (unsigned-byte 64) :initarg :limit :reader flat-space-limit)
+   (limit :type (integer 0 #x10000000000000000) :initarg :limit :reader flat-space-limit)
    (words :type (simple-array (unsigned-byte 64) (*)) :initarg :words :reader flat-space-words)))
 
 (defun make-flat-memory-space (bytes &key (base 0))
@@ -106,6 +111,7 @@
     (setf (aref (flat-space-words space) (ash off -3)) value)))
 
 (defmethod mem-copy ((space flat-memory-space) destination source bytes)
+  (check-byte-count space bytes)
   (unless (zerop bytes)
     (let ((dst-off (flat-offset space destination bytes :write))
           (src-off (flat-offset space source bytes :read)))
@@ -121,6 +127,7 @@
   (values))
 
 (defmethod mem-move ((space flat-memory-space) destination source bytes)
+  (check-byte-count space bytes)
   (unless (or (zerop bytes) (= destination source))
     (let ((dst-off (flat-offset space destination bytes :write))
           (src-off (flat-offset space source bytes :read)))
@@ -137,6 +144,7 @@
   (values))
 
 (defmethod mem-zero ((space flat-memory-space) address bytes)
+  (check-byte-count space bytes)
   (unless (zerop bytes)
     (let ((off (flat-offset space address bytes :write)))
       (if (and (zerop (logand off 7)) (zerop (logand bytes 7)))
@@ -270,21 +278,24 @@
 
 (defun sim-resolve-page (space address access-kind)
   "Resolve ADDRESS to a SIM-PTE for ACCESS-KIND (:READ or :WRITE).
-Signals UNMAPPED-PAGE-FAULT or PROTECTION-FAULT with a RETRY-ACCESS restart so
-Wonderworld/Claimore fault handlers can install or upgrade mappings in place."
+Invokes CLASSIFY-PAGE-FAULT first so Wonderworld/Claimore adapters can handle
+recoverable faults directly by returning :RETRY; otherwise signals
+UNMAPPED-PAGE-FAULT or PROTECTION-FAULT with a RETRY-ACCESS restart."
   (loop
     (let ((pte (sim-get-pte space address)))
       (cond
         ((or (null pte) (null (sim-pte-frame pte)))
-         (restart-case
-             (error 'unmapped-page-fault :space space :address address :kind access-kind)
-           (retry-access () :report "Retry the faulting memory access after installing a mapping.")))
+         (unless (eq (classify-page-fault space address access-kind) :retry)
+           (restart-case
+               (error 'unmapped-page-fault :space space :address address :kind access-kind)
+             (retry-access () :report "Retry the faulting memory access after installing a mapping."))))
         ((or (eq (sim-pte-protection pte) :none)
              (and (eq access-kind :write) (eq (sim-pte-protection pte) :ro)))
-         (restart-case
-             (error 'protection-fault :space space :address address :kind access-kind
-                    :mode (sim-pte-protection pte))
-           (retry-access () :report "Retry the faulting memory access after upgrading page protection.")))
+         (unless (eq (classify-page-fault space address access-kind) :retry)
+           (restart-case
+               (error 'protection-fault :space space :address address :kind access-kind
+                      :mode (sim-pte-protection pte))
+             (retry-access () :report "Retry the faulting memory access after upgrading page protection."))))
         (t
          (setf (sim-pte-accessed-p pte) t)
          (when (eq access-kind :write) (setf (sim-pte-dirty-p pte) t))
@@ -332,16 +343,19 @@ Wonderworld/Claimore fault handlers can install or upgrade mappings in place."
         (start-pg (sim-page-number space base))
         (count (ash bytes (- (page-shift space)))))
     (dotimes (i count)
-      (unless (gethash (+ start-pg i) ptes)
-        (error 'memory-contract-error :space space :message "Cannot commit unreserved VA range")))
+      (let ((pte (gethash (+ start-pg i) ptes)))
+        (unless pte
+          (error 'memory-contract-error :space space :message "Cannot commit unreserved VA range"))
+        (when (sim-pte-frame pte)
+          (error 'memory-contract-error :space space
+                 :message "Cannot commit already-committed VA page; use PROTECT-PAGES or ZERO-PAGES"))))
     (dotimes (i count)
       (let ((pte (gethash (+ start-pg i) ptes)))
-        (unless (sim-pte-frame pte)
-          (setf (sim-pte-frame pte) (sim-alloc-frame space))
-          (incf (slot-value space 'committed-pages)))
-        (setf (sim-pte-protection pte) protection
+        (setf (sim-pte-frame pte) (sim-alloc-frame space)
+              (sim-pte-protection pte) protection
               (sim-pte-dirty-p pte) nil
-              (sim-pte-accessed-p pte) nil))))
+              (sim-pte-accessed-p pte) nil)
+        (incf (slot-value space 'committed-pages)))))
   (values))
 
 (defmethod decommit-pages ((space simulated-memory-space) base bytes)
@@ -602,7 +616,11 @@ Wonderworld/Claimore fault handlers can install or upgrade mappings in place."
     (setf (aref (sim-frame-words (sim-pte-frame pte)) (ash off -3)) value)))
 
 (defmethod mem-copy ((space simulated-memory-space) destination source bytes)
+  (check-byte-count space bytes)
   (unless (zerop bytes)
+    (unless (and (<= (+ destination bytes) (1+ +u64-mask+))
+                 (<= (+ source bytes) (1+ +u64-mask+)))
+      (error 'memory-contract-error :space space :message "MEM-COPY range overflows 64-bit address space"))
     (when (and (< source (+ destination bytes)) (< destination (+ source bytes)))
       (error 'memory-contract-error :space space :message "MEM-COPY ranges overlap; use MEM-MOVE"))
     (if (and (zerop (logand destination 7)) (zerop (logand source 7)) (zerop (logand bytes 7)))
@@ -613,7 +631,11 @@ Wonderworld/Claimore fault handlers can install or upgrade mappings in place."
   (values))
 
 (defmethod mem-move ((space simulated-memory-space) destination source bytes)
+  (check-byte-count space bytes)
   (unless (or (zerop bytes) (= destination source))
+    (unless (and (<= (+ destination bytes) (1+ +u64-mask+))
+                 (<= (+ source bytes) (1+ +u64-mask+)))
+      (error 'memory-contract-error :space space :message "MEM-MOVE range overflows 64-bit address space"))
     (if (< destination source)
         (dotimes (i bytes)
           (setf (mem-u8 space (+ destination i)) (mem-u8 space (+ source i))))
@@ -622,7 +644,10 @@ Wonderworld/Claimore fault handlers can install or upgrade mappings in place."
   (values))
 
 (defmethod mem-zero ((space simulated-memory-space) address bytes)
+  (check-byte-count space bytes)
   (unless (zerop bytes)
+    (unless (<= (+ address bytes) (1+ +u64-mask+))
+      (error 'memory-contract-error :space space :message "MEM-ZERO range overflows 64-bit address space"))
     (if (and (zerop (logand address 7)) (zerop (logand bytes 7)))
         (loop for off from 0 below bytes by 8 do (setf (mem-u64 space (+ address off)) 0))
         (dotimes (i bytes) (setf (mem-u8 space (+ address i)) 0))))
@@ -663,8 +688,14 @@ Wonderworld/Claimore fault handlers can install or upgrade mappings in place."
 (defmethod mem-atomic-or-u8 ((space simulated-memory-space) address mask order)
   (check-memory-order space order)
   (check-type mask u8)
-  (let ((old (mem-u8 space address)))
-    (setf (mem-u8 space address) (logior old mask))
+  (let* ((pte (sim-resolve-page space address :write))
+         (off (logand address (slot-value space 'page-mask)))
+         (words (sim-frame-words (sim-pte-frame pte)))
+         (idx (ash off -3))
+         (shift (ash (logand off 7) 3))
+         (word (aref words idx))
+         (old (ldb (byte 8 shift) word)))
+    (setf (aref words idx) (dpb (logior old mask) (byte 8 shift) word))
     old))
 
 (defmethod mem-atomic-or-u64 ((space simulated-memory-space) address mask order)

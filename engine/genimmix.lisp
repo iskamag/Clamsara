@@ -167,7 +167,8 @@
          (marks (genimmix-nursery-marks family))
          (cursor (allocator-base nursery))
          (promoted 0) (min-target 0) (max-target 0))
-    (declare (type fixnum cursor promoted min-target max-target))
+    (declare (type fixnum promoted)
+             (type (unsigned-byte 64) min-target max-target))
     ;; Packed marks replace decoding every dead nursery allocation twice.
     ;; Ascending set-bit order equals nursery allocation order.
     (loop
@@ -177,7 +178,7 @@
         (unless present (return (values promoted min-target max-target)))
         (setf cursor next)
         (multiple-value-bind (rebuilt target) (promote-immix-object family reference)
-          (declare (ignore rebuilt) (type fixnum target))
+          (declare (ignore rebuilt) (type (unsigned-byte 64) target))
           (if (zerop promoted)
               (setf min-target target max-target target)
               (setf min-target (min min-target target)

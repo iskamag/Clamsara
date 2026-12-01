@@ -17,22 +17,29 @@
     (collect-major collector roots)
     (release-protection domain collector)))
 
-(defun test-genimmix-raw-va-metadata (use-paged-vm)
+(defun test-genimmix-raw-va-metadata (mode)
   "Full GenImmix using 64-bit raw-word-model, VA side-table raw-bit-marks,
-Tier-1 va-card-barrier, and raw UB64 work-packet-pool."
+Tier-1 va-card-barrier, and raw UB64 work-packet-pool.
+MODE is :FLAT, :PAGED-57BIT, or :HIGH-HALF-64BIT (#xffff800000000000)."
   (let* ((domain (make-scoped-protection-domain))
-         (heap-base (if use-paged-vm #x0001000000000000 0))
-         (meta-base (if use-paged-vm #x0002000000000000 (* 64 1024)))
+         (heap-base (ecase mode
+                      (:flat 0)
+                      (:paged-57bit #x0001000000000000)
+                      (:high-half-64bit #xffff800000000000)))
+         (meta-base (ecase mode
+                      (:flat (* 64 1024))
+                      (:paged-57bit #x0002000000000000)
+                      (:high-half-64bit #xffff900000000000)))
          (nursery-bytes 4096)
          (mature-bytes (* 32 1024))
-         (space (if use-paged-vm
+         (space (if (eq mode :flat)
+                    (make-flat-memory-space (* 80 1024) :base 0)
                     (let ((s (make-simulated-memory-space :page-size 4096)))
                       (reserve-va-range s heap-base (* 64 1024))
                       (commit-pages s heap-base (* 64 1024))
                       (reserve-va-range s meta-base (* 16 1024))
                       (commit-pages s meta-base (* 16 1024))
-                      s)
-                    (make-flat-memory-space (* 80 1024) :base 0)))
+                      s)))
          (model (make-raw-word-model domain space heap-base (+ heap-base nursery-bytes mature-bytes)))
          (nursery (make-bounded-bump-allocator model heap-base (+ heap-base nursery-bytes) 256
                     :requests (make-quantized-requests 16 16 256)))
@@ -170,7 +177,62 @@ Tier-1 va-card-barrier, and raw UB64 work-packet-pool."
                (progn (allocate-via-tlab cheney mutator 4096 :roots roots) nil)
              (heap-exhausted-error (c)
                (and (eq (heap-exhausted-family c) cheney)
-                    (= (heap-exhausted-bytes c) 4096)))))))
+                    (= (heap-exhausted-bytes c) 4096)))))
+    ;; Unleased TLAB returns (NIL NIL), never (0 T); non-positive bytes rejected.
+    (let ((fresh-mutator (make-mutator-context :chunk-bytes 256)))
+      (multiple-value-bind (addr hit) (mutator-tlab-bump fresh-mutator 16)
+        (check (and (null addr) (not hit))))
+      (check (handler-case (progn (mutator-tlab-bump fresh-mutator 0) nil)
+               (clamsara-error () t)))
+      (check (handler-case (progn (mutator-tlab-bump fresh-mutator -16) nil)
+               (clamsara-error () t)))))
+  ;; Verify TLAB on Immix allocator + GenImmix bounded nursery (chunk > object-limit) + pool rejection.
+  (let* ((domain (make-local-domain))
+         (space (make-flat-memory-space (* 72 1024) :base 0))
+         (model (make-raw-word-model domain space 0 (* 72 1024)))
+         (nursery (make-bounded-bump-allocator model 0 4096 64
+                    :requests (make-quantized-requests 16 16 64)))
+         (mature (make-immix-allocator model 4096 (+ 4096 (* 32 1024))
+                                       :grain 16 :line-size 256 :block-size 4096))
+         (immix2 (make-immix-allocator model (+ 4096 (* 32 1024)) (+ 4096 (* 64 1024))
+                                       :grain 16 :line-size 256 :block-size 4096))
+         (pool (make-pool-allocator model (+ 4096 (* 64 1024)) (* 72 1024) 64))
+         (barrier (make-immix-line-barrier mature))
+         (roots (make-vector-roots domain (vector +raw-nil+))))
+    (bind-write-barrier model barrier)
+    (let* ((family (make-genimmix nursery mature barrier :defragment nil))
+           (ms-pool (make-mark-sweep pool))
+           (ms-immix (make-mark-sweep immix2))
+           ;; Chunk size 512 > nursery object-limit 64 (must NOT fail on request-maximum clamp!).
+           (nmut (make-mutator-context :chunk-bytes 512))
+           (imut (make-mutator-context :chunk-bytes 512)))
+      ;; Pool allocator rejects TLAB leasing cleanly.
+      (check (not (allocator-tlab-supported-p pool)))
+      (check (handler-case (progn (allocate-via-tlab ms-pool (make-mutator-context :chunk-bytes 128) 32) nil)
+               (clamsara-error () t)))
+      ;; GenImmix bounded nursery TLAB with alignment filler must NOT inflate allocated-count!
+      (let ((a1 (allocate-via-tlab family nmut 32 :alignment 32 :offset 16 :roots roots)))
+        (format-raw-object model a1 1 2)
+        (check (= (allocated-count nursery) 1))
+        (check (allocator-start-p nursery a1))
+        (when (> a1 0) (check (not (allocator-start-p nursery 0))))
+        (setf (aref (root-values roots) 0) (reference-at model a1)))
+      (retire-tlab family nmut)
+      (collect-once family roots)
+      (check (= (allocated-count mature) 1))
+      ;; Immix allocator TLAB allocates valid starts, maintains count, and sweeps cleanly!
+      (let* ((i1 (allocate-via-tlab ms-immix imut 32 :roots roots))
+             (i2 (allocate-via-tlab ms-immix imut 32 :roots roots))
+             (r1 (format-raw-object model i1 1 2))
+             (r2 (format-raw-object model i2 1 2)))
+        (declare (ignore r2))
+        (check (allocator-start-p immix2 i1))
+        (check (allocator-start-p immix2 i2))
+        (check (= (allocated-count immix2) 2))
+        (retire-tlab ms-immix imut)
+        (setf (aref (root-values roots) 0) r1)
+        (collect-once ms-immix roots)
+        (check (= (allocated-count immix2) 1))))))
 
 (defun test-cas-healing-and-satb ()
   "Atomic CAS barrier law (failed CAS never logs/dirties), healing read barrier, and SATB flush."
@@ -204,14 +266,53 @@ Tier-1 va-card-barrier, and raw UB64 work-packet-pool."
         (flush-satb-buffer satb (lambda (w) (push w seen)))
         (check (equal seen (list b)))
         (check (satb-buffer-empty-p satb)))
-      ;; Healing read barrier atomically repairs forwarded slot.
+      ;; Healing read barrier atomically repairs forwarded slot & single-word CAS forwarding.
       (let ((healer (make-instance 'healing-read-barrier :allocator pool :space space))
-            (dest (reserve pool 32)))
+            (dest (reserve pool 32))
+            (dest2 (reserve pool 32)))
+        (check (not (typep healer 'write-barrier)))
         (copy-object model c dest)
-        (install-forwarding model c dest)
-        (let ((healed (barrier-read healer model slot-loc)))
-          (check (= (reference-address model healed) dest))
-          (check (= (load-reference model slot-loc) healed)))))))
+        (multiple-value-bind (winner won) (try-install-forwarding model c dest)
+          (check (and (= winner dest) won)))
+        ;; Second concurrent worker loses forwarding CAS and sees DEST.
+        (multiple-value-bind (winner won) (try-install-forwarding model c dest2)
+          (check (and (= winner dest) (not won))))
+        ;; Failed CAS with READ-BARRIER heals forwarded observed pointer WITHOUT dirtying/SATB.
+        (clear-dirty-objects barrier)
+        (multiple-value-bind (obs won)
+            (barrier-cas-reference barrier model slot-loc a b
+                                   :satb-buffer satb :read-barrier healer)
+          (check (and (not won) (= (reference-address model obs) dest)))
+          (check (= (load-reference model slot-loc) obs))
+          (check (satb-buffer-empty-p satb))
+          (check (zerop (mem-u8 space 4096)))))
+      ;; Pre-CAS SATB capacity guard: full SATB without flush fails BEFORE mutating slot!
+      (let ((tiny-satb (make-satb-buffer 1)))
+        (satb-record tiny-satb a)
+        (let ((before (load-reference model slot-loc)))
+          (check (handler-case
+                     (progn (barrier-cas-reference barrier model slot-loc before b :satb-buffer tiny-satb) nil)
+                   (clamsara-error () t)))
+          (check (= (load-reference model slot-loc) before))))
+      ;; Verify VA-CARD-BARRIER on POOL-ALLOCATOR scans all dirty objects cleanly without stride drift
+      ;; and rejects card-size < stride.
+      (let* ((pool2 (make-pool-allocator model 5120 7168 32))
+             (barrier2 (make-va-card-barrier space 7168 pool2 :card-size 256))
+             (collector (make-mark-sweep pool2)))
+        (check (handler-case (progn (make-va-card-barrier space 7168 pool2 :card-size 16) nil)
+                 (error () t)))
+        (let* ((p0 (allocate-raw-object pool2 (vector +raw-nil+)))
+               (p1 (allocate-raw-object pool2 (vector p0)))
+               (p2 (allocate-raw-object pool2 (vector p1))))
+          (clear-dirty-objects barrier2)
+          (remember-store barrier2 (reference-address model p1))
+          (remember-store barrier2 (reference-address model p2))
+          (acquire-protection domain collector)
+          (prepare-collection collector)
+          (map-dirty-objects barrier2 collector)
+          (release-protection domain collector)
+          (check (marked-p (mark-storage-of collector) (reference-address model p0)))
+          (check (marked-p (mark-storage-of collector) (reference-address model p1))))))))
 
 (defun test-scoped-protection-epochs-and-termination ()
   "Scoped stops, continuing services, DLG-r reader epochs + TLB shootdown, atomic claim, and termination."
@@ -235,27 +336,56 @@ Tier-1 va-card-barrier, and raw UB64 work-packet-pool."
              (protection-contract-error () t)))
     (release-scoped-protection domain :gc-1)
     (release-scoped-protection domain :gc-2)
-    ;; Reader-quiescence epochs + TLB shootdown.
+    ;; Reader-quiescence epochs (including nesting & non-leaking failure) + TLB shootdown.
     (check (= (current-epoch domain) 0))
+    (check (= (enter-epoch domain :reader-a) 0))
     (check (= (enter-epoch domain :reader-a) 0))
     (check (handler-case
                (progn (advance-and-await-epoch domain :gc-1 :space space
                                                :shootdown-base base :shootdown-bytes 4096)
                       nil)
              (epoch-quiescence-error (c) (= (epoch-error-target c) 1))))
+    ;; Failed advance must NOT permanently bump current-epoch!
+    (check (= (current-epoch domain) 0))
+    ;; Inner leave must NOT make domain quiescent while outer enter is active!
+    (leave-epoch domain :reader-a)
+    (check (not (epoch-quiescent-p domain 1)))
     (leave-epoch domain :reader-a)
     (check (epoch-quiescent-p domain 1))
+    ;; Requesting shootdown on non-TLB-capable space must signal MEMORY-CAPABILITY-ERROR.
+    (let ((flat (make-flat-memory-space 4096 :base 0)))
+      (check (handler-case
+                 (progn (advance-and-await-epoch domain :gc-1 :space flat
+                                                 :shootdown-base 0 :shootdown-bytes 4096)
+                        nil)
+               (memory-capability-error () t))))
     (check (= (advance-and-await-epoch domain :gc-1 :space space
                                        :shootdown-base base :shootdown-bytes 4096)
-              2))
+              1))
     (check (= (tlb-epoch space) 1))
-    ;; Atomic trace-claim-object + producer-aware termination coordinator.
+    ;; Atomic trace-claim-object, bit-63 raw-bit-marks clear/scan, and producer-aware termination.
     (let* ((model (make-raw-word-model domain space base (+ base 4096)))
            (alloc (make-bump-allocator model base (+ base 2048)))
            (marks (make-raw-bit-marks space (+ base 2048) alloc))
            (pool (make-work-packet-pool :packet-count 4 :packet-capacity 4))
            (satb (make-satb-buffer 8))
            (coord (make-termination-coordinator pool)))
+      ;; Bit-63 edge cases on raw-bit-marks (zero 65-bit/127-bit bignum regressions).
+      (let ((bit63-addr (+ base (* 63 8)))
+            (bit64-addr (+ base (* 64 8))))
+        (check (first-mark-p marks bit63-addr))
+        (check (first-mark-p marks bit64-addr))
+        (check (marked-p marks bit63-addr))
+        (check (marked-p marks bit64-addr))
+        (check (= (bit-plane-next-set marks 63) 63))
+        (clear-marks-range marks bit63-addr bit63-addr)
+        (check (not (marked-p marks bit63-addr)))
+        (check (marked-p marks bit64-addr))
+        (clear-marks-range marks base bit64-addr)
+        (check (not (marked-p marks bit64-addr))))
+      ;; Reject empty packet publication.
+      (check (handler-case (progn (publish-full-packet pool (make-work-packet 4)) nil)
+               (clamsara-error () t)))
       (register-satb-buffer coord satb)
       (check (eq (trace-claim-object marks base) :first))
       (check (eq (trace-claim-object marks base) :seen))
@@ -269,17 +399,30 @@ Tier-1 va-card-barrier, and raw UB64 work-packet-pool."
       (dotimes (i 6) (push-pending pool (tag-raw-pointer (+ base (* i 16))) (+ base (* i 16))))
       (check (= (work-packet-pool-full-count pool) 1))
       (check (not (work-terminated-p coord)))
-      ;; Non-empty SATB buffer blocks termination even after packets drain.
+      ;; Non-empty SATB buffer blocks termination even after packets drain & DURING flush!
       (satb-record satb (tag-raw-pointer base))
+      (satb-record satb (tag-raw-pointer (+ base 16)))
       (dotimes (i 6) (check (nth-value 1 (pop-pending pool))))
       (check (not (work-terminated-p coord)))
-      (flush-satb-buffer satb (lambda (w) (declare (ignore w))))
+      ;; Mid-flush error preserves unvisited second entry!
+      (handler-case
+          (flush-satb-buffer satb (lambda (w)
+                                    (check (not (work-terminated-p coord)))
+                                    (when (= w (tag-raw-pointer (+ base 16)))
+                                      (error "abort-second"))))
+        (error () nil))
+      (check (= (satb-buffer-count satb) 1))
+      (check (not (work-terminated-p coord)))
+      (flush-satb-buffer satb (lambda (w)
+                                (check (= w (tag-raw-pointer (+ base 16))))
+                                (check (not (work-terminated-p coord)))))
       (check (work-terminated-p coord)))))
 
 (defun run ()
   (let ((*checks* 0))
-    (test-genimmix-raw-va-metadata nil)
-    (test-genimmix-raw-va-metadata t)
+    (test-genimmix-raw-va-metadata :flat)
+    (test-genimmix-raw-va-metadata :paged-57bit)
+    (test-genimmix-raw-va-metadata :high-half-64bit)
     (test-tier0-pte-dirty-barrier)
     (test-tlab-fastpath-and-refill)
     (test-cas-healing-and-satb)

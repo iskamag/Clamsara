@@ -11,7 +11,7 @@
    (cards :type remembered-storage :initarg :cards :reader generation-cards)
    (pending :type pending-storage :initarg :pending :reader generation-pending)
    (cards-rotated :type boolean :initform nil)
-   (scanning-mature :type (or null (and fixnum (integer 0 *))) :initform nil)))
+   (scanning-mature :type (or null address) :initform nil)))
 
 (defun check-copying-generation (collector)
   (let ((model (collector-model collector))

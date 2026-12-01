@@ -1,13 +1,22 @@
 ;;;; Pure 64-bit tagged-word object model over CLAMSARA.MEMORY-PROTOCOL:MEMORY-SPACE.
 ;;;; Every managed reference is an unboxed (unsigned-byte 64) word — zero host
-;;;; wrapper structs, zero Lisp-vector heap, works on flat or 57-bit paged VM spaces.
+;;;; wrapper structs, zero Lisp-vector heap, works on flat or 57-bit/64-bit paged VM spaces.
+;;;;
+;;;; Header word ABI (64-bit little-endian, 8-byte aligned):
+;;;;   - Normal object header:  low 3 bits = #b000; bits 0..31 = span (multiple of 8, >= 8),
+;;;;                            bits 32..63 = ref-count (< 2^32).
+;;;;   - Atomic forwarding ptr: low 3 bits = #b001; bits 3..63 = canonical 64-bit destination
+;;;;                            (lossless across low-half AND high-half 64-bit VAs, single-word
+;;;;                            atomic install via :RELEASE and load via :ACQUIRE).
+;;;;   - Free pool cell header: #xfffffffffffffffe (low 3 bits = #b110), next link at +8.
 (defpackage #:clamsara.raw-word-model
   (:use #:cl #:clamsara #:clamsara.memory-protocol #:clamsara.concurrency)
   (:export
    #:raw-word-model #:make-raw-word-model #:raw-model-space
    #:raw-model-base #:raw-model-limit
-   #:+raw-nil+ #:+raw-t+ #:+raw-forwarded+ #:+raw-free+
+   #:+raw-nil+ #:+raw-t+ #:+raw-forward-tag+ #:+raw-free+
    #:encode-raw-fixnum #:decode-raw-fixnum #:raw-pointer-p #:tag-raw-pointer
+   #:try-install-forwarding
    #:format-raw-object #:allocate-raw-object
    #:raw-ref-slot #:raw-payload-word #:raw-ref-count
    #:raw-model-copies #:raw-model-scans))
@@ -15,9 +24,10 @@
 
 (defconstant +raw-nil+ #x2)
 (defconstant +raw-t+ #x6)
-(defconstant +raw-forwarded+ #xffffffffffffffff)
+(defconstant +raw-forward-tag+ #x1)
 (defconstant +raw-free+ #xfffffffffffffffe)
 (defconstant +raw-addr-mask+ #xfffffffffffffff8)
+(defconstant +raw-u64-space-limit+ #x10000000000000000)
 
 (defun encode-raw-fixnum (n)
   (declare (type (signed-byte 61) n))
@@ -26,8 +36,8 @@
 (defun decode-raw-fixnum (word)
   (declare (type (unsigned-byte 64) word))
   (unless (zerop (logand word 7))
-    (error "Not a tagged raw fixnum word: #x~X" word))
-  (ash (if (logbitp 63 word) (- word (ash 1 64)) word) -3))
+    (error "Not a tagged raw fixnum word"))
+  (ash (if (logbitp 63 word) (- word +raw-u64-space-limit+) word) -3))
 
 (defun raw-pointer-p (word)
   (and (typep word '(unsigned-byte 64)) (logbitp 0 word)))
@@ -35,20 +45,20 @@
 (defun tag-raw-pointer (address &optional (flavor 1))
   (declare (type (unsigned-byte 64) address))
   (unless (and (zerop (logand address 7)) (member flavor '(1 3 5 7)))
-    (error "Invalid raw pointer address #x~X or flavor ~S" address flavor))
+    (error "Invalid raw pointer address or flavor"))
   (logior address flavor))
 
 (defclass raw-word-model (remembering-model)
   ((space :type memory-space :initarg :space :reader raw-model-space)
    (base :type (unsigned-byte 64) :initarg :base :reader raw-model-base)
-   (limit :type (unsigned-byte 64) :initarg :limit :reader raw-model-limit)
+   (limit :type (integer 1 #x10000000000000000) :initarg :limit :reader raw-model-limit)
    (copies :type (integer 0 *) :initform 0 :reader raw-model-copies)
    (scans :type (integer 0 *) :initform 0 :reader raw-model-scans)))
 
 (defun make-raw-word-model (domain space base limit)
   (unless (and (typep space 'memory-space)
                (typep base '(unsigned-byte 64))
-               (typep limit '(unsigned-byte 64))
+               (typep limit '(integer 1 #x10000000000000000))
                (< base limit)
                (zerop (logand base 7))
                (zerop (logand (- limit base) 7)))
@@ -74,30 +84,73 @@
   (declare (ignore model) (type (unsigned-byte 64) address))
   (logior address 1))
 
+(defun read-raw-header (space address)
+  (declare (type (unsigned-byte 64) address))
+  (if (typep space 'atomic-memory)
+      (mem-atomic-load-u64 space address :acquire)
+      (mem-u64 space address)))
+
 (defmethod object-span ((model raw-word-model) reference)
   (declare (type (unsigned-byte 64) reference))
   (let ((header (mem-u64 (raw-model-space model) (logand reference +raw-addr-mask+))))
+    (unless (zerop (logand header 7))
+      (error "Cannot read object-span of forwarded or free raw header"))
     (ldb (byte 32 0) header)))
 
 (defun raw-ref-count (model reference)
   (declare (type (unsigned-byte 64) reference))
   (let ((header (mem-u64 (raw-model-space model) (logand reference +raw-addr-mask+))))
-    (ldb (byte 31 32) header)))
+    (unless (zerop (logand header 7))
+      (error "Cannot read ref-count of forwarded or free raw header"))
+    (ldb (byte 32 32) header)))
 
 (defmethod forwarded-address ((model raw-word-model) reference)
+  "Single-word acquire load checking low tag #b001 for lossless 64-bit forwarding target."
   (declare (type (unsigned-byte 64) reference))
   (let* ((space (raw-model-space model))
-         (address (logand reference +raw-addr-mask+)))
-    (if (= (mem-u64 space address) +raw-forwarded+)
-        (values (mem-u64 space (+ address 8)) t)
+         (address (logand reference +raw-addr-mask+))
+         (header (read-raw-header space address)))
+    (if (= (logand header 7) +raw-forward-tag+)
+        (values (logand header +raw-addr-mask+) t)
         (values nil nil))))
 
-(defmethod install-forwarding ((model raw-word-model) reference destination)
+(defun try-install-forwarding (model reference destination)
+  "Atomically install a single-word tagged forwarding pointer via :ACQ-REL CAS.
+Returns (VALUES winner-destination won-p): if another worker already forwarded
+REFERENCE, returns the winning destination and NIL."
   (declare (type (unsigned-byte 64) reference destination))
+  (unless (zerop (logand destination 7))
+    (error "Forwarding destination must be 8-byte aligned"))
+  (let* ((space (raw-model-space model))
+         (address (logand reference +raw-addr-mask+))
+         (fwd-word (logior destination +raw-forward-tag+))
+         (header (read-raw-header space address)))
+    (when (= (logand header 7) +raw-forward-tag+)
+      (return-from try-install-forwarding (values (logand header +raw-addr-mask+) nil)))
+    (if (typep space 'atomic-memory)
+        (multiple-value-bind (old won)
+            (mem-cas-u64 space address header fwd-word :acq-rel)
+          (if won
+              (values destination t)
+              (if (= (logand old 7) +raw-forward-tag+)
+                  (values (logand old +raw-addr-mask+) nil)
+                  (error "Unexpected header mutation during forwarding CAS"))))
+        (progn
+          (setf (mem-u64 space address) fwd-word)
+          (values destination t)))))
+
+(defmethod install-forwarding ((model raw-word-model) reference destination)
+  "Single-word atomic release publish of tagged forwarding pointer in header word."
+  (declare (type (unsigned-byte 64) reference destination))
+  (unless (zerop (logand destination 7))
+    (error "Forwarding destination must be 8-byte aligned"))
   (let ((space (raw-model-space model))
-        (address (logand reference +raw-addr-mask+)))
-    (setf (mem-u64 space (+ address 8)) destination
-          (mem-u64 space address) +raw-forwarded+)))
+        (address (logand reference +raw-addr-mask+))
+        (fwd-word (logior destination +raw-forward-tag+)))
+    (if (typep space 'atomic-memory)
+        (mem-atomic-store-u64 space address fwd-word :release)
+        (setf (mem-u64 space address) fwd-word))
+    destination))
 
 (defmethod copy-object ((model raw-word-model) reference destination)
   (declare (type (unsigned-byte 64) reference destination))
@@ -127,7 +180,10 @@
   (raw-model-space model))
 
 (defmethod format-tlab-filler ((model raw-word-model) address bytes)
-  ;; 0-reference inert filler header so dense bump walks step across alignment/tail gaps.
+  ;; 0-reference inert filler header (low 3 bits = 0) so dense bump walks step across gaps.
+  (unless (and (typep bytes 'fixnum) (>= bytes 8) (<= bytes #xfffffff8)
+               (zerop (logand bytes 7)))
+    (error "Invalid raw TLAB filler span"))
   (setf (mem-u64 (raw-model-space model) address) bytes)
   (values))
 
@@ -155,8 +211,11 @@ and PAYLOAD-WORDS zeroed scalar words. Minimum span is 16 bytes."
   (let* ((space (raw-model-space model))
          (min-span (max 16 (ash (+ 1 ref-count payload-words) 3)))
          (actual-span (or span min-span)))
-    (unless (and (>= actual-span min-span) (zerop (logand actual-span 7)))
-      (error "Invalid raw object span ~D (minimum ~D)" actual-span min-span))
+    (unless (and (integerp ref-count) (<= 0 ref-count #xffffffff)
+                 (integerp payload-words) (>= payload-words 0)
+                 (<= min-span actual-span #xfffffff8)
+                 (zerop (logand actual-span 7)))
+      (error "Invalid raw object span or reference count"))
     (setf (mem-u64 space address) (logior actual-span (ash ref-count 32)))
     (dotimes (i ref-count)
       (setf (mem-u64 space (+ address 8 (ash i 3))) +raw-nil+))

@@ -24,6 +24,7 @@
          :initform :free :accessor region-role)
    (owner-actor :type t :initform nil :accessor region-owner-actor)
    (age :type fixnum :initform 0 :accessor region-age)
+   (local-old-p :type boolean :initform nil :accessor region-local-old-p)
    (humongous-span :type fixnum :initform 0 :accessor region-humongous-span)
    (live-bytes :type fixnum :initform 0 :accessor region-live-bytes)
    (marked-bytes :type fixnum :initform 0 :accessor region-marked-bytes)
@@ -53,6 +54,10 @@
    (regions :type simple-vector :initarg :regions :reader region-space-regions)
    (region-count :type (and fixnum (integer 1 *)) :initarg :region-count :reader region-space-count)
    (free-count :type (and fixnum (integer 0 *)) :initarg :free-count :accessor region-space-free-count)
+   ;; O(1) preallocated free-region stack (with bitvector dedup for humongous runs).
+   (free-stack :type (simple-array (unsigned-byte 32) (*)) :initarg :free-stack)
+   (free-sp :type fixnum :initarg :free-sp :accessor region-space-free-sp)
+   (in-free-stack :type simple-bit-vector :initarg :in-free-stack)
    (humongous-threshold :type (and fixnum (integer 1 *)) :initarg :humongous-threshold
                         :reader region-space-humongous-threshold)
    ;; Swappable dual mark bitmaps covering all grain slots across the entire space.
@@ -99,18 +104,23 @@
                              :rset-sparse (make-array +rset-sparse-capacity+ :element-type '(unsigned-byte 32)
                                                       :initial-element 0)
                              :rset-coarse (make-array rcount :element-type 'bit :initial-element 0)))))
-    (admit-allocator
-     (make-instance 'region-space
-                    :model model :base base :limit limit :requests requests
-                    :region-size region-size :region-shift rshift :region-mask (1- region-size)
-                    :region-invert-mask (logand #xffffffffffffffff (lognot (1- region-size)))
-                    :grain grain :grain-shift gshift :grain-mask (1- grain)
-                    :card-size card-size :card-shift cshift
-                    :cards-per-region (ash region-size (- cshift))
-                    :regions regions :region-count rcount :free-count rcount
-                    :humongous-threshold hthresh
-                    :prev-marks (make-array total-grains :element-type 'bit :initial-element 0)
-                    :next-marks (make-array total-grains :element-type 'bit :initial-element 0)))))
+    (let ((free-stack (make-array rcount :element-type '(unsigned-byte 32) :initial-element 0))
+          (in-free (make-array rcount :element-type 'bit :initial-element 1)))
+      (dotimes (i rcount)
+        (setf (aref free-stack i) (- rcount 1 i)))
+      (admit-allocator
+       (make-instance 'region-space
+                      :model model :base base :limit limit :requests requests
+                      :region-size region-size :region-shift rshift :region-mask (1- region-size)
+                      :region-invert-mask (logand #xffffffffffffffff (lognot (1- region-size)))
+                      :grain grain :grain-shift gshift :grain-mask (1- grain)
+                      :card-size card-size :card-shift cshift
+                      :cards-per-region (ash region-size (- cshift))
+                      :regions regions :region-count rcount :free-count rcount
+                      :free-stack free-stack :free-sp rcount :in-free-stack in-free
+                      :humongous-threshold hthresh
+                      :prev-marks (make-array total-grains :element-type 'bit :initial-element 0)
+                      :next-marks (make-array total-grains :element-type 'bit :initial-element 0))))))
 
 (defmethod allocator-start-stride ((rspace region-space)) (region-space-grain rspace))
 (defmethod allocation-capacity ((rspace region-space))
@@ -310,6 +320,7 @@
         (region-tams region) (region-base region)
         (region-prev-tams region) (region-base region)
         (region-age region) 0
+        (region-local-old-p region) nil
         (region-humongous-span region) 0
         (region-live-bytes region) 0
         (region-marked-bytes region) 0
@@ -322,21 +333,55 @@
   (region-rset-clear region)
   region)
 
+(defun region-push-free-index (rspace idx)
+  (declare (type fixnum idx))
+  (let ((in-stack (slot-value rspace 'in-free-stack)))
+    (declare (type simple-bit-vector in-stack))
+    (when (zerop (sbit in-stack idx))
+      (let ((sp (region-space-free-sp rspace))
+            (stack (slot-value rspace 'free-stack)))
+        (declare (type fixnum sp) (type (simple-array (unsigned-byte 32) (*)) stack))
+        (setf (sbit in-stack idx) 1
+              (aref stack sp) idx
+              (region-space-free-sp rspace) (1+ sp))))))
+
+(defun region-pop-free (rspace)
+  "O(1) amortized pop of a :FREE region from RSPACE's preallocated FREE-STACK."
+  (let ((regions (region-space-regions rspace))
+        (stack (slot-value rspace 'free-stack))
+        (in-stack (slot-value rspace 'in-free-stack)))
+    (declare (type simple-vector regions)
+             (type (simple-array (unsigned-byte 32) (*)) stack)
+             (type simple-bit-vector in-stack))
+    (loop
+      (let ((sp (region-space-free-sp rspace)))
+        (declare (type fixnum sp))
+        (when (zerop sp)
+          (return nil))
+        (let* ((next-sp (1- sp))
+               (idx (aref stack next-sp)))
+          (setf (region-space-free-sp rspace) next-sp
+                (sbit in-stack idx) 0)
+          (let ((r (svref regions idx)))
+            (when (eq (region-role r) :free)
+              (return r))))))))
+
+(defun %acquire-free-region (rspace role owner-actor)
+  "Fixed-arity O(1) amortized claim of one :FREE region from RSPACE."
+  (when (zerop (region-space-free-count rspace))
+    (return-from %acquire-free-region nil))
+  (let ((r (region-pop-free rspace)))
+    (when r
+      (reset-region-fields r role owner-actor)
+      (decf (region-space-free-count rspace))
+      r)))
+
 (defun acquire-free-region (rspace role &key owner-actor)
   "Claim one :FREE region from RSPACE and assign it ROLE."
-  (when (zerop (region-space-free-count rspace))
-    (return-from acquire-free-region nil))
-  (let ((regions (region-space-regions rspace)))
-    (declare (type simple-vector regions))
-    (dotimes (i (length regions) nil)
-      (let ((r (svref regions i)))
-        (when (eq (region-role r) :free)
-          (reset-region-fields r role owner-actor)
-          (decf (region-space-free-count rspace))
-          (return r))))))
+  (%acquire-free-region rspace role owner-actor))
 
-(defun acquire-humongous-regions (rspace span-bytes &key owner-actor)
-  "Reserve contiguous :FREE regions spanning SPAN-BYTES for a humongous object.
+(defun %acquire-humongous-regions (rspace span-bytes owner-actor)
+  "Fixed-arity reserve of contiguous :FREE regions spanning SPAN-BYTES for a humongous object.
 Returns (VALUES start-region address) or (VALUES NIL NIL)."
   (unless (and (typep span-bytes 'fixnum) (plusp span-bytes))
     (error "Humongous span-bytes must be a positive fixnum"))
@@ -348,7 +393,7 @@ Returns (VALUES start-region address) or (VALUES NIL NIL)."
          (total (length regions)))
     (declare (type fixnum rsize rshift rmask needed total) (type simple-vector regions))
     (when (> needed (region-space-free-count rspace))
-      (return-from acquire-humongous-regions (values nil nil)))
+      (return-from %acquire-humongous-regions (values nil nil)))
     (let ((run-start nil) (run-len 0))
       (declare (type fixnum run-len))
       (dotimes (i total)
@@ -359,7 +404,7 @@ Returns (VALUES start-region address) or (VALUES NIL NIL)."
               (when (= run-len needed) (return)))
             (setf run-start nil run-len 0)))
       (unless (= run-len needed)
-        (return-from acquire-humongous-regions (values nil nil)))
+        (return-from %acquire-humongous-regions (values nil nil)))
       (let ((head (svref regions run-start)))
         (reset-region-fields head :humongous-start owner-actor)
         (setf (region-humongous-span head) needed
@@ -373,6 +418,11 @@ Returns (VALUES start-region address) or (VALUES NIL NIL)."
         (region-set-start rspace head (region-base head))
         (values head (region-base head))))))
 
+(defun acquire-humongous-regions (rspace span-bytes &key owner-actor)
+  "Reserve contiguous :FREE regions spanning SPAN-BYTES for a humongous object.
+Returns (VALUES start-region address) or (VALUES NIL NIL)."
+  (%acquire-humongous-regions rspace span-bytes owner-actor))
+
 (defun release-single-region (rspace region)
   (let ((count (region-allocated-objects region)))
     (when (plusp count)
@@ -381,6 +431,7 @@ Returns (VALUES start-region address) or (VALUES NIL NIL)."
     (retire-region (allocator-model rspace) (region-base region) (region-cursor region)))
   (clear-region-marks rspace region)
   (reset-region-fields region :free nil)
+  (region-push-free-index rspace (region-index region))
   (incf (region-space-free-count rspace))
   (values))
 
@@ -504,6 +555,36 @@ Returns (VALUES start-region address) or (VALUES NIL NIL)."
                    (card-start (+ base (ash card-idx cshift)))
                    (src (region-of rspace card-start)))
               (unless (or (region-in-cset-p src) (eq (region-role src) :free))
+                (map-region-card-objects rspace src card-start (+ card-start csize) visitor))))))))
+
+(defun map-region-rset-local-objects (rspace target-region actor-id visitor)
+  "Scan ONLY non-CSet :LOCAL source objects owned by ACTOR-ID remembered by TARGET-REGION's RSet.
+Safe during an independent scoped actor-local GC without touching shared G1 or foreign actor regions!"
+  (let ((regions (region-space-regions rspace))
+        (base (allocator-base rspace))
+        (cshift (region-space-card-shift rspace))
+        (csize (region-space-card-size rspace)))
+    (declare (type simple-vector regions) (type fixnum cshift csize))
+    (if (region-rset-coarse-p target-region)
+        (let ((coarse (slot-value target-region 'rset-coarse)))
+          (declare (type simple-bit-vector coarse))
+          (loop for src-idx = (position 1 coarse) then (position 1 coarse :start (1+ src-idx))
+                while src-idx do
+            (let ((src (svref regions src-idx)))
+              (when (and (eq (region-role src) :local)
+                         (eql (region-owner-actor src) actor-id)
+                         (not (region-in-cset-p src)))
+                (scan-region-objects rspace src visitor)))))
+        (let ((sparse (slot-value target-region 'rset-sparse))
+              (count (slot-value target-region 'rset-sparse-count)))
+          (declare (type (simple-array (unsigned-byte 32) (*)) sparse) (type fixnum count))
+          (dotimes (i count)
+            (let* ((card-idx (aref sparse i))
+                   (card-start (+ base (ash card-idx cshift)))
+                   (src (region-of rspace card-start)))
+              (when (and (eq (region-role src) :local)
+                         (eql (region-owner-actor src) actor-id)
+                         (not (region-in-cset-p src)))
                 (map-region-card-objects rspace src card-start (+ card-start csize) visitor))))))))
 
 ;;; Basic NEXT-ALLOCATED / MAP-ALLOCATOR-RANGE support over the whole REGION-SPACE

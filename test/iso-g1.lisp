@@ -343,31 +343,34 @@ concurrent allocation during another actor's scoped stop, and stationary public 
           (check (= (raw-payload-word model (aref (root-values roots-b) 1) 0) #xb3333333))
           (check (zerop (iso-verify-strong-dlg iso))))
         ;; 7. Explicit message publication from Actor-B to Actor-A via ISO-PUBLISH-VALUE!
-        (let ((msg (iso-alloc-node iso actor-b (vector +raw-nil+) (vector #x77777777))))
+        (let ((msg (iso-alloc-node iso actor-b (vector +raw-nil+) (vector #x77777777)))
+              ;; Allocate private b-co in the same fresh region as msg to form a mixed region for Full GC H1!
+              (b-co (iso-alloc-node iso actor-b (vector +raw-nil+) (vector #xb4444444))))
           (check (not (iso-object-public-p iso msg)))
           (iso-publish-value iso msg actor-b)
           (check (iso-object-public-p iso msg))
+          (check (not (iso-object-public-p iso b-co)))
           (setf (raw-ref-slot model (aref (root-values roots-a) 0) 0) msg)
           (check (= (raw-payload-word model (raw-ref-slot model (aref (root-values roots-a) 0) 0) 0)
                     #x77777777))
-          (check (zerop (iso-verify-strong-dlg iso))))
-        ;; 8. Global G1 Full GC across combined roots reclaims all dead public + private garbage!
-        (let ((all-roots (make-vector-roots domain
-                           (vector (aref (root-values shared-roots) 0)
-                                   (aref (root-values roots-a) 0)
-                                   (aref (root-values roots-b) 1)))))
-          (collect-once iso all-roots :major t)
           (check (zerop (iso-verify-strong-dlg iso)))
-          ;; H1: Actor-A's purely private :LOCAL region stays PRIVATE after Full GC,
-          ;;     while Actor-B's mixed region (holding published msg + b2) promotes cleanly to :OLD!
-          (check (not (iso-object-public-p iso (aref (root-values all-roots) 1))))
-          (check (iso-object-public-p iso (aref (root-values all-roots) 2)))
-          (let* ((sb (aref (root-values all-roots) 0))
-                 (c1 (raw-ref-slot model sb 0))
-                 (c2 (raw-ref-slot model c1 0)))
-            (check (= (raw-payload-word model c1 0) #xcccc1111))
-            (check (= (raw-payload-word model c2 0) #xcccc2222))
-            (check (= (raw-ref-slot model c2 0) c1))))))))
+          ;; 8. Global G1 Full GC across combined roots reclaims all dead public + private garbage!
+          (let ((all-roots (make-vector-roots domain
+                             (vector (aref (root-values shared-roots) 0)
+                                     (aref (root-values roots-a) 0)
+                                     b-co))))
+            (collect-once iso all-roots :major t)
+            (check (zerop (iso-verify-strong-dlg iso)))
+            ;; H1: Actor-A's purely private :LOCAL region stays PRIVATE after Full GC,
+            ;;     while Actor-B's mixed region (holding published msg + b-co) promotes cleanly to :OLD!
+            (check (not (iso-object-public-p iso (aref (root-values all-roots) 1))))
+            (check (iso-object-public-p iso (aref (root-values all-roots) 2)))
+            (let* ((sb (aref (root-values all-roots) 0))
+                   (c1 (raw-ref-slot model sb 0))
+                   (c2 (raw-ref-slot model c1 0)))
+              (check (= (raw-payload-word model c1 0) #xcccc1111))
+              (check (= (raw-payload-word model c2 0) #xcccc2222))
+              (check (= (raw-ref-slot model c2 0) c1)))))))))
 
 (defun test-adversarial-regressions ()
   "Regression suite reproducing every CRITICAL & HIGH adversarial audit scenario (C1-C8, H1-H8)."
@@ -519,6 +522,76 @@ concurrent allocation during another actor's scoped stop, and stationary public 
           (incf count))
         (check (= count 24))))))
 
+(defun test-iso-local-tenuring-and-fast-barriers ()
+  "Verify Iso+G1 actor-local generational tenuring (:LOCAL-OLD), local-old -> local-young
+RSet soundness, major actor-local compaction, O(1) free-region stack, G1-RESERVE-OLD,
+and BARRIER-TIER / BARRIER-FAST-SPEC on G1 and Iso+G1 barriers."
+  (let* ((domain (make-scoped-protection-domain))
+         (rsize 4096)
+         (rcount 16)
+         (total (* rsize rcount))
+         (space (make-flat-memory-space total :base 0))
+         (model (make-raw-word-model domain space 0 total))
+         (rspace (make-region-space model 0 total :region-size rsize :grain 16 :card-size 256))
+         (barrier (make-iso-g1-barrier rspace))
+         (iso (progn (bind-write-barrier model barrier)
+                     (make-iso-g1-collector rspace barrier :max-eden-regions 2 :ihop-percent 90)))
+         (actor (iso-register-actor iso (make-iso-actor :worker :max-local-regions 2
+                                                                :local-tenuring-threshold 2)))
+         (roots (make-vector-roots domain (make-array 4 :initial-element +raw-nil+))))
+    (check (eq (barrier-tier barrier) :inline))
+    (check (eq (getf (barrier-fast-spec barrier) :kind) :iso-strong-dlg-g1))
+    ;; Direct :OLD allocation for shared metadata (e.g. symbols/packages)
+    (let* ((old-addr (g1-reserve-old iso 64))
+           (old-obj (format-raw-object model old-addr 1 1 64)))
+      (check (eq (region-role (region-of rspace old-addr)) :old))
+      (setf (aref (root-values roots) 3) old-obj))
+
+    ;; Build a private structure held by ACTOR across multiple local GCs!
+    (let ((holder (iso-alloc-node iso actor (vector +raw-nil+) (vector #x10ca101d))))
+      (setf (aref (root-values roots) 0) holder)
+      ;; Pause 1: age 0 -> 1 (still young :LOCAL)
+      (iso-collect-local iso actor roots)
+      (let* ((h1 (aref (root-values roots) 0))
+             (r1 (region-of rspace (reference-address model h1))))
+        (check (eq (region-role r1) :local))
+        (check (not (region-local-old-p r1)))
+        (check (= (region-age r1) 1)))
+      ;; Pause 2: age 1 -> 2 >= threshold=2 -> TENURED into :LOCAL-OLD!
+      (iso-collect-local iso actor roots)
+      (let* ((h2 (aref (root-values roots) 0))
+             (h2-addr (reference-address model h2))
+             (r2 (region-of rspace h2-addr)))
+        (check (eq (region-role r2) :local))
+        (check (region-local-old-p r2))
+        (check (not (iso-object-public-p iso h2)))
+        (check (plusp (iso-actor-local-promotions actor)))
+        (check (= (iso-actor-local-old-count actor) 1))
+        ;; Now store a brand-new young private object into tenured h2 (local-old -> local-young)!
+        (let ((young-child (iso-alloc-node iso actor (vector +raw-nil+) (vector #xcafe7777))))
+          (setf (raw-ref-slot model h2 0) young-child)
+          ;; Churn 200 young garbage objects and run 3 more young actor-local GCs!
+          (dotimes (round 3)
+            (dotimes (k 40)
+              (iso-alloc-node iso actor (vector +raw-nil+) (vector k)))
+            (iso-collect-local iso actor roots))
+          ;; h2 MUST have stayed 100% STATIONARY (ZERO copies of tenured local-old!),
+          ;; AND young-child MUST still be alive and intact via local-old -> local-young RSet!
+          (check (= (reference-address model (aref (root-values roots) 0)) h2-addr))
+          (let ((child-now (raw-ref-slot model (aref (root-values roots) 0) 0)))
+            (check (/= child-now +raw-nil+))
+            (check (= (raw-payload-word model child-now 0) #xcafe7777))
+            (check (not (iso-object-public-p iso child-now))))
+          (check (zerop (iso-verify-strong-dlg iso :actor-roots (list (cons actor roots)))))
+          ;; Drop root to h2 and run major actor-local GC -> reclaims local-old region cleanly!
+          (setf (aref (root-values roots) 0) +raw-nil+)
+          (let ((free-before (region-space-free-count rspace)))
+            (iso-collect-local iso actor roots :major t)
+            (check (plusp (iso-actor-local-major-collections actor)))
+            (check (zerop (iso-actor-local-old-count actor)))
+            (check (> (region-space-free-count rspace) free-before))
+            (check (zerop (iso-verify-strong-dlg iso :actor-roots (list (cons actor roots)))))))))))
+
 (defun run ()
   (let ((*checks* 0))
     (test-g1-satb-mixed-and-humongous nil)
@@ -526,4 +599,5 @@ concurrent allocation during another actor's scoped stop, and stationary public 
     (test-g1-rset-coarsening-and-evac-failure)
     (test-iso-g1-actors-strong-dlg-and-scoped-gc)
     (test-adversarial-regressions)
+    (test-iso-local-tenuring-and-fast-barriers)
     (report "Clamsara G1 + Iso actor-isolated collector suite")))

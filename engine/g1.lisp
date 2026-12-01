@@ -29,6 +29,13 @@
                  :satb-words (make-array satb-capacity :element-type '(unsigned-byte 64)
                                          :initial-element 0)))
 
+(defmethod barrier-tier ((barrier g1-barrier)) :inline)
+(defmethod barrier-fast-spec ((barrier g1-barrier))
+  (let ((rspace (g1-barrier-space barrier)))
+    (list :kind :g1-satb-xor-rset
+          :space rspace
+          :region-invert-mask (region-space-invert-mask rspace)
+          :card-shift (region-space-card-shift rspace))))
 (defmethod barrier-covers-p ((barrier g1-barrier) (allocator region-space))
   (eq (g1-barrier-space barrier) allocator))
 (defmethod barrier-covers-model-p ((barrier g1-barrier) (model object-model))
@@ -61,14 +68,23 @@
   (when (and (<= (allocator-base rspace) src-addr) (< src-addr (allocator-limit rspace))
              (<= (allocator-base rspace) dst-addr) (< dst-addr (allocator-limit rspace))
              (not (same-region-p rspace src-addr dst-addr)))
-    (let ((src-region (region-of rspace src-addr))
-          (dst-region (region-of rspace dst-addr)))
-      (unless (or (eq (region-role src-region) :eden)
-                  (eq (region-role src-region) :survivor)
-                  (eq (region-role src-region) :free)
-                  (eq (region-role dst-region) :free))
+    (let* ((src-region (region-of rspace src-addr))
+           (dst-region (region-of rspace dst-addr))
+           (src-role (region-role src-region))
+           (dst-role (region-role dst-region)))
+      (unless (or (eq src-role :eden)
+                  (eq src-role :survivor)
+                  (eq src-role :free)
+                  (eq dst-role :free)
+                  ;; Purely-private young :LOCAL -> young :LOCAL edges are always collected
+                  ;; together in the next actor-local young pause; skip RSet insertion!
+                  (and (eq src-role :local)
+                       (not (region-local-old-p src-region))
+                       (eq dst-role :local)
+                       (not (region-local-old-p dst-region))
+                       (zerop (region-public-count dst-region))))
         ;; Normalize humongous continuation targets to their head region.
-        (when (eq (region-role dst-region) :humongous-cont)
+        (when (eq dst-role :humongous-cont)
           (let ((regions (region-space-regions rspace)))
             (loop while (eq (region-role dst-region) :humongous-cont) do
               (setf dst-region (svref regions (1- (region-index dst-region)))))))
@@ -253,8 +269,8 @@
       (when (eq (region-role (svref regions i)) :eden)
         (incf n)))))
 
-(defun g1-reserve (family bytes &optional owner)
-  "Reserve BYTES in G1: objects > humongous-threshold allocate contiguous humongous
+(defun %g1-reserve (family bytes owner)
+  "Fixed-arity G1 allocation: objects > humongous-threshold allocate contiguous humongous
 regions directly; smaller objects bump-allocate in Eden. Returns (VALUES addr T) or (NIL NIL)."
   (let* ((rspace (g1-space family))
          (domain (collector-domain family))
@@ -264,19 +280,54 @@ regions directly; smaller objects bump-allocate in Eden. Returns (VALUES addr T)
       (error "Invalid G1 allocation extent"))
     (if (> bytes (region-space-humongous-threshold rspace))
         ;; Direct humongous allocation (tams = base, so implicitly live if mark active).
-        (multiple-value-bind (head addr) (acquire-humongous-regions rspace bytes)
+        (multiple-value-bind (head addr) (%acquire-humongous-regions rspace bytes nil)
           (if head (values addr t) (values nil nil)))
         ;; Ordinary Eden allocation.
         (let ((eden (g1-current-eden family)))
           (when (and eden (<= bytes (region-bump-available eden)))
-            (return-from g1-reserve (region-reserve rspace eden bytes)))
+            (return-from %g1-reserve (region-reserve rspace eden bytes)))
           ;; Need a fresh Eden region if budget permits.
           (when (< (g1-eden-count rspace) (slot-value family 'max-eden-regions))
-            (let ((fresh (acquire-free-region rspace :eden)))
+            (let ((fresh (%acquire-free-region rspace :eden nil)))
               (when fresh
                 (setf (g1-current-eden family) fresh)
-                (return-from g1-reserve (region-reserve rspace fresh bytes)))))
+                (return-from %g1-reserve (region-reserve rspace fresh bytes)))))
           (values nil nil)))))
+
+(defun g1-reserve (family bytes &optional owner)
+  "Reserve BYTES in G1: objects > humongous-threshold allocate contiguous humongous
+regions directly; smaller objects bump-allocate in Eden. Returns (VALUES addr T) or (NIL NIL)."
+  (%g1-reserve family bytes owner))
+
+(defun %g1-reserve-old (family bytes owner)
+  "Fixed-arity direct :OLD (or humongous) allocation for long-lived shared metadata
+(e.g. interned symbols/packages), avoiding spurious :EDEN RSet coarsening."
+  (let* ((rspace (g1-space family))
+         (domain (collector-domain family))
+         (gmask (region-space-grain-mask rspace)))
+    (require-access domain owner)
+    (unless (and (typep bytes 'fixnum) (plusp bytes) (zerop (logand bytes gmask)))
+      (error "Invalid G1 old allocation extent"))
+    (if (> bytes (region-space-humongous-threshold rspace))
+        (multiple-value-bind (head addr) (%acquire-humongous-regions rspace bytes nil)
+          (if head (values addr t) (values nil nil)))
+        (let ((old (g1-current-old family)))
+          (when (and old (not (region-in-cset-p old)) (<= bytes (region-bump-available old)))
+            (multiple-value-bind (addr ok) (region-reserve rspace old bytes)
+              (when ok
+                (incf (region-live-bytes old) bytes)
+                (return-from %g1-reserve-old (values addr t)))))
+          (let ((fresh (%acquire-free-region rspace :old nil)))
+            (when fresh
+              (setf (g1-current-old family) fresh)
+              (multiple-value-bind (addr ok) (region-reserve rspace fresh bytes)
+                (when ok
+                  (incf (region-live-bytes fresh) bytes)
+                  (return-from %g1-reserve-old (values addr t))))))
+          (values nil nil)))))
+
+(defun g1-reserve-old (family bytes &optional owner)
+  (%g1-reserve-old family bytes owner))
 
 ;;; 5. Work Stack Helpers (Mark & Evacuation)
 (defun g1-mark-push (family address)
@@ -521,7 +572,7 @@ reclaim dead old/humongous regions, and arm Mixed evacuation if garbage exists."
               (when ok
                 (incf (region-live-bytes old) bytes)
                 (return-from g1-alloc-evac-target (values addr old)))))
-          (let ((fresh (acquire-free-region rspace :old)))
+          (let ((fresh (%acquire-free-region rspace :old nil)))
             (when fresh
               (setf (g1-current-old family) fresh)
               (multiple-value-bind (addr ok) (region-reserve rspace fresh bytes)
@@ -533,7 +584,7 @@ reclaim dead old/humongous regions, and arm Mixed evacuation if garbage exists."
             (when (and surv (not (region-in-cset-p surv)) (<= bytes (region-bump-available surv)))
               (multiple-value-bind (addr ok) (region-reserve rspace surv bytes)
                 (when ok (return-from g1-alloc-evac-target (values addr surv)))))
-            (let ((fresh (acquire-free-region rspace :survivor)))
+            (let ((fresh (%acquire-free-region rspace :survivor nil)))
               (when fresh
                 (setf (g1-current-survivor family) fresh)
                 (multiple-value-bind (addr ok) (region-reserve rspace fresh bytes)
@@ -797,7 +848,7 @@ reclaim dead old/humongous regions, and arm Mixed evacuation if garbage exists."
           (incf (slot-value family 'humongous-reclaimed))
           (incf reclaimed))))))
 
-(defun g1-evacuate-pause (family roots &key initial-mark)
+(defun %g1-evacuate-pause (family roots initial-mark)
   (let* ((rspace (g1-space family))
          (regions (region-space-regions rspace))
          (allow-mixed (and (not initial-mark)
@@ -819,7 +870,7 @@ reclaim dead old/humongous regions, and arm Mixed evacuation if garbage exists."
                    (or initial-mark
                        (>= (g1-old-occupancy-percent rspace) (slot-value family 'ihop-percent))))
           (g1-begin-mark-snapshot family roots))
-        (return-from g1-evacuate-pause (values)))
+        (return-from %g1-evacuate-pause (values)))
       ;; 1. Scan external roots.
       (map-root-references roots family)
       ;; 2. Scan incoming RSets of every CSet region (non-CSet sources only).
@@ -852,11 +903,14 @@ reclaim dead old/humongous regions, and arm Mixed evacuation if garbage exists."
                      (>= (g1-old-occupancy-percent rspace) (slot-value family 'ihop-percent))))
         (g1-begin-mark-snapshot family roots)))))
 
+(defun g1-evacuate-pause (family roots &key initial-mark)
+  (%g1-evacuate-pause family roots initial-mark))
+
 ;;; 8. Standard CLAMSARA Collector Entry Points (COLLECT = Young/Mixed, COLLECT-MAJOR = Full GC)
 (defmethod collect-body ((family g1-collector) roots)
   (let ((im (slot-value family 'initial-mark-requested)))
     (setf (slot-value family 'initial-mark-requested) nil)
-    (g1-evacuate-pause family roots :initial-mark im)))
+    (%g1-evacuate-pause family roots im)))
 
 (defgeneric g1-full-gc-region-survived (family region)
   (:documentation "Finalize a non-empty non-humongous region surviving Full GC mark+sweep.

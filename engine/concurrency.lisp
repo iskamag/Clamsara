@@ -23,8 +23,10 @@
   (length (the (simple-array (unsigned-byte 64) (*)) (slot-value buffer 'words))))
 
 (defun satb-buffer-empty-p (buffer)
-  (and (zerop (slot-value buffer 'count))
-       (zerop (slot-value buffer 'flushing))))
+  (let ((empty (and (zerop (slot-value buffer 'count))
+                    (zerop (slot-value buffer 'flushing)))))
+    (memory-fence-primitive :acquire)
+    empty))
 
 (defun satb-ensure-space (buffer &optional on-full)
   "Guarantee at least one free slot in BUFFER before a mutator commits a CAS/store."
@@ -48,6 +50,7 @@
     (declare (type (simple-array (unsigned-byte 64) (*)) words) (type fixnum count))
     (setf (aref words count) word
           (slot-value buffer 'count) (1+ count))
+    (memory-fence-primitive :release)
     word))
 
 (defun flush-satb-buffer (buffer visitor)
@@ -126,7 +129,7 @@ READ-BARRIER is supplied."))
          (values old t))
         (t
          (values (if (typep read-barrier 'healing-read-barrier)
-                     (heal-forwarded-word space model addr old)
+                     (heal-forwarded-slot read-barrier model location old)
                      old)
                  nil))))))
 
@@ -181,10 +184,14 @@ Returns (VALUES start T) on fast-path hit, or (VALUES NIL NIL) on TLAB miss."
       (error 'clamsara-error :message "Allocation request violates TLAB allocator request language"))
     (let* ((cursor (mutator-tlab-cursor mutator))
            (limit (mutator-tlab-limit mutator))
+           (stride (allocator-start-stride alloc))
            (start (if (and (= alignment 8) (zerop offset))
                       cursor
                       (align-with-offset cursor alignment offset)))
            (end (+ start bytes)))
+      (unless (zerop (logand start (1- stride)))
+        (error 'clamsara-error
+               :message "TLAB aligned start violates allocator start-stride alignment"))
       (if (<= end limit)
           (progn
             ;; Aligning past CURSOR on a dense bump allocator leaves an unstarted gap;
@@ -332,7 +339,7 @@ Returns (VALUES start T) on fast-path hit, or (VALUES NIL NIL) on TLAB miss."
 
 (defun %treiber-push (heads head-idx next-links pkt-idx)
   "Lock-free ABA-safe 32-bit-version-tagged Treiber stack push."
-  (declare (type (simple-array (unsigned-byte 64) (4)) heads)
+  (declare (type (simple-array (unsigned-byte 64) (5)) heads)
            (type (simple-array (unsigned-byte 32) (*)) next-links)
            (type fixnum head-idx pkt-idx))
   (loop
@@ -347,7 +354,7 @@ Returns (VALUES start T) on fast-path hit, or (VALUES NIL NIL) on TLAB miss."
 
 (defun %treiber-pop (heads head-idx next-links)
   "Lock-free ABA-safe 32-bit-version-tagged Treiber stack pop."
-  (declare (type (simple-array (unsigned-byte 64) (4)) heads)
+  (declare (type (simple-array (unsigned-byte 64) (5)) heads)
            (type (simple-array (unsigned-byte 32) (*)) next-links)
            (type fixnum head-idx))
   (loop
@@ -368,14 +375,16 @@ Returns (VALUES start T) on fast-path hit, or (VALUES NIL NIL) on TLAB miss."
    (packets :type simple-vector :initarg :packets)
    (next-links :type (simple-array (unsigned-byte 32) (*)) :initarg :next-links)
    ;; heads[0] = empty Treiber head, heads[1] = full Treiber head,
-   ;; heads[2] = atomic full-count,  heads[3] = atomic empty-count
-   (heads :type (simple-array (unsigned-byte 64) (4)) :initarg :heads)
+   ;; heads[2] = atomic full-count,  heads[3] = atomic empty-count,
+   ;; heads[4] = monotonic activity-epoch (bumped on worker-enter & publish-full-packet!)
+   (heads :type (simple-array (unsigned-byte 64) (5)) :initarg :heads)
    (local-packet :type (or null work-packet) :initarg :local-packet)
    (total-capacity :type (and fixnum (integer 1 *)) :initarg :total-capacity)))
 
 (defun work-packet-pool-full-count (pool)
-  (memory-fence-primitive :acquire)
-  (aref (the (simple-array (unsigned-byte 64) (4)) (slot-value pool 'heads)) 2))
+  (let ((n (aref (the (simple-array (unsigned-byte 64) (5)) (slot-value pool 'heads)) 2)))
+    (memory-fence-primitive :acquire)
+    n))
 
 (defun make-work-packet-pool (&key (packet-count 16) (packet-capacity 512))
   (unless (and (typep packet-count 'fixnum) (plusp packet-count)
@@ -384,11 +393,12 @@ Returns (VALUES start T) on fast-path hit, or (VALUES NIL NIL) on TLAB miss."
   (let ((packets (make-array packet-count :initial-element nil))
         (next-links (make-array packet-count :element-type '(unsigned-byte 32)
                                 :initial-element +treiber-empty+))
-        (heads (make-array 4 :element-type '(unsigned-byte 64) :initial-element 0)))
+        (heads (make-array 5 :element-type '(unsigned-byte 64) :initial-element 0)))
     (setf (aref heads 0) +treiber-empty+
           (aref heads 1) +treiber-empty+
           (aref heads 2) 0
-          (aref heads 3) 0)
+          (aref heads 3) 0
+          (aref heads 4) 0)
     (dotimes (i packet-count)
       (setf (svref packets i) (make-work-packet packet-capacity i)))
     ;; Packets 0 .. packet-count-2 start on the empty Treiber stack; packet-count-1 is local-packet.
@@ -439,7 +449,8 @@ Returns (VALUES start T) on fast-path hit, or (VALUES NIL NIL) on TLAB miss."
     (error 'clamsara-error :message "Cannot publish an empty or non-packet entry"))
   (let ((idx (%work-packet-pool-index pool packet))
         (heads (slot-value pool 'heads)))
-    ;; Increment full-count BEFORE pushing so work-terminated-p never observes a transient 0!
+    ;; Bump activity-epoch & full-count BEFORE pushing so work-terminated-p never misses a packet!
+    (%atomic-inc-u64 heads 4)
     (%atomic-inc-u64 heads 2)
     (%treiber-push heads 1 (slot-value pool 'next-links) idx))
   (values))
@@ -544,7 +555,8 @@ Returns (VALUES start T) on fast-path hit, or (VALUES NIL NIL) on TLAB miss."
   buffer)
 
 (defun worker-enter (coordinator)
-  "Lock-free atomic worker enter via hardware CAS."
+  "Lock-free atomic worker enter via hardware CAS (bumps activity-epoch for race-free termination)."
+  (%atomic-inc-u64 (slot-value (termination-pool coordinator) 'heads) 4)
   (%atomic-inc-u64 (slot-value coordinator 'active-word) 0))
 
 (defun worker-leave (coordinator)
@@ -555,14 +567,16 @@ Returns (VALUES start T) on fast-path hit, or (VALUES NIL NIL) on TLAB miss."
     next))
 
 (defun work-terminated-p (coordinator)
-  "Producer-aware lock-free termination: true iff no active workers, no queued packets, and all SATB buffers empty."
-  (memory-fence-primitive :seq-cst)
-  (let ((pool (termination-pool coordinator)))
+  "Producer-aware lock-free linearizable termination: validates activity-epoch unchanged across
+checking active-workers==0, full-count==0, empty full-stack, empty local-packet, and empty SATBs."
+  (let* ((pool (termination-pool coordinator))
+         (heads (slot-value pool 'heads))
+         (v1 (aref (the (simple-array (unsigned-byte 64) (5)) heads) 4)))
+    (declare (type (simple-array (unsigned-byte 64) (5)) heads))
+    (memory-fence-primitive :seq-cst)
     (and (zerop (termination-active-workers coordinator))
          (zerop (work-packet-pool-full-count pool))
-         (= +treiber-empty+ (ldb (byte 32 0) (aref (the (simple-array (unsigned-byte 64) (4))
-                                                        (slot-value pool 'heads))
-                                                   1)))
+         (= +treiber-empty+ (ldb (byte 32 0) (aref heads 1)))
          (let ((local (slot-value pool 'local-packet)))
            (or (null local) (zerop (work-packet-count local))))
          (let ((bufs (slot-value coordinator 'satb-buffers))
@@ -570,4 +584,7 @@ Returns (VALUES start T) on fast-path hit, or (VALUES NIL NIL) on TLAB miss."
            (declare (type simple-vector bufs) (type fixnum n))
            (dotimes (i n t)
              (unless (satb-buffer-empty-p (svref bufs i))
-               (return nil)))))))
+               (return nil))))
+         (progn
+           (memory-fence-primitive :seq-cst)
+           (= v1 (aref heads 4))))))

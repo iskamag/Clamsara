@@ -146,10 +146,11 @@
         (rsize (region-space-size rspace)))
     (unless (and (typep min-bytes 'fixnum) (plusp min-bytes)
                  (typep target-bytes 'fixnum) (<= min-bytes target-bytes)
-                 (<= min-bytes hthresh)
                  (zerop (logand min-bytes gmask))
                  (zerop (logand target-bytes gmask)))
       (error "Invalid REGION-SPACE TLAB span request"))
+    (when (> min-bytes hthresh)
+      (return-from lease-tlab-span (values nil nil nil)))
     (let ((want (min target-bytes rsize))
           (cur (region-space-tlab-region rspace)))
       (when cur

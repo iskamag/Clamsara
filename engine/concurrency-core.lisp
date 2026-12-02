@@ -8,7 +8,7 @@
    #:satb-buffer #:make-satb-buffer #:satb-buffer-count #:satb-buffer-capacity
    #:satb-buffer-empty-p #:satb-record #:flush-satb-buffer
    #:barrier-tier #:barrier-fast-spec #:read-barrier #:barrier-read
-   #:healing-read-barrier #:healing-barrier-space
+   #:healing-read-barrier #:healing-barrier-space #:heal-forwarded-slot
    #:model-memory-space #:barrier-cas-reference
    #:mutator-context #:make-mutator-context #:mutator-tlab-cursor #:mutator-tlab-limit
    #:mutator-tlab-chunk-bytes #:mutator-tlab-allocator #:mutator-barrier-buffer
@@ -99,11 +99,21 @@
               word))
         word)))
 
+(defgeneric heal-forwarded-slot (barrier model location observed)
+  (:documentation "Heal a forwarded OBSERVED reference at LOCATION; specialized by collectors
+such as Claimore that must maintain edge/RC metadata when healing."))
+
+(defmethod heal-forwarded-slot ((barrier healing-read-barrier) (model object-model) location observed)
+  (heal-forwarded-word (healing-barrier-space barrier)
+                       model
+                       (reference-location-address model location)
+                       observed))
+
 (defmethod barrier-read ((barrier healing-read-barrier) (model object-model) location)
   (let* ((space (healing-barrier-space barrier))
          (addr (reference-location-address model location))
          (word (mem-atomic-load-u64 space addr :acquire)))
-    (heal-forwarded-word space model addr word)))
+    (heal-forwarded-slot barrier model location word)))
 
 (defgeneric model-memory-space (model)
   (:documentation "Return the underlying raw MEMORY-SPACE for a raw-memory OBJECT-MODEL, or NIL."))
@@ -145,8 +155,9 @@
 
 (defgeneric current-epoch (domain))
 (defmethod current-epoch ((domain epoch-domain))
-  (memory-fence-primitive :acquire)
-  (aref (the (simple-array (unsigned-byte 64) (2)) (slot-value domain 'epoch-words)) 0))
+  (let ((val (aref (the (simple-array (unsigned-byte 64) (2)) (slot-value domain 'epoch-words)) 0)))
+    (memory-fence-primitive :acquire)
+    val))
 
 (defclass scoped-protection-domain (protection-domain epoch-domain)
   ((stop-owners :type simple-vector :initarg :stop-owners)
@@ -406,8 +417,12 @@
       (loop
         (let ((cur (aref depths slot)))
           (cond
-            ((<= cur 1)
-             (when (= cur (cas-u64-vector depths slot cur +epoch-slot-claiming+))
+            ((zerop cur)
+             (error 'protection-contract-error :domain domain :message "Actor is not inside an epoch"))
+            ((= cur +epoch-slot-claiming+)
+             nil)
+            ((= cur 1)
+             (when (= cur (cas-u64-vector depths slot 1 +epoch-slot-claiming+))
                (setf (svref actors slot) nil)
                (memory-fence-primitive :seq-cst)
                (cas-u64-vector depths slot +epoch-slot-claiming+ 0)
@@ -439,19 +454,25 @@
   (unless owner
     (error 'protection-contract-error :domain domain
            :message "Epoch advance requires a non-NIL owner"))
-  (let* ((ewords (slot-value domain 'epoch-words))
-         (cur (aref ewords 0))
-         (target (the (unsigned-byte 64) (1+ cur))))
+  (when (or shootdown-base shootdown-bytes)
+    (unless (and space shootdown-base shootdown-bytes)
+      (error 'protection-contract-error :domain domain
+             :message "TLB shootdown requires SPACE, SHOOTDOWN-BASE, and SHOOTDOWN-BYTES"))
+    (require-capability space 'tlb-shootdown-capability))
+  ;; Atomically publish TARGET first so no concurrent ENTER-EPOCH can enter CUR after
+  ;; quiescence verification begins; roll back if an existing reader still holds < TARGET.
+  (let ((ewords (slot-value domain 'epoch-words)))
     (declare (type (simple-array (unsigned-byte 64) (2)) ewords))
-    (unless (epoch-quiescent-p domain target)
-      (error 'epoch-quiescence-error :domain domain :target-epoch target
-             :message "Active readers still hold a prior epoch"))
-    (when (or shootdown-base shootdown-bytes)
-      (unless (and space shootdown-base shootdown-bytes)
-        (error 'protection-contract-error :domain domain
-               :message "TLB shootdown requires SPACE, SHOOTDOWN-BASE, and SHOOTDOWN-BYTES"))
-      (require-capability space 'tlb-shootdown-capability)
-      (shootdown-tlb space shootdown-base shootdown-bytes :scope :all))
-    (cas-u64-vector ewords 0 cur target)
-    (memory-fence-primitive :seq-cst)
-    target))
+    (loop
+      (let* ((cur (aref ewords 0))
+             (target (the (unsigned-byte 64) (1+ cur))))
+        (when (= cur (cas-u64-vector ewords 0 cur target))
+          (memory-fence-primitive :seq-cst)
+          (unless (epoch-quiescent-p domain target)
+            (cas-u64-vector ewords 0 target cur)
+            (memory-fence-primitive :seq-cst)
+            (error 'epoch-quiescence-error :domain domain :target-epoch target
+                   :message "Active readers still hold a prior epoch"))
+          (when (or shootdown-base shootdown-bytes)
+            (shootdown-tlb space shootdown-base shootdown-bytes :scope :all))
+          (return target))))))

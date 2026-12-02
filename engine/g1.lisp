@@ -83,12 +83,17 @@
                        (eq dst-role :local)
                        (not (region-local-old-p dst-region))
                        (zerop (region-public-count dst-region))))
-        ;; Normalize humongous continuation targets to their head region.
-        (when (eq dst-role :humongous-cont)
-          (let ((regions (region-space-regions rspace)))
-            (loop while (eq (region-role dst-region) :humongous-cont) do
-              (setf dst-region (svref regions (1- (region-index dst-region)))))))
-        (region-rset-add-card rspace dst-region (card-index-of rspace src-addr))))))
+        ;; Normalize humongous continuation targets to their head region without SETQ-widening.
+        (let ((target-region
+                (if (eq dst-role :humongous-cont)
+                    (let ((regions (region-space-regions rspace)))
+                      (loop for idx of-type fixnum from (1- (region-index dst-region)) downto 0 do
+                        (let ((cand (region-at regions idx)))
+                          (unless (eq (region-role cand) :humongous-cont)
+                            (return cand)))))
+                    dst-region)))
+          (region-rset-add-card rspace (the heap-region target-region)
+                                (card-index-of rspace src-addr)))))))
 
 (defmethod record-reference-post-store ((barrier g1-barrier) (model object-model)
                                         location old-value new-value)
@@ -131,9 +136,9 @@
   (let ((regions (region-space-regions rspace))
         (b (or builder (make-instance 'g1-rset-builder :rspace rspace :model (allocator-model rspace)))))
     (dotimes (i (length regions))
-      (region-rset-clear (svref regions i)))
+      (region-rset-clear (region-at regions i)))
     (dotimes (i (length regions))
-      (let ((r (svref regions i)))
+      (let ((r (region-at regions i)))
         (unless (member (region-role r) '(:free :eden :survivor :humongous-cont))
           (map-region-card-objects rspace r (region-base r) (region-limit r) b))))))
 
@@ -266,7 +271,7 @@
   (let ((regions (region-space-regions rspace)) (n 0))
     (declare (type simple-vector regions) (type fixnum n))
     (dotimes (i (length regions) n)
-      (when (eq (region-role (svref regions i)) :eden)
+      (when (eq (region-role (region-at regions i)) :eden)
         (incf n)))))
 
 (defun %g1-reserve (family bytes owner)
@@ -411,7 +416,7 @@ regions directly; smaller objects bump-allocate in Eden. Returns (VALUES addr T)
   (let ((regions (region-space-regions rspace)) (used 0))
     (declare (type simple-vector regions) (type fixnum used))
     (dotimes (i (length regions))
-      (let ((role (region-role (svref regions i))))
+      (let ((role (region-role (region-at regions i))))
         (when (or (eq role :old) (eq role :humongous-start) (eq role :humongous-cont))
           (incf used))))
     (floor (* used 100) (length regions))))
@@ -427,7 +432,7 @@ regions directly; smaller objects bump-allocate in Eden. Returns (VALUES addr T)
           (slot-value family 'mark-work-overflow) nil
           (g1-barrier-satb-count barrier) 0)
     (dotimes (i (length regions))
-      (let* ((r (svref regions i))
+      (let* ((r (region-at regions i))
              (role (region-role r)))
         (setf (region-marked-bytes r) 0)
         (if (or (eq role :old) (eq role :humongous-start))
@@ -439,7 +444,7 @@ regions directly; smaller objects bump-allocate in Eden. Returns (VALUES addr T)
     ;; Seed from roots + all surviving young/local objects that may reference pre-TAMS old objects.
     (when roots (map-root-references roots mvis))
     (dotimes (i (length regions))
-      (let ((r (svref regions i)))
+      (let ((r (region-at regions i)))
         (when (or (eq (region-role r) :survivor) (eq (region-role r) :eden) (eq (region-role r) :local))
           (map-region-card-objects rspace r (region-base r) (region-limit r) mvis))))))
 
@@ -567,28 +572,34 @@ reclaim dead old/humongous regions, and arm Mixed evacuation if garbage exists."
   (let ((rspace (g1-space family)))
     (if to-old-p
         (let ((old (g1-current-old family)))
-          (when (and old (not (region-in-cset-p old)) (<= bytes (region-bump-available old)))
-            (multiple-value-bind (addr ok) (region-reserve rspace old bytes)
-              (when ok
-                (incf (region-live-bytes old) bytes)
-                (return-from g1-alloc-evac-target (values addr old)))))
+          (when old
+            (let ((old (the heap-region old)))
+              (when (and (not (region-in-cset-p old)) (<= bytes (region-bump-available old)))
+                (multiple-value-bind (addr ok) (region-reserve rspace old bytes)
+                  (when ok
+                    (incf (region-live-bytes old) bytes)
+                    (return-from g1-alloc-evac-target (values addr old)))))))
           (let ((fresh (%acquire-free-region rspace :old nil)))
             (when fresh
-              (setf (g1-current-old family) fresh)
-              (multiple-value-bind (addr ok) (region-reserve rspace fresh bytes)
-                (when ok
-                  (incf (region-live-bytes fresh) bytes)
-                  (return-from g1-alloc-evac-target (values addr fresh)))))))
+              (let ((fresh (the heap-region fresh)))
+                (setf (g1-current-old family) fresh)
+                (multiple-value-bind (addr ok) (region-reserve rspace fresh bytes)
+                  (when ok
+                    (incf (region-live-bytes fresh) bytes)
+                    (return-from g1-alloc-evac-target (values addr fresh))))))))
         (progn
           (let ((surv (g1-current-survivor family)))
-            (when (and surv (not (region-in-cset-p surv)) (<= bytes (region-bump-available surv)))
-              (multiple-value-bind (addr ok) (region-reserve rspace surv bytes)
-                (when ok (return-from g1-alloc-evac-target (values addr surv)))))
+            (when surv
+              (let ((surv (the heap-region surv)))
+                (when (and (not (region-in-cset-p surv)) (<= bytes (region-bump-available surv)))
+                  (multiple-value-bind (addr ok) (region-reserve rspace surv bytes)
+                    (when ok (return-from g1-alloc-evac-target (values addr surv)))))))
             (let ((fresh (%acquire-free-region rspace :survivor nil)))
               (when fresh
-                (setf (g1-current-survivor family) fresh)
-                (multiple-value-bind (addr ok) (region-reserve rspace fresh bytes)
-                  (when ok (return-from g1-alloc-evac-target (values addr fresh)))))))
+                (let ((fresh (the heap-region fresh)))
+                  (setf (g1-current-survivor family) fresh)
+                  (multiple-value-bind (addr ok) (region-reserve rspace fresh bytes)
+                    (when ok (return-from g1-alloc-evac-target (values addr fresh))))))))
           ;; Survivor failed -> fall back to promoting to Old!
           (return-from g1-alloc-evac-target (g1-alloc-evac-target family bytes t))))
     (values nil nil)))
@@ -608,7 +619,7 @@ reclaim dead old/humongous regions, and arm Mixed evacuation if garbage exists."
     (setf (g1-current-eden family) nil
           (g1-current-survivor family) nil)
     (dotimes (i (length regions))
-      (let* ((r (svref regions i))
+      (let* ((r (region-at regions i))
              (role (region-role r)))
         (setf (region-in-cset-p r) nil
               (region-evac-failed-p r) nil)
@@ -626,17 +637,17 @@ reclaim dead old/humongous regions, and arm Mixed evacuation if garbage exists."
     (when allow-mixed
       ;; Zero-consing in-place insertion sort by lowest live-bytes (Garbage-First)!
       (loop for i from 1 below cand-count do
-        (let* ((key (svref scratch i))
+        (let* ((key (region-at scratch i))
                (key-live (region-live-bytes key))
                (j (1- i)))
-          (loop while (and (>= j 0) (> (region-live-bytes (svref scratch j)) key-live)) do
+          (loop while (and (>= j 0) (> (region-live-bytes (region-at scratch j)) key-live)) do
             (setf (svref scratch (1+ j)) (svref scratch j))
             (decf j))
           (setf (svref scratch (1+ j)) key)))
       (let ((max-old (slot-value family 'mixed-cset-max)))
         (dotimes (i cand-count)
           (when (>= mixed-count max-old) (return))
-          (let ((r (svref scratch i)))
+          (let ((r (region-at scratch i)))
             (when (and (plusp budget) (plusp mixed-count)
                        (> (+ planned-bytes (region-live-bytes r)) budget))
               (return))
@@ -694,7 +705,7 @@ reclaim dead old/humongous regions, and arm Mixed evacuation if garbage exists."
             (if (evacuation-permitted-p model value)
                 (multiple-value-bind (dest dest-region) (g1-alloc-evac-target family span to-old)
                   (if dest
-                      (progn
+                      (let ((dest-region (the heap-region dest-region)))
                         (begin-collection-mutation family)
                         (copy-object model value dest)
                         (multiple-value-bind (winner won)
@@ -795,7 +806,7 @@ reclaim dead old/humongous regions, and arm Mixed evacuation if garbage exists."
       (setf (slot-value family 'evac-work-overflow) nil)
       (let ((regions (region-space-regions rspace)))
         (dotimes (i (length regions))
-          (let ((r (svref regions i)))
+          (let ((r (region-at regions i)))
             (cond
               ((and (not (region-in-cset-p r))
                     (or (eq (region-role r) :survivor) (eq (region-role r) :old)))
@@ -840,7 +851,7 @@ reclaim dead old/humongous regions, and arm Mixed evacuation if garbage exists."
          (href (slot-value family 'humongous-referenced))
          (reclaimed 0))
     (dotimes (i (length regions) reclaimed)
-      (let ((r (svref regions i)))
+      (let ((r (region-at regions i)))
         (when (and (eq (region-role r) :humongous-start)
                    (zerop (sbit href i))
                    (region-rset-empty-p r))
@@ -875,7 +886,7 @@ reclaim dead old/humongous regions, and arm Mixed evacuation if garbage exists."
       (map-root-references roots family)
       ;; 2. Scan incoming RSets of every CSet region (non-CSet sources only).
       (dotimes (i (length regions))
-        (let ((r (svref regions i)))
+        (let ((r (region-at regions i)))
           (when (region-in-cset-p r)
             (map-region-rset-objects rspace r family))))
       ;; 3. Drain copied destinations transitively.
@@ -883,7 +894,7 @@ reclaim dead old/humongous regions, and arm Mixed evacuation if garbage exists."
       ;; 4. Retire emptied CSet regions (or finalize evac-failed pinned regions).
       (begin-collection-mutation family)
       (dotimes (i (length regions))
-        (let ((r (svref regions i)))
+        (let ((r (region-at regions i)))
           (when (region-in-cset-p r)
             (if (region-evac-failed-p r)
                 (g1-finalize-evac-failed-region family r)

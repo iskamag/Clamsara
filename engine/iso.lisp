@@ -73,7 +73,7 @@
     (declare (type simple-vector regions) (type fixnum gshift))
     (setf (slot-value v 'overflow) nil)
     (dotimes (i (length regions))
-      (let ((r (svref regions i)))
+      (let ((r (region-at regions i)))
         (when (and (eq (region-role r) :local) (plusp (region-public-count r)))
           (let ((pbits (region-public-bits r))
                 (rbase (region-base r)))
@@ -344,10 +344,11 @@ or storing into a shared root."
 (defun iso-actor-acquire-local-region (family actor local-old-p age)
   (let ((fresh (%acquire-free-region (g1-space family) :local (iso-actor-id actor))))
     (when fresh
-      (setf (region-local-old-p fresh) local-old-p
-            (region-age fresh) age)
-      (iso-actor-track-region actor fresh))
-    fresh))
+      (let ((fresh (the heap-region fresh)))
+        (setf (region-local-old-p fresh) local-old-p
+              (region-age fresh) age)
+        (iso-actor-track-region actor fresh)
+        fresh))))
 
 (defun iso-actor-rebuild-owned (family actor)
   (let* ((rspace (g1-space family))
@@ -436,32 +437,40 @@ private data genuinely exceeds MAX-LOCAL-REGIONS), a fresh :LOCAL region may be 
   (let ((rspace (g1-space family)))
     (if promote-p
         (let ((old (iso-actor-current-local-old actor)))
-          (when (and old (not (region-in-cset-p old)) (<= bytes (region-bump-available old)))
-            (multiple-value-bind (addr ok) (region-reserve rspace old bytes)
-              (when ok (return-from iso-local-alloc-target (values addr old)))))
+          (when old
+            (let ((old (the heap-region old)))
+              (when (and (not (region-in-cset-p old)) (<= bytes (region-bump-available old)))
+                (multiple-value-bind (addr ok) (region-reserve rspace old bytes)
+                  (when ok (return-from iso-local-alloc-target (values addr old)))))))
           (let ((fresh (iso-actor-acquire-local-region family actor t
                                                        (iso-actor-local-tenuring-threshold actor))))
             (when fresh
-              (setf (iso-actor-current-local-old actor) fresh)
-              (multiple-value-bind (addr ok) (region-reserve rspace fresh bytes)
-                (when ok (return-from iso-local-alloc-target (values addr fresh)))))))
+              (let ((fresh (the heap-region fresh)))
+                (setf (iso-actor-current-local-old actor) fresh)
+                (multiple-value-bind (addr ok) (region-reserve rspace fresh bytes)
+                  (when ok (return-from iso-local-alloc-target (values addr fresh))))))))
         (progn
           (let ((cur (iso-actor-evac-young actor)))
-            (when (and cur (not (region-in-cset-p cur)) (<= bytes (region-bump-available cur)))
-              (when (> next-age (region-age cur))
-                (setf (region-age cur) next-age))
-              (multiple-value-bind (addr ok) (region-reserve rspace cur bytes)
-                (when ok (return-from iso-local-alloc-target (values addr cur)))))
+            (when cur
+              (let ((cur (the heap-region cur)))
+                (when (and (not (region-in-cset-p cur)) (<= bytes (region-bump-available cur)))
+                  (when (> next-age (region-age cur))
+                    (setf (region-age cur) next-age))
+                  (multiple-value-bind (addr ok) (region-reserve rspace cur bytes)
+                    (when ok (return-from iso-local-alloc-target (values addr cur)))))))
             (let ((fresh (iso-actor-acquire-local-region family actor nil next-age)))
               (when fresh
-                (setf (iso-actor-evac-young actor) fresh)
-                (multiple-value-bind (addr ok) (region-reserve rspace fresh bytes)
-                  (when ok (return-from iso-local-alloc-target (values addr fresh)))))))
+                (let ((fresh (the heap-region fresh)))
+                  (setf (iso-actor-evac-young actor) fresh)
+                  (multiple-value-bind (addr ok) (region-reserve rspace fresh bytes)
+                    (when ok (return-from iso-local-alloc-target (values addr fresh))))))))
           ;; Fallback: if 0 free regions remain, try existing non-CSet local-old before pinning!
           (let ((old (iso-actor-current-local-old actor)))
-            (when (and old (not (region-in-cset-p old)) (<= bytes (region-bump-available old)))
-              (multiple-value-bind (addr ok) (region-reserve rspace old bytes)
-                (when ok (return-from iso-local-alloc-target (values addr old))))))))
+            (when old
+              (let ((old (the heap-region old)))
+                (when (and (not (region-in-cset-p old)) (<= bytes (region-bump-available old)))
+                  (multiple-value-bind (addr ok) (region-reserve rspace old bytes)
+                    (when ok (return-from iso-local-alloc-target (values addr old))))))))))
     (values nil nil)))
 
 (defun iso-local-pin-in-place (actor rspace region addr gidx)
@@ -513,8 +522,9 @@ private data genuinely exceeds MAX-LOCAL-REGIONS), a fresh :LOCAL region may be 
                     ;; (NEVER call iso-publish-graph mid-evacuation while tombstones exist!).
                     (iso-local-pin-in-place actor rspace region addr gidx)
                     (return-from iso-local-trace-reference value))
-                  (when (and (not (region-local-old-p region)) (region-local-old-p dest-region))
-                    (incf (slot-value actor 'local-promotions)))
+                  (let ((dest-region (the heap-region dest-region)))
+                    (when (and (not (region-local-old-p region)) (region-local-old-p dest-region))
+                      (incf (slot-value actor 'local-promotions))))
                   (copy-object model value dest)
                   (install-forwarding model value dest)
                   (iso-actor-evac-push actor dest)
@@ -659,7 +669,7 @@ long-lived private survivors into actor-local :LOCAL-OLD regions to eliminate co
          (rspace (g1-space family))
          (actor-id (iso-actor-id actor))
          (visitor (slot-value actor 'local-visitor))
-         (stop-owner (slot-value actor 'stop-owner))
+         (stop-owner (the cons (slot-value actor 'stop-owner)))
          (stop-scope (slot-value actor 'stop-scope))
          (owned (slot-value actor 'owned-regions))
          (cset (slot-value actor 'cset-scratch))
@@ -692,7 +702,7 @@ long-lived private survivors into actor-local :LOCAL-OLD regions to eliminate co
              (let ((ocount (slot-value actor 'owned-count)))
                (declare (type fixnum ocount))
                (dotimes (i ocount)
-                 (let ((r (svref owned i)))
+                 (let ((r (region-at owned i)))
                    (when (or do-major
                              (not (region-local-old-p r))
                              ;; Mixed local-old region must hand off public objects to G1 :OLD!
@@ -707,7 +717,7 @@ long-lived private survivors into actor-local :LOCAL-OLD regions to eliminate co
                (map-root-references actor-roots visitor)
                (when (and (not do-major) (plusp oc))
                  (dotimes (i cset-count)
-                   (map-region-rset-local-objects rspace (svref cset i) actor-id visitor)))
+                   (map-region-rset-local-objects rspace (region-at cset i) actor-id visitor)))
                ;; Drain evacuated/pinned private objects transitively until both
                ;; evac-work and overflow are completely empty!
                (let ((model (collector-model family)))
@@ -721,7 +731,7 @@ long-lived private survivors into actor-local :LOCAL-OLD regions to eliminate co
                    (setf (slot-value actor 'evac-work-overflow) nil)
                    (let ((ocount (slot-value actor 'owned-count)))
                      (dotimes (i ocount)
-                       (let ((r (svref owned i)))
+                       (let ((r (region-at owned i)))
                          (cond
                            ((not (region-in-cset-p r))
                             (map-region-card-objects rspace r (region-base r) (region-limit r) visitor))
@@ -729,7 +739,7 @@ long-lived private survivors into actor-local :LOCAL-OLD regions to eliminate co
                             (iso-scan-local-evac-failed family actor r visitor))))))))
                ;; Finalize all CSet regions belonging strictly to ACTOR (O(cset-count)!).
                (dotimes (i cset-count)
-                 (let ((r (svref cset i)))
+                 (let ((r (region-at cset i)))
                    (setf (svref cset i) nil)
                    (cond
                      ((region-evac-failed-p r)

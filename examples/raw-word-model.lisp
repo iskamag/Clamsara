@@ -66,15 +66,12 @@
   (declare (type fixnum idx))
   (let ((stats (slot-value model 'stats)))
     (declare (type (simple-array (unsigned-byte 64) (2)) stats))
-    #+sbcl
     (loop
       (let* ((old (aref stats idx))
-             (new (logand (1+ old) #xffffffffffffffff))
-             (prev (sb-ext:cas (aref stats idx) old new)))
+             (new (ldb (byte 64 0) (1+ old)))
+             (prev (cas-u64-vector stats idx old new)))
         (when (= prev old)
-          (return new))))
-    #-sbcl
-    (incf (aref stats idx))))
+          (return new))))))
 
 (defun make-raw-word-model (domain space base limit)
   (unless (and (typep space 'memory-space)
@@ -94,7 +91,7 @@
 (defmethod reference-address ((model raw-word-model) value)
   (declare (ignore model))
   (if (and (typep value '(unsigned-byte 64)) (logbitp 0 value))
-      (values (logand value +raw-addr-mask+) t)
+      (values (logandc2 value 7) t)
       (values nil nil)))
 
 (defmethod rebuild-reference ((model raw-word-model) original address)
@@ -113,14 +110,14 @@
 
 (defmethod object-span ((model raw-word-model) reference)
   (declare (type (unsigned-byte 64) reference))
-  (let ((header (read-raw-header (raw-model-space model) (logand reference +raw-addr-mask+))))
+  (let ((header (read-raw-header (raw-model-space model) (logandc2 reference 7))))
     (unless (zerop (logand header 7))
       (error "Cannot read object-span of forwarded or free raw header"))
     (ldb (byte 32 0) header)))
 
 (defun raw-ref-count (model reference)
   (declare (type (unsigned-byte 64) reference))
-  (let ((header (read-raw-header (raw-model-space model) (logand reference +raw-addr-mask+))))
+  (let ((header (read-raw-header (raw-model-space model) (logandc2 reference 7))))
     (unless (zerop (logand header 7))
       (error "Cannot read ref-count of forwarded or free raw header"))
     (ldb (byte 32 32) header)))
@@ -129,10 +126,10 @@
   "Single-word acquire load checking low tag #b001 for lossless 64-bit forwarding target."
   (declare (type (unsigned-byte 64) reference))
   (let* ((space (raw-model-space model))
-         (address (logand reference +raw-addr-mask+))
+         (address (logandc2 reference 7))
          (header (read-raw-header space address)))
     (if (= (logand header 7) +raw-forward-tag+)
-        (values (logand header +raw-addr-mask+) t)
+        (values (logandc2 header 7) t)
         (values nil nil))))
 
 (defmethod try-install-forwarding ((model raw-word-model) reference destination)
@@ -143,18 +140,18 @@ REFERENCE, returns the winning destination and NIL."
   (unless (zerop (logand destination 7))
     (error "Forwarding destination must be 8-byte aligned"))
   (let* ((space (raw-model-space model))
-         (address (logand reference +raw-addr-mask+))
+         (address (logandc2 reference 7))
          (fwd-word (logior destination +raw-forward-tag+))
          (header (read-raw-header space address)))
     (when (= (logand header 7) +raw-forward-tag+)
-      (return-from try-install-forwarding (values (logand header +raw-addr-mask+) nil)))
+      (return-from try-install-forwarding (values (logandc2 header 7) nil)))
     (if (typep space 'atomic-memory)
         (multiple-value-bind (old won)
             (mem-cas-u64 space address header fwd-word :acq-rel)
           (if won
               (values destination t)
               (if (= (logand old 7) +raw-forward-tag+)
-                  (values (logand old +raw-addr-mask+) nil)
+                  (values (logandc2 old 7) nil)
                   (error "Unexpected header mutation during forwarding CAS"))))
         (progn
           (setf (mem-u64 space address) fwd-word)
@@ -166,7 +163,7 @@ REFERENCE, returns the winning destination and NIL."
   (unless (zerop (logand destination 7))
     (error "Forwarding destination must be 8-byte aligned"))
   (let ((space (raw-model-space model))
-        (address (logand reference +raw-addr-mask+))
+        (address (logandc2 reference 7))
         (fwd-word (logior destination +raw-forward-tag+)))
     (if (typep space 'atomic-memory)
         (mem-atomic-store-u64 space address fwd-word :release)
@@ -176,7 +173,7 @@ REFERENCE, returns the winning destination and NIL."
 (defmethod copy-object ((model raw-word-model) reference destination)
   (declare (type (unsigned-byte 64) reference destination))
   (let* ((space (raw-model-space model))
-         (source (logand reference +raw-addr-mask+))
+         (source (logandc2 reference 7))
          (header (read-raw-header space source)))
     ;; Under parallel evacuation, a sibling worker may install a forwarding word
     ;; before our speculative copy runs. Abort cleanly so TRY-INSTALL-FORWARDING
@@ -231,7 +228,7 @@ REFERENCE, returns the winning destination and NIL."
 (defmethod map-object-references ((model raw-word-model) reference visitor)
   (declare (type (unsigned-byte 64) reference))
   (raw-stat-incf model 1)
-  (let* ((address (logand reference +raw-addr-mask+))
+  (let* ((address (logandc2 reference 7))
          (count (raw-ref-count model reference)))
     (dotimes (i count)
       (visit-reference visitor model (+ address 8 (ash i 3))))))
@@ -277,17 +274,17 @@ rounding extent up to the allocator's request quantum when needed."
         ref))))
 
 (defun raw-ref-slot (model reference index)
-  (load-reference model (+ (logand reference +raw-addr-mask+) 8 (ash index 3))))
+  (load-reference model (+ (logandc2 reference 7) 8 (ash index 3))))
 
 (defun (setf raw-ref-slot) (value model reference index)
-  (mutator-store-reference model (+ (logand reference +raw-addr-mask+) 8 (ash index 3)) value))
+  (mutator-store-reference model (+ (logandc2 reference 7) 8 (ash index 3)) value))
 
 (defun raw-payload-word (model reference index)
-  (let* ((addr (logand reference +raw-addr-mask+))
+  (let* ((addr (logandc2 reference 7))
          (nrefs (raw-ref-count model reference)))
     (mem-u64 (raw-model-space model) (+ addr 8 (ash (+ nrefs index) 3)))))
 
 (defun (setf raw-payload-word) (value model reference index)
-  (let* ((addr (logand reference +raw-addr-mask+))
+  (let* ((addr (logandc2 reference 7))
          (nrefs (raw-ref-count model reference)))
     (setf (mem-u64 (raw-model-space model) (+ addr 8 (ash (+ nrefs index) 3))) value)))

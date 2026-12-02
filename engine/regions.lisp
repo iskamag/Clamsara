@@ -134,13 +134,17 @@
     (declare (type fixnum diff))
     (ash diff (- (the fixnum (region-space-shift rspace))))))
 
+(defun region-at (regions index)
+  (declare (type simple-vector regions) (type fixnum index))
+  (the heap-region (svref regions index)))
+
 (defun region-of (rspace address)
   (declare (type (unsigned-byte 64) address))
-  (svref (region-space-regions rspace) (region-index-of rspace address)))
+  (the heap-region (svref (region-space-regions rspace) (region-index-of rspace address))))
 
 (defun same-region-p (rspace a b)
   (declare (type (unsigned-byte 64) a b))
-  (zerop (logand (logxor a b) (region-space-invert-mask rspace))))
+  (zerop (logandc2 (logxor a b) (the fixnum (region-space-mask rspace)))))
 
 (defun card-index-of (rspace address)
   (declare (type (unsigned-byte 64) address))
@@ -362,7 +366,7 @@
                (idx (aref stack next-sp)))
           (setf (region-space-free-sp rspace) next-sp
                 (sbit in-stack idx) 0)
-          (let ((r (svref regions idx)))
+          (let ((r (the heap-region (svref regions idx))))
             (when (eq (region-role r) :free)
               (return r))))))))
 
@@ -372,9 +376,10 @@
     (return-from %acquire-free-region nil))
   (let ((r (region-pop-free rspace)))
     (when r
-      (reset-region-fields r role owner-actor)
-      (decf (region-space-free-count rspace))
-      r)))
+      (let ((r (the heap-region r)))
+        (reset-region-fields r role owner-actor)
+        (decf (region-space-free-count rspace))
+        r))))
 
 (defun acquire-free-region (rspace role &key owner-actor)
   "Claim one :FREE region from RSPACE and assign it ROLE."
@@ -397,7 +402,7 @@ Returns (VALUES start-region address) or (VALUES NIL NIL)."
     (let ((run-start nil) (run-len 0))
       (declare (type fixnum run-len))
       (dotimes (i total)
-        (if (eq (region-role (svref regions i)) :free)
+        (if (eq (region-role (the heap-region (svref regions i))) :free)
             (progn
               (unless run-start (setf run-start i))
               (incf run-len)
@@ -405,12 +410,12 @@ Returns (VALUES start-region address) or (VALUES NIL NIL)."
             (setf run-start nil run-len 0)))
       (unless (= run-len needed)
         (return-from %acquire-humongous-regions (values nil nil)))
-      (let ((head (svref regions run-start)))
+      (let ((head (the heap-region (svref regions run-start))))
         (reset-region-fields head :humongous-start owner-actor)
         (setf (region-humongous-span head) needed
               (region-cursor head) (+ (region-base head) (min span-bytes rsize)))
         (loop for k from 1 below needed do
-          (let* ((cont (svref regions (+ run-start k)))
+          (let* ((cont (the heap-region (svref regions (+ run-start k))))
                  (rem (- span-bytes (ash k rshift))))
             (reset-region-fields cont :humongous-cont owner-actor)
             (setf (region-cursor cont) (+ (region-base cont) (min rem rsize)))))
@@ -444,7 +449,7 @@ Returns (VALUES start-region address) or (VALUES NIL NIL)."
             (span (region-humongous-span region))
             (regions (region-space-regions rspace)))
         (dotimes (k span)
-          (release-single-region rspace (svref regions (+ idx k)))))
+          (release-single-region rspace (the heap-region (svref regions (+ idx k))))))
       (release-single-region rspace region))
   (values))
 
@@ -484,14 +489,18 @@ Returns (VALUES start-region address) or (VALUES NIL NIL)."
   (let* ((role (region-role region)))
     (when (eq role :free) (return-from map-region-card-objects nil))
     (when (or (eq role :humongous-start) (eq role :humongous-cont))
-      ;; Find head of humongous object and scan it once.
-      (let ((regions (region-space-regions rspace))
-            (head region))
-        (loop while (eq (region-role head) :humongous-cont) do
-          (setf head (svref regions (1- (region-index head)))))
-        (when (and (eq (region-role head) :humongous-start)
-                   (plusp (region-allocated-objects head)))
-          (scan-object visitor (reference-at (allocator-model rspace) (region-base head))))
+      ;; Find head of humongous object and scan it once (no SETQ-widening).
+      (let* ((regions (region-space-regions rspace))
+             (head (if (eq role :humongous-cont)
+                       (loop for idx of-type fixnum from (1- (region-index region)) downto 0 do
+                         (let ((cand (region-at regions idx)))
+                           (unless (eq (region-role cand) :humongous-cont)
+                             (return cand))))
+                       region)))
+        (let ((head (the heap-region head)))
+          (when (and (eq (region-role head) :humongous-start)
+                     (plusp (region-allocated-objects head)))
+            (scan-object visitor (reference-at (allocator-model rspace) (region-base head)))))
         (return-from map-region-card-objects nil)))
     (let* ((model (allocator-model rspace))
            (starts (region-starts region))
@@ -544,7 +553,7 @@ Returns (VALUES start-region address) or (VALUES NIL NIL)."
           (declare (type simple-bit-vector coarse))
           (loop for src-idx = (position 1 coarse) then (position 1 coarse :start (1+ src-idx))
                 while src-idx do
-            (let ((src (svref regions src-idx)))
+            (let ((src (the heap-region (svref regions src-idx))))
               (unless (or (region-in-cset-p src) (eq (region-role src) :free))
                 (scan-region-objects rspace src visitor)))))
         (let ((sparse (slot-value target-region 'rset-sparse))
@@ -570,7 +579,7 @@ Safe during an independent scoped actor-local GC without touching shared G1 or f
           (declare (type simple-bit-vector coarse))
           (loop for src-idx = (position 1 coarse) then (position 1 coarse :start (1+ src-idx))
                 while src-idx do
-            (let ((src (svref regions src-idx)))
+            (let ((src (the heap-region (svref regions src-idx))))
               (when (and (eq (region-role src) :local)
                          (eql (region-owner-actor src) actor-id)
                          (not (region-in-cset-p src)))
@@ -599,7 +608,7 @@ Safe during an independent scoped actor-local GC without touching shared G1 or f
     (when (>= cur limit)
       (return-from next-allocated (values nil limit nil)))
     (loop for ridx from (region-index-of rspace cur) below (length regions) do
-      (let* ((r (svref regions ridx))
+      (let* ((r (the heap-region (svref regions ridx)))
              (role (region-role r)))
         (unless (or (eq role :free) (eq role :humongous-cont))
           (let* ((rbase (region-base r))

@@ -14,7 +14,7 @@
    #:region-space-regions #:region-space-count #:region-space-free-count
    #:region-space-humongous-threshold
    #:region-space-prev-marks #:region-space-next-marks
-   #:region-index-of #:region-of #:same-region-p #:card-index-of #:grain-index-of
+   #:region-index-of #:region-of #:region-at #:same-region-p #:card-index-of #:grain-index-of
    #:region-start-index #:region-start-p #:region-set-start #:region-clear-start
    #:region-object-public-p #:region-mark-public
    #:region-rset-add-card #:region-rset-clear #:region-rset-empty-p

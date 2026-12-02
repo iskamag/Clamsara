@@ -4,6 +4,8 @@
 (defpackage #:clamsara.memory-protocol
   (:use #:cl)
   (:export
+   ;; Host atomic primitives (1-file portability layer for SBCL / Mezzano / Snowgrave)
+   #:cas-u64-vector #:memory-fence-primitive
    ;; 64-bit scalar & enum types
    #:u8 #:u32 #:u64 #:address #:memory-order #:page-protection
    ;; Common Lisp conditions & restarts (no C/Go error-code tuples)

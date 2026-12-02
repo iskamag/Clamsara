@@ -4,13 +4,15 @@
   :license "MIT"
   :serial t
   :components ((:file "memory/package")
+               (:file "memory/host-atomics")
                (:file "memory/protocol")))
 
 (asdf:defsystem #:clamsara/memory-sim
   :description "Hosted 64-bit flat memory and sparse 57-bit VM/ring-0 capability simulator"
   :depends-on (#:clamsara/memory-protocol)
   :serial t
-  :components ((:file "memory/simulator"))
+  :components ((:file "memory/flat-memory")
+               (:file "memory/simulator"))
   :in-order-to ((asdf:test-op (asdf:test-op #:clamsara/memory-sim/tests))))
 
 (asdf:defsystem #:clamsara/memory-sim/tests
@@ -31,6 +33,7 @@
                (:file "engine/admission")
                (:file "engine/requests")
                (:file "engine/protocol")
+               (:file "engine/barrier-protocol")
                (:file "engine/allocators")
                (:file "engine/cheney")
                (:file "engine/index-set")
@@ -57,7 +60,8 @@
   :description "TLAB fast paths, tiered barriers, scoped protection, epochs, and raw u64 work packets"
   :depends-on (#:clamsara #:clamsara/memory-protocol #:clamsara/raw-metadata)
   :serial t
-  :components ((:file "engine/concurrency")))
+  :components ((:file "engine/concurrency-core")
+               (:file "engine/concurrency")))
 
 (asdf:defsystem #:clamsara/regions
   :description "O(1) shift-indexed dynamic equal-size region space with two-tier RSets and dual mark bitmaps"

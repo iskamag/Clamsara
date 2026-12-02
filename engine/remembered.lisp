@@ -1,12 +1,6 @@
 (in-package #:clamsara)
 
-;;; One write ingress; exact-object epochs and coarse dirty evidence retain
-;;; distinct contracts. Providers own indexing, enumeration and backing.
-(defclass remembering-model (object-model)
-  ((cards :type (or null write-barrier) :initform nil :reader model-write-barrier)))
-(defclass write-barrier ()
-  ((allocator :type (or null allocator) :initform nil :initarg :allocator :reader barrier-allocator)
-   (collector :type (or null collector) :initform nil :accessor barrier-collector)))
+;;; Exact-object epochs and coarse dirty-object remembered storage implementations.
 (defclass remembered-storage (write-barrier)
   ((allocator :type allocator :reader remembered-allocator)))
 (defclass dirty-object-barrier (write-barrier) ())
@@ -17,45 +11,6 @@ stale start. Keep evidence until CLEAR-DIRTY-OBJECTS after successful repair."))
 (defgeneric clear-dirty-objects (barrier)
   (:documentation "Discard evidence after all nursery references have been repaired.
 The caller holds protection and has retired the entire nursery population."))
-(defgeneric barrier-covers-p (barrier allocator)
-  (:documentation "Cold exact-T coverage of every pointer store in ALLOCATOR."))
-(defmethod barrier-covers-p ((barrier write-barrier) (allocator allocator)) nil)
-(defgeneric barrier-covers-model-p (barrier model)
-  (:documentation "Cold exact-T proof that BARRIER covers mutator pointer stores in MODEL.
-Single-allocator barriers check BARRIER-COVERS-P; whole-space barriers (G1, Iso, Claimore)
-specialize this directly."))
-(defmethod barrier-covers-model-p ((barrier write-barrier) (model object-model))
-  (let ((alloc (barrier-allocator barrier)))
-    (and alloc
-         (eq (allocator-model alloc) model)
-         (eq t (barrier-covers-p barrier alloc)))))
-(defgeneric barrier-needs-old-value-p (barrier)
-  (:documentation "True iff RECORD-REFERENCE-STORE requires the overwritten reference
-(e.g., SATB pre-write barriers or RC decrement barriers). Default NIL avoids an extra load."))
-(defmethod barrier-needs-old-value-p ((barrier write-barrier)) nil)
-(defgeneric record-reference-pre-store (barrier model location old-value new-value)
-  (:documentation "Pre-store barrier hook invoked BEFORE committing a mutator store or CAS.
-Enforces admission/isolation invariants and eager publication (e.g., Iso Strong DLG)
-before NEW-VALUE can become visible in memory."))
-(defmethod record-reference-pre-store ((barrier write-barrier) (model object-model)
-                                       location old-value new-value)
-  (declare (ignore location old-value new-value))
-  (values))
-(defgeneric record-reference-post-store (barrier model location old-value new-value)
-  (:documentation "Post-store barrier hook invoked AFTER a mutator store or winning CAS commits.
-Default delegates to REMEMBER-STORE on the location address; G1 logs SATB and cross-region RSet."))
-(defmethod record-reference-post-store ((barrier write-barrier) (model object-model)
-                                        location old-value new-value)
-  (declare (ignore old-value new-value))
-  (remember-store barrier (reference-location-address model location)))
-(defgeneric record-reference-store (barrier model location old-value new-value)
-  (:documentation "Combined write-barrier hook invoking pre-store then post-store phases."))
-(defmethod record-reference-store ((barrier write-barrier) (model object-model)
-                                   location old-value new-value)
-  (record-reference-pre-store barrier model location old-value new-value)
-  (record-reference-post-store barrier model location old-value new-value))
-(defgeneric initialize-write-barrier (barrier)
-  (:documentation "Cold seeding of existing allocations before first installation."))
 (defmethod barrier-covers-p ((barrier remembered-storage) (allocator allocator))
   (remembered-covers-p barrier allocator))
 (defmethod initialize-write-barrier ((barrier remembered-storage))
@@ -80,11 +35,6 @@ Afterwards incoming is the frozen entry population and active is empty."))
 (defgeneric restore-remembered (storage)
   (:documentation "Undo ROTATE-REMEMBERED after an aborted preparation. Active
 must be empty; no new evidence may have been recorded."))
-(defgeneric remember-store (storage location-address)
-  (:documentation "Before a mutator store, record the barrier-specific evidence for this
-location if it belongs to the covered allocator. Exact-object providers own
-location-to-start geometry; coarse providers may dirty a region. No store is
-performed here. Collection consumes the evidence under the provider contract."))
 
 (defun forget-reused-card (storage address)
   (set-remembered storage address 0 :active)
@@ -100,16 +50,6 @@ performed here. Collection consumes the evidence under the provider contract."))
 (defun bind-remembered-user (storage collector)
   (setf (slot-value storage 'collector) collector))
 
-(defun bind-write-barrier (model barrier)
-  "Install one barrier for this model; seed stores predating installation."
-  (require-access (model-domain model) nil)
-  (unless (and (typep model 'remembering-model) (typep barrier 'write-barrier)
-               (eq t (barrier-covers-model-p barrier model))
-               (or (null (slot-value model 'cards)) (eq (slot-value model 'cards) barrier)))
-    (error "Write barrier must cover this model's allocator"))
-  (unless (slot-value model 'cards) (initialize-write-barrier barrier))
-  (setf (slot-value model 'cards) barrier))
-
 (defun bind-object-cards (model storage)
   "Install exact-object remembered storage through the common write barrier."
   (unless (typep storage 'remembered-storage) (error "Expected remembered storage"))
@@ -123,18 +63,6 @@ performed here. Collection consumes the evidence under the provider contract."))
         (unless present (return))
         (setf cursor next)
         (set-remembered storage (reference-address model reference) 1)))))
-
-(defmethod mutator-store-reference ((model remembering-model) location value)
-  (require-access (model-domain model) nil)
-  (let ((barrier (slot-value model 'cards)))
-    (if barrier
-        (let ((old (when (barrier-needs-old-value-p barrier)
-                     (load-reference model location))))
-          (record-reference-pre-store barrier model location old value)
-          (let ((result (store-reference model location value)))
-            (record-reference-post-store barrier model location old value)
-            result))
-        (store-reference model location value))))
 
 (defclass object-cards (remembered-storage)
   ((active :type index-set :initarg :active)

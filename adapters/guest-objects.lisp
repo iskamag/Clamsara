@@ -195,17 +195,19 @@ to its live root-stack slot so moving GCs update it transparently with 0 B host 
            (when ok (return-from runtime-refill-collect (values addr t)))))
        (values nil nil))
       ((typep family 'claimore-collector)
-       (let ((target-nursery (if shared nil nursery)))
+       (let* ((target-nursery (if shared nil nursery))
+              (space (claimore-space-of family))
+              (low-free (max 2 (ash (claimore-space-block-count space) -2))))
          ;; Step 1: Independent nursery MGC / line-hole recycling / escaped promotion / OVC.
-         (when (and target-nursery (<= bytes (claimore-space-large-threshold (claimore-space-of family))))
+         (when (and target-nursery (<= bytes (claimore-space-large-threshold space)))
            (claimore-collect-nursery family target-nursery (guest-actor-root-source client) :mode :auto)
            (multiple-value-bind (addr ok) (claimore-reserve family target-nursery bytes)
              (when ok (return-from runtime-refill-collect (values addr t)))))
-         ;; Step 2: Hierarchical 3-level Mature MGC (reclaims whole dead mature blocks/metablocks
-         ;; in microseconds before escalating to global collect or STW full compaction).
+         ;; Step 2: Hierarchical 3-level Mature MGC (+ Fine-preserving compaction when free blocks run low).
          (acquire-protection domain family)
          (unwind-protect
-              (claimore-collect-mature family domain)
+              (claimore-collect-mature family domain
+                                       :compact (<= (claimore-space-free-count space) low-free))
            (unless (eq (collector-phase family) :failed)
              (release-protection domain family)))
          (multiple-value-bind (addr ok) (claimore-reserve family target-nursery bytes)
@@ -218,7 +220,11 @@ to its live root-stack slot so moving GCs update it transparently with 0 B host 
              (unless (eq (collector-phase family) :failed)
                (release-protection domain family)))
            (multiple-value-bind (addr ok) (claimore-reserve family target-nursery bytes :allow-grow major)
-             (when ok (return-from runtime-refill-collect (values addr t)))))
+             (when ok (return-from runtime-refill-collect (values addr t))))
+           ;; Final fallback after Full GC if nursery has 0 free blocks: recycle holes in mature space.
+           (when (and major target-nursery)
+             (multiple-value-bind (addr ok) (claimore-reserve family nil bytes)
+               (when ok (return-from runtime-refill-collect (values addr t))))))
          (values nil nil)))
       (t
        (dolist (major '(nil t))

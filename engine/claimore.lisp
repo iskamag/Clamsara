@@ -1706,6 +1706,18 @@ Recycles dead line holes inside owned nursery blocks before acquiring a fresh bl
              (when (eq (block-role cur) :mature)
                (multiple-value-bind (addr ok) (claimore-block-reserve space cur bytes)
                  (when ok (return-from %claimore-reserve (values addr t)))))))
+         ;; Recycle free line holes in any existing :MATURE block before taking a fresh block.
+         (let ((blocks (claimore-space-blocks space)))
+           (declare (type simple-vector blocks))
+           (dotimes (i (length blocks))
+             (let ((b (block-at blocks i)))
+               (when (and (not (eq b cur))
+                          (eq (block-role b) :mature)
+                          (claimore-block-has-free-space-p b))
+                 (multiple-value-bind (addr ok) (claimore-block-reserve space b bytes)
+                   (when ok
+                     (setf (claimore-current-mature family) b)
+                     (return-from %claimore-reserve (values addr t))))))))
          (let ((fresh (%claimore-acquire-free-block space :mature nil 0)))
            (when fresh
              (let ((fresh (the claimore-block fresh)))
@@ -2452,8 +2464,10 @@ mb-points-to row, and Fine seal."
                                    (the (simple-array (unsigned-byte 64) (4)) (svref lroots j))))
                             (when (> (claimore-space-free-count space) before-free)
                               (incf peeled-blocks))))
-                         ;; 3. Escaped nursery block (mature -> nursery!) promotes in O(1) to :MATURE!
-                         ((and (eq mode :auto) (block-escaped-p b))
+                         ;; 3. Escaped nursery block (mature -> nursery!) promotes in O(1) to :MATURE
+                         ;;    while keeping >= 2 free blocks reserved for mature compaction!
+                         ((and (eq mode :auto) (block-escaped-p b)
+                               (> (claimore-space-free-count space) 2))
                           (claimore-promote-block family b))))))))
              (incf (slot-value nursery 'peeled-objects) peeled-objs)
              (incf (slot-value nursery 'mgc-collections))

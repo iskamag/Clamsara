@@ -44,6 +44,7 @@
     "engine/protocol.lisp"
     "engine/barrier-protocol.lisp"
     "engine/concurrency-core.lisp"
+    "engine/conditionals.lisp"
     "examples/raw-word-model.lisp"))
 
 (defparameter *core-roles*

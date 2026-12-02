@@ -28,12 +28,13 @@
    #:claimore-read-barrier #:make-claimore-read-barrier #:claimore-read-barrier-heals
    ;; Claimore v2 Generational Collector (Nursery MGC/line-recycling/OVC + Promotion + Mature MGC/OVC/Fine)
    #:claimore-collector #:make-claimore-collector #:claimore-space-of #:claimore-barrier-of
+   #:claimore-conditionals
    #:claimore-register-nursery #:claimore-nurseries
    #:claimore-reserve #:%claimore-reserve
    #:claimore-collect-nursery #:%claimore-collect-nursery
    #:claimore-collect-mature #:claimore-promote-block
-   #:claimore-remap-mature-block
+   #:claimore-remap-mature-block #:claimore-sync-pte-dirty-blocks
    #:claimore-mgc-pauses #:claimore-ovc-pauses #:claimore-mature-pauses #:claimore-full-collections
    #:claimore-blocks-peeled #:claimore-mbs-peeled #:claimore-lines-recycled #:claimore-promoted-objects
-   #:claimore-fine-skips #:claimore-fine-demotions #:claimore-verify-invariants))
+   #:claimore-fine-skips #:claimore-fine-demotions #:claimore-pte-dirty-syncs #:claimore-verify-invariants))
 (in-package #:clamsara.claimore)

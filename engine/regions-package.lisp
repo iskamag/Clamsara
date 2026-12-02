@@ -13,6 +13,7 @@
    #:region-space-card-size #:region-space-card-shift #:region-space-cards-per-region
    #:region-space-regions #:region-space-count #:region-space-free-count
    #:region-space-humongous-threshold
+   #:region-space-tlab-region #:region-space-tlab-eden-cap
    #:region-space-prev-marks #:region-space-next-marks
    #:region-index-of #:region-of #:region-at #:same-region-p #:card-index-of #:grain-index-of
    #:region-start-index #:region-start-p #:region-set-start #:region-clear-start

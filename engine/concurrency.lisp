@@ -197,16 +197,11 @@ Returns (VALUES start T) on fast-path hit, or (VALUES NIL NIL) on TLAB miss."
             (values start t))
           (values nil nil)))))
 
-(defgeneric mutator-route-allocator (family)
-  (:documentation "Primary allocator from which mutator TLABs lease chunks."))
 (defmethod mutator-route-allocator ((family cheney)) (cheney-source family))
 (defmethod mutator-route-allocator ((family mark-sweep)) (sweep-allocator family))
 (defmethod mutator-route-allocator ((family copying-generation)) (generation-eden family))
 (defmethod mutator-route-allocator ((family genimmix)) (genimmix-nursery family))
 
-(defgeneric distinct-major-collection-p (family)
-  (:documentation "True iff COLLECT-MAJOR-BODY performs a distinct escalation beyond COLLECT-BODY."))
-(defmethod distinct-major-collection-p ((family collector)) nil)
 (defmethod distinct-major-collection-p ((family full-copying-generation)) t)
 (defmethod distinct-major-collection-p ((family sticky-mark-sweep)) t)
 (defmethod distinct-major-collection-p ((family genimmix)) t)
@@ -295,16 +290,20 @@ Returns (VALUES start T) on fast-path hit, or (VALUES NIL NIL) on TLAB miss."
             start2)))))
 
 ;;; ---------------------------------------------------------------------------
-;;; 4. Raw (unsigned-byte 64) Work-Packet Pool, Atomic Claims & Termination
+;;; 4. Raw (unsigned-byte 64) Lock-Free ABA-Safe Work-Packet Pool & Termination
 ;;; ---------------------------------------------------------------------------
+(defconstant +treiber-empty+ #xffffffff)
+
 (defclass work-packet ()
-  ((words :type (simple-array (unsigned-byte 64) (*)) :initarg :words :reader work-packet-words)
+  ((index :type fixnum :initarg :index :initform -1 :reader work-packet-index)
+   (words :type (simple-array (unsigned-byte 64) (*)) :initarg :words :reader work-packet-words)
    (count :type fixnum :initform 0 :accessor work-packet-count)))
 
-(defun make-work-packet (&optional (capacity 512))
+(defun make-work-packet (&optional (capacity 512) (index -1))
   (unless (and (typep capacity 'fixnum) (plusp capacity))
     (error 'clamsara-error :message "Work packet capacity must be positive"))
   (make-instance 'work-packet
+                 :index index
                  :words (make-array capacity :element-type '(unsigned-byte 64) :initial-element 0)))
 
 (defun work-packet-capacity (packet)
@@ -331,81 +330,127 @@ Returns (VALUES start T) on fast-path hit, or (VALUES NIL NIL) on TLAB miss."
           (values (aref (work-packet-words packet) idx) t))
         (values 0 nil))))
 
+(defun %treiber-push (heads head-idx next-links pkt-idx)
+  "Lock-free ABA-safe 32-bit-version-tagged Treiber stack push."
+  (declare (type (simple-array (unsigned-byte 64) (4)) heads)
+           (type (simple-array (unsigned-byte 32) (*)) next-links)
+           (type fixnum head-idx pkt-idx))
+  (loop
+    (let* ((old (aref heads head-idx))
+           (old-idx (ldb (byte 32 0) old))
+           (next-ver (ldb (byte 32 0) (1+ (ldb (byte 32 32) old))))
+           (new (the (unsigned-byte 64) (logior (ash next-ver 32) pkt-idx))))
+      (setf (aref next-links pkt-idx) old-idx)
+      (memory-fence-primitive :release)
+      (when (= (cas-u64-vector heads head-idx old new) old)
+        (return pkt-idx)))))
+
+(defun %treiber-pop (heads head-idx next-links)
+  "Lock-free ABA-safe 32-bit-version-tagged Treiber stack pop."
+  (declare (type (simple-array (unsigned-byte 64) (4)) heads)
+           (type (simple-array (unsigned-byte 32) (*)) next-links)
+           (type fixnum head-idx))
+  (loop
+    (let* ((old (aref heads head-idx))
+           (old-idx (ldb (byte 32 0) old)))
+      (when (= old-idx +treiber-empty+)
+        (return nil))
+      (memory-fence-primitive :acquire)
+      (let* ((next-idx (aref next-links old-idx))
+             (next-ver (ldb (byte 32 0) (1+ (ldb (byte 32 32) old))))
+             (new (the (unsigned-byte 64) (logior (ash next-ver 32) next-idx))))
+        (when (= (cas-u64-vector heads head-idx old new) old)
+          (return old-idx))))))
+
 (defclass work-packet-pool (pending-storage)
   ((packet-capacity :type (and fixnum (integer 1 *)) :initarg :packet-capacity)
    (total-packets :type (and fixnum (integer 1 *)) :initarg :total-packets)
-   (empty-stack :type simple-vector :initarg :empty-stack)
-   (empty-count :type (and fixnum (integer 0 *)) :initarg :empty-count)
-   (full-stack :type simple-vector :initarg :full-stack)
-   (full-count :type (and fixnum (integer 0 *)) :initform 0 :reader work-packet-pool-full-count)
+   (packets :type simple-vector :initarg :packets)
+   (next-links :type (simple-array (unsigned-byte 32) (*)) :initarg :next-links)
+   ;; heads[0] = empty Treiber head, heads[1] = full Treiber head,
+   ;; heads[2] = atomic full-count,  heads[3] = atomic empty-count
+   (heads :type (simple-array (unsigned-byte 64) (4)) :initarg :heads)
    (local-packet :type (or null work-packet) :initarg :local-packet)
    (total-capacity :type (and fixnum (integer 1 *)) :initarg :total-capacity)))
+
+(defun work-packet-pool-full-count (pool)
+  (memory-fence-primitive :acquire)
+  (aref (the (simple-array (unsigned-byte 64) (4)) (slot-value pool 'heads)) 2))
 
 (defun make-work-packet-pool (&key (packet-count 16) (packet-capacity 512))
   (unless (and (typep packet-count 'fixnum) (plusp packet-count)
                (typep packet-capacity 'fixnum) (plusp packet-capacity))
     (error 'clamsara-error :message "Work packet pool requires positive packet count and capacity"))
-  (let ((empty (make-array packet-count :initial-element nil))
-        (full (make-array packet-count :initial-element nil)))
+  (let ((packets (make-array packet-count :initial-element nil))
+        (next-links (make-array packet-count :element-type '(unsigned-byte 32)
+                                :initial-element +treiber-empty+))
+        (heads (make-array 4 :element-type '(unsigned-byte 64) :initial-element 0)))
+    (setf (aref heads 0) +treiber-empty+
+          (aref heads 1) +treiber-empty+
+          (aref heads 2) 0
+          (aref heads 3) 0)
     (dotimes (i packet-count)
-      (setf (svref empty i) (make-work-packet packet-capacity)))
-    (let ((local (svref empty (1- packet-count))))
-      (setf (svref empty (1- packet-count)) nil)
-      (make-instance 'work-packet-pool
-                     :packet-capacity packet-capacity
-                     :total-packets packet-count
-                     :empty-stack empty :empty-count (1- packet-count)
-                     :full-stack full
-                     :local-packet local
-                     :total-capacity (* packet-count packet-capacity)))))
+      (setf (svref packets i) (make-work-packet packet-capacity i)))
+    ;; Packets 0 .. packet-count-2 start on the empty Treiber stack; packet-count-1 is local-packet.
+    (dotimes (i (1- packet-count))
+      (%treiber-push heads 0 next-links i)
+      (%atomic-inc-u64 heads 3))
+    (make-instance 'work-packet-pool
+                   :packet-capacity packet-capacity
+                   :total-packets packet-count
+                   :packets packets
+                   :next-links next-links
+                   :heads heads
+                   :local-packet (svref packets (1- packet-count))
+                   :total-capacity (* packet-count packet-capacity))))
+
+(defun %work-packet-pool-index (pool packet)
+  (let ((idx (work-packet-index packet))
+        (packets (slot-value pool 'packets)))
+    (declare (type fixnum idx) (type simple-vector packets))
+    (unless (and (>= idx 0) (< idx (length packets)) (eq (svref packets idx) packet))
+      (error 'clamsara-error :message "Work packet does not belong to this WORK-PACKET-POOL"))
+    idx))
 
 (defun claim-empty-packet (pool)
-  (let ((n (slot-value pool 'empty-count)))
-    (declare (type fixnum n))
-    (when (plusp n)
-      (let* ((idx (1- n))
-             (stack (slot-value pool 'empty-stack))
-             (pkt (svref stack idx)))
-        (setf (svref stack idx) nil
-              (slot-value pool 'empty-count) idx
-              (work-packet-count pkt) 0)
+  "Lock-free ABA-safe claim of an empty WORK-PACKET from POOL."
+  (let* ((heads (slot-value pool 'heads))
+         (idx (%treiber-pop heads 0 (slot-value pool 'next-links))))
+    (when idx
+      (%atomic-dec-u64 heads 3)
+      (let ((pkt (svref (the simple-vector (slot-value pool 'packets)) idx)))
+        (setf (work-packet-count pkt) 0)
         pkt))))
 
 (defun return-empty-packet (pool packet)
+  "Lock-free ABA-safe return of an empty WORK-PACKET to POOL."
   (unless (typep packet 'work-packet)
     (error 'clamsara-error :message "Expected a WORK-PACKET"))
-  (let ((n (slot-value pool 'empty-count))
-        (stack (slot-value pool 'empty-stack)))
-    (declare (type fixnum n) (type simple-vector stack))
-    (unless (< n (length stack))
-      (error 'clamsara-error :message "Work packet empty stack overflow"))
-    (setf (work-packet-count packet) 0
-          (svref stack n) packet
-          (slot-value pool 'empty-count) (1+ n)))
+  (let ((idx (%work-packet-pool-index pool packet))
+        (heads (slot-value pool 'heads)))
+    (setf (work-packet-count packet) 0)
+    (%atomic-inc-u64 heads 3)
+    (%treiber-push heads 0 (slot-value pool 'next-links) idx))
   (values))
 
 (defun publish-full-packet (pool packet)
+  "Lock-free ABA-safe publication of a non-empty WORK-PACKET to POOL."
   (unless (and (typep packet 'work-packet) (plusp (work-packet-count packet)))
     (error 'clamsara-error :message "Cannot publish an empty or non-packet entry"))
-  (let ((n (slot-value pool 'full-count))
-        (stack (slot-value pool 'full-stack)))
-    (declare (type fixnum n) (type simple-vector stack))
-    (unless (< n (length stack))
-      (error 'clamsara-error :message "Work packet full stack overflow"))
-    (setf (svref stack n) packet
-          (slot-value pool 'full-count) (1+ n)))
+  (let ((idx (%work-packet-pool-index pool packet))
+        (heads (slot-value pool 'heads)))
+    ;; Increment full-count BEFORE pushing so work-terminated-p never observes a transient 0!
+    (%atomic-inc-u64 heads 2)
+    (%treiber-push heads 1 (slot-value pool 'next-links) idx))
   (values))
 
 (defun steal-full-packet (pool)
-  (let ((n (slot-value pool 'full-count)))
-    (declare (type fixnum n))
-    (when (plusp n)
-      (let* ((idx (1- n))
-             (stack (slot-value pool 'full-stack))
-             (pkt (svref stack idx)))
-        (setf (svref stack idx) nil
-              (slot-value pool 'full-count) idx)
-        pkt))))
+  "Lock-free ABA-safe steal of a full WORK-PACKET from POOL."
+  (let* ((heads (slot-value pool 'heads))
+         (idx (%treiber-pop heads 1 (slot-value pool 'next-links))))
+    (when idx
+      (%atomic-dec-u64 heads 2)
+      (svref (the simple-vector (slot-value pool 'packets)) idx))))
 
 ;;; PENDING-STORAGE protocol implementation for WORK-PACKET-POOL (raw u64 words only).
 (defmethod pending-capacity ((pool work-packet-pool))
@@ -451,7 +496,7 @@ Returns (VALUES start T) on fast-path hit, or (VALUES NIL NIL) on TLAB miss."
               (return (values word t)))
             (return-empty-packet pool stolen))))))
 
-;;; Atomic concurrent claiming & producer-aware termination.
+;;; Atomic concurrent claiming & producer-aware lock-free termination.
 (defgeneric trace-claim-object (marks address)
   (:documentation "Claim first discovery of ADDRESS; returns :FIRST or :SEEN."))
 (defmethod trace-claim-object ((marks mark-storage) address)
@@ -463,15 +508,20 @@ Returns (VALUES start T) on fast-path hit, or (VALUES NIL NIL) on TLAB miss."
 
 (defclass termination-coordinator ()
   ((pool :type work-packet-pool :initarg :pool :reader termination-pool)
-   (active-workers :type (and fixnum (integer 0 *)) :initform 0 :reader termination-active-workers)
+   (active-word :type (simple-array (unsigned-byte 64) (1)) :initarg :active-word)
    (satb-buffers :type simple-vector :initarg :satb-buffers)
    (satb-count :type (and fixnum (integer 0 *)) :initform 0)))
+
+(defun termination-active-workers (coordinator)
+  (memory-fence-primitive :acquire)
+  (aref (the (simple-array (unsigned-byte 64) (1)) (slot-value coordinator 'active-word)) 0))
 
 (defun make-termination-coordinator (pool &key (max-satb-buffers 64))
   (unless (and (typep max-satb-buffers 'fixnum) (plusp max-satb-buffers))
     (error 'clamsara-error :message "Termination coordinator SATB capacity must be positive"))
   (make-instance 'termination-coordinator
                  :pool pool
+                 :active-word (make-array 1 :element-type '(unsigned-byte 64) :initial-element 0)
                  :satb-buffers (make-array max-satb-buffers :initial-element nil)))
 
 (defun termination-satb-buffers (coordinator)
@@ -494,18 +544,25 @@ Returns (VALUES start T) on fast-path hit, or (VALUES NIL NIL) on TLAB miss."
   buffer)
 
 (defun worker-enter (coordinator)
-  (incf (slot-value coordinator 'active-workers)))
+  "Lock-free atomic worker enter via hardware CAS."
+  (%atomic-inc-u64 (slot-value coordinator 'active-word) 0))
 
 (defun worker-leave (coordinator)
-  (when (zerop (slot-value coordinator 'active-workers))
-    (error 'clamsara-error :message "Active worker count underflow"))
-  (decf (slot-value coordinator 'active-workers)))
+  "Lock-free atomic worker leave via hardware CAS."
+  (let ((next (%atomic-dec-u64 (slot-value coordinator 'active-word) 0)))
+    (unless next
+      (error 'clamsara-error :message "Active worker count underflow"))
+    next))
 
 (defun work-terminated-p (coordinator)
-  "Producer-aware termination: true iff no active workers, no queued packets, and all SATB buffers empty."
+  "Producer-aware lock-free termination: true iff no active workers, no queued packets, and all SATB buffers empty."
+  (memory-fence-primitive :seq-cst)
   (let ((pool (termination-pool coordinator)))
     (and (zerop (termination-active-workers coordinator))
          (zerop (work-packet-pool-full-count pool))
+         (= +treiber-empty+ (ldb (byte 32 0) (aref (the (simple-array (unsigned-byte 64) (4))
+                                                        (slot-value pool 'heads))
+                                                   1)))
          (let ((local (slot-value pool 'local-packet)))
            (or (null local) (zerop (work-packet-count local))))
          (let ((bufs (slot-value coordinator 'satb-buffers))

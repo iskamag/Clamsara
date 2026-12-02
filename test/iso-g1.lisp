@@ -592,6 +592,123 @@ and BARRIER-TIER / BARRIER-FAST-SPEC on G1 and Iso+G1 barriers."
             (check (> (region-space-free-count rspace) free-before))
             (check (zerop (iso-verify-strong-dlg iso :actor-roots (list (cons actor roots)))))))))))
 
+(defun test-g1-iso-unified-tlab-and-conditionals ()
+  "Verify unified MUTATOR-CONTEXT TLABs on G1 & Iso+G1, plus Weak Cells, 3-hop Hayes Ephemerons,
+and Finalizer resurrection + compaction forwarding repair!"
+  ;; 1. Unified TLAB allocation & automatic refill -> Young GC on G1 and Iso+G1!
+  (dolist (use-iso '(nil t))
+    (let* ((domain (make-scoped-protection-domain))
+           (total (* 8 4096))
+           (space (make-flat-memory-space total :base 0))
+           (model (make-raw-word-model domain space 0 total))
+           (rspace (make-region-space model 0 total :region-size 4096 :grain 16 :card-size 256))
+           (barrier (if use-iso (make-iso-g1-barrier rspace) (make-g1-barrier rspace)))
+           (_ (bind-write-barrier model barrier))
+           (gc (if use-iso
+                   (make-iso-g1-collector rspace barrier :max-eden-regions 2)
+                   (make-g1-collector rspace barrier :max-eden-regions 2)))
+           (roots (make-vector-roots domain (make-array 4 :initial-element +raw-nil+)))
+           (mut (make-mutator-context :chunk-bytes 512)))
+      (declare (ignore _))
+      (check (allocator-tlab-supported-p rspace))
+      (check (eq (mutator-route-allocator gc) rspace))
+      ;; Allocate 400 objects (12,800 B > 2 Eden regions of 8,192 B): forces TLAB refills + automatic GC!
+      (let ((live-head +raw-nil+))
+        (dotimes (i 400)
+          (let* ((addr (allocate-via-tlab gc mut 32 :roots roots))
+                 (obj (format-raw-object model addr 1 1 32)))
+            (setf (mem-u64 space (+ addr 16)) (+ #x4000 i))
+            (when (< i 20)
+              (mutator-store-reference model (+ addr 8) live-head)
+              (setf live-head obj
+                    (aref (root-values roots) 0) obj))))
+        (retire-tlab gc mut)
+        (check (plusp (g1-young-pauses gc)))
+        ;; Verify all 20 rooted TLAB-allocated objects survived intact!
+        (let ((cur (aref (root-values roots) 0)) (cnt 0))
+          (loop while (/= cur +raw-nil+) do
+            (check (= (raw-payload-word model cur 0) (+ #x4000 (- 19 cnt))))
+            (setf cur (raw-ref-slot model cur 0))
+            (incf cnt))
+          (check (= cnt 20))))))
+
+  ;; 2. Weak Cells, 3-hop Hayes Ephemeron chain, and Finalizer resurrection + compaction repair!
+  (let* ((domain (make-scoped-protection-domain))
+         (total (* 8 4096))
+         (space (make-flat-memory-space total :base 0))
+         (model (make-raw-word-model domain space 0 total))
+         (rspace (make-region-space model 0 total :region-size 4096 :grain 16 :card-size 256))
+         (barrier (make-g1-barrier rspace))
+         (_ (bind-write-barrier model barrier))
+         (conds (make-conditional-registry :nil-word +raw-nil+))
+         (g1 (make-g1-collector rspace barrier :max-eden-regions 2 :conditionals conds))
+         (roots (make-vector-roots domain (make-array 4 :initial-element +raw-nil+))))
+    (declare (ignore _))
+    (let* ((a-live (g1-reserve g1 32))
+           (o-live (format-raw-object model a-live 1 1 32))
+           (a-dead (g1-reserve g1 32))
+           (o-dead (format-raw-object model a-dead 1 1 32))
+           ;; 3-hop ephemeron chain: K1 (rooted) -> V1 (= K2) -> V2 (= K3) -> V3 (payload #xe333)
+           (a-k1 (g1-reserve g1 32)) (o-k1 (format-raw-object model a-k1 1 1 32))
+           (a-v1 (g1-reserve g1 32)) (o-v1 (format-raw-object model a-v1 1 1 32))
+           (a-v2 (g1-reserve g1 32)) (o-v2 (format-raw-object model a-v2 1 1 32))
+           (a-v3 (g1-reserve g1 32)) (o-v3 (format-raw-object model a-v3 1 1 32))
+           ;; Dead ephemeron: K-dead -> V-dead
+           (a-kd (g1-reserve g1 32)) (o-kd (format-raw-object model a-kd 1 1 32))
+           (a-vd (g1-reserve g1 32)) (o-vd (format-raw-object model a-vd 1 1 32))
+           ;; Finalizable object + child (unrooted -> must resurrect + queue with tag #xface1234!)
+           (a-fin (g1-reserve g1 32)) (o-fin (format-raw-object model a-fin 1 1 32))
+           (a-fch (g1-reserve g1 32)) (o-fch (format-raw-object model a-fch 1 1 32)))
+      (setf (mem-u64 space (+ a-live 16)) #x11110001
+            (mem-u64 space (+ a-v3 16)) #xe3330003
+            (mem-u64 space (+ a-fin 16)) #xf1a10001
+            (mem-u64 space (+ a-fch 16)) #xfc4d0002)
+      (mutator-store-reference model (+ a-fin 8) o-fch)
+      ;; Register weak cells, ephemerons (in reverse order to prove multi-pass fixed-point!), finalizer!
+      (let ((w-live (register-weak-cell conds o-live))
+            (w-dead (register-weak-cell conds o-dead))
+            (w-fin (register-weak-cell conds o-fin))
+            (e3 (register-ephemeron conds o-v2 o-v3))
+            (e2 (register-ephemeron conds o-v1 o-v2))
+            (e1 (register-ephemeron conds o-k1 o-v1))
+            (ed (register-ephemeron conds o-kd o-vd)))
+        (register-finalizer conds o-fin #xface1234)
+        (setf (aref (root-values roots) 0) o-live
+              (aref (root-values roots) 1) o-k1)
+        ;; Run Full GC (mark -> ephemeron fixed-point -> weak clear -> finalizer resurrection -> sweep -> compact!)
+        (collect-once g1 roots :major t)
+        ;; Live weak cell survived AND was repaired to compacted address!
+        (let ((wl-after (weak-cell-value conds w-live)))
+          (check (= wl-after (aref (root-values roots) 0)))
+          (check (= (raw-payload-word model wl-after 0) #x11110001)))
+        ;; Dead weak cell AND weak cell pointing to finalizable object were cleared to +raw-nil+!
+        (check (= (weak-cell-value conds w-dead) +raw-nil+))
+        (check (= (weak-cell-value conds w-fin) +raw-nil+))
+        ;; 3-hop ephemeron chain ALL survived & repaired!
+        (multiple-value-bind (k1 v1 a1) (ephemeron-entry conds e1)
+          (multiple-value-bind (k2 v2 a2) (ephemeron-entry conds e2)
+            (multiple-value-bind (k3 v3 a3) (ephemeron-entry conds e3)
+              (check (and a1 a2 a3))
+              (check (= k1 (aref (root-values roots) 1)))
+              (check (= v1 k2))
+              (check (= v2 k3))
+              (check (= (raw-payload-word model v3 0) #xe3330003)))))
+        ;; Dead ephemeron was cleared!
+        (multiple-value-bind (kd vd ad) (ephemeron-entry conds ed)
+          (check (and (not ad) (= kd +raw-nil+) (= vd +raw-nil+))))
+        ;; Finalizable object was resurrected into pending queue with intact child subgraph!
+        (check (= (pending-finalizer-count conds) 1))
+        ;; Trigger a Young GC while still in pending queue -> must remain alive & valid!
+        (collect-once g1 roots)
+        (multiple-value-bind (fref ftag ok) (pop-pending-finalizer conds)
+          (check ok)
+          (check (= ftag #xface1234))
+          (check (= (raw-payload-word model fref 0) #xf1a10001))
+          (let ((ch (raw-ref-slot model fref 0)))
+            (check (/= ch +raw-nil+))
+            (check (= (raw-payload-word model ch 0) #xfc4d0002))))
+        (check (zerop (pending-finalizer-count conds)))))))
+
 (defun run ()
   (let ((*checks* 0))
     (test-g1-satb-mixed-and-humongous nil)
@@ -600,4 +717,5 @@ and BARRIER-TIER / BARRIER-FAST-SPEC on G1 and Iso+G1 barriers."
     (test-iso-g1-actors-strong-dlg-and-scoped-gc)
     (test-adversarial-regressions)
     (test-iso-local-tenuring-and-fast-barriers)
+    (test-g1-iso-unified-tlab-and-conditionals)
     (report "Clamsara G1 + Iso actor-isolated collector suite")))

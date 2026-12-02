@@ -4,7 +4,7 @@
    #:g1-barrier #:make-g1-barrier #:g1-barrier-space #:g1-barrier-marking-active-p
    #:g1-barrier-owner
    #:g1-collector #:make-g1-collector
-   #:g1-space #:g1-barrier-of #:g1-marking-state #:g1-mixed-pending-p
+   #:g1-space #:g1-barrier-of #:g1-conditionals #:g1-marking-state #:g1-mixed-pending-p
    #:g1-young-pauses #:g1-mixed-pauses #:g1-full-collections #:g1-mark-cycles
    #:g1-humongous-reclaimed #:g1-evac-failures
    #:g1-reserve #:%g1-reserve #:g1-reserve-old #:%g1-reserve-old

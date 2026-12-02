@@ -29,7 +29,16 @@
    #:trace-claim-object
    #:termination-coordinator #:make-termination-coordinator #:termination-pool
    #:termination-active-workers #:termination-satb-buffers
-   #:register-satb-buffer #:worker-enter #:worker-leave #:work-terminated-p))
+   #:register-satb-buffer #:worker-enter #:worker-leave #:work-terminated-p
+   #:conditional-registry #:make-conditional-registry #:conditional-nil-word
+   #:conditional-weak-targets #:conditional-weak-active #:conditional-weak-count
+   #:conditional-eph-keys #:conditional-eph-vals #:conditional-eph-active #:conditional-eph-count
+   #:conditional-fin-targets #:conditional-fin-tags #:conditional-fin-active #:conditional-fin-count
+   #:conditional-pending-targets #:conditional-pending-tags #:conditional-pending-count
+   #:register-weak-cell #:weak-cell-value #:unregister-weak-cell
+   #:register-ephemeron #:ephemeron-entry #:unregister-ephemeron
+   #:register-finalizer #:pending-finalizer-count #:queue-pending-finalizer #:pop-pending-finalizer
+   #:conditionals-repair-forwarded))
 (in-package #:clamsara.concurrency)
 
 ;;; ---------------------------------------------------------------------------
@@ -100,14 +109,44 @@
   (:documentation "Return the underlying raw MEMORY-SPACE for a raw-memory OBJECT-MODEL, or NIL."))
 (defmethod model-memory-space ((model object-model)) nil)
 
+(defgeneric mutator-route-allocator (family)
+  (:documentation "Primary allocator from which mutator TLABs lease chunks."))
+(defgeneric distinct-major-collection-p (family)
+  (:documentation "True iff COLLECT-MAJOR-BODY performs a distinct escalation beyond COLLECT-BODY."))
+(defmethod distinct-major-collection-p ((family collector)) nil)
+
 ;;; Scoped Protection Domains, Continuing Services & Reader Epochs (DLG-r)
 ;;; Preallocated fixed-capacity vectors — zero dynamic consing on hot paths!
+(defconstant +epoch-slot-claiming+ #x3fffffff)
+
+(defun %atomic-inc-u64 (words idx)
+  (declare (type (simple-array (unsigned-byte 64) (*)) words) (type fixnum idx))
+  (loop
+    (let* ((old (aref words idx))
+           (new (the (unsigned-byte 64) (1+ old))))
+      (when (= (cas-u64-vector words idx old new) old)
+        (return new)))))
+
+(defun %atomic-dec-u64 (words idx)
+  (declare (type (simple-array (unsigned-byte 64) (*)) words) (type fixnum idx))
+  (loop
+    (let ((old (aref words idx)))
+      (when (zerop old)
+        (return nil))
+      (let ((new (the (unsigned-byte 64) (1- old))))
+        (when (= (cas-u64-vector words idx old new) old)
+          (return new))))))
+
 (defclass epoch-domain ()
-  ((epoch :type (unsigned-byte 64) :initform 0 :reader current-epoch)
+  ((epoch-words :type (simple-array (unsigned-byte 64) (2)) :initarg :epoch-words)
    (reader-actors :type simple-vector :initarg :reader-actors)
    (reader-epochs :type (simple-array (unsigned-byte 64) (*)) :initarg :reader-epochs)
-   (reader-depths :type (simple-array fixnum (*)) :initarg :reader-depths)
-   (reader-count :type (and fixnum (integer 0 *)) :initform 0)))
+   (reader-depths :type (simple-array (unsigned-byte 64) (*)) :initarg :reader-depths)))
+
+(defgeneric current-epoch (domain))
+(defmethod current-epoch ((domain epoch-domain))
+  (memory-fence-primitive :acquire)
+  (aref (the (simple-array (unsigned-byte 64) (2)) (slot-value domain 'epoch-words)) 0))
 
 (defclass scoped-protection-domain (protection-domain epoch-domain)
   ((stop-owners :type simple-vector :initarg :stop-owners)
@@ -121,12 +160,13 @@
     (error 'clamsara-error :message "Scoped domain capacities must be positive fixnums"))
   (admit-protection-domain
    (make-instance 'scoped-protection-domain
+                  :epoch-words (make-array 2 :element-type '(unsigned-byte 64) :initial-element 0)
                   :stop-owners (make-array max-stops :initial-element nil)
                   :stop-scopes (make-array max-stops :initial-element nil)
                   :stop-continues (make-array max-stops :initial-element nil)
                   :reader-actors (make-array max-readers :initial-element nil)
                   :reader-epochs (make-array max-readers :element-type '(unsigned-byte 64) :initial-element 0)
-                  :reader-depths (make-array max-readers :element-type 'fixnum :initial-element 0))))
+                  :reader-depths (make-array max-readers :element-type '(unsigned-byte 64) :initial-element 0))))
 
 (defun domain-active-stops (domain)
   "Cold inspection helper returning active (owner scope continue-set) tuples."
@@ -317,10 +357,12 @@
 (defun find-reader-slot (domain actor)
   (let ((actors (slot-value domain 'reader-actors))
         (depths (slot-value domain 'reader-depths)))
-    (declare (type simple-vector actors) (type (simple-array fixnum (*)) depths))
+    (declare (type simple-vector actors)
+             (type (simple-array (unsigned-byte 64) (*)) depths))
     (dotimes (i (length actors) nil)
-      (when (and (plusp (aref depths i)) (eq (svref actors i) actor))
-        (return i)))))
+      (let ((d (aref depths i)))
+        (when (and (plusp d) (/= d +epoch-slot-claiming+) (eq (svref actors i) actor))
+          (return i))))))
 
 (defmethod enter-epoch ((domain epoch-domain) actor)
   (unless actor
@@ -328,36 +370,52 @@
   (let ((actors (slot-value domain 'reader-actors))
         (epochs (slot-value domain 'reader-epochs))
         (depths (slot-value domain 'reader-depths))
+        (ewords (slot-value domain 'epoch-words))
         (existing (find-reader-slot domain actor)))
     (declare (type simple-vector actors)
-             (type (simple-array (unsigned-byte 64) (*)) epochs)
-             (type (simple-array fixnum (*)) depths))
+             (type (simple-array (unsigned-byte 64) (*)) epochs depths)
+             (type (simple-array (unsigned-byte 64) (2)) ewords))
     (if existing
         (progn
-          (incf (aref depths existing))
+          (%atomic-inc-u64 depths existing)
           (aref epochs existing))
-        (let ((free-slot (dotimes (i (length depths) nil)
-                           (when (zerop (aref depths i)) (return i)))))
-          (unless free-slot
+        (let ((claimed (dotimes (i (length depths) nil)
+                         (when (and (zerop (aref depths i))
+                                    (= 0 (cas-u64-vector depths i 0 +epoch-slot-claiming+)))
+                           (return i)))))
+          (unless claimed
             (error 'protection-contract-error :domain domain :message "Epoch reader table full"))
           (let ((e (current-epoch domain)))
-            (setf (svref actors free-slot) actor
-                  (aref epochs free-slot) e
-                  (aref depths free-slot) 1)
-            (incf (slot-value domain 'reader-count))
+            (setf (svref actors claimed) actor
+                  (aref epochs claimed) e)
+            (memory-fence-primitive :seq-cst)
+            (cas-u64-vector depths claimed +epoch-slot-claiming+ 1)
+            (%atomic-inc-u64 ewords 1)
             e)))))
 
 (defmethod leave-epoch ((domain epoch-domain) actor)
   (let ((slot (find-reader-slot domain actor)))
     (unless slot
       (error 'protection-contract-error :domain domain :message "Actor is not inside an epoch"))
-    (let* ((depths (slot-value domain 'reader-depths))
-           (new-depth (1- (aref depths slot))))
-      (declare (type (simple-array fixnum (*)) depths) (type fixnum new-depth))
-      (setf (aref depths slot) new-depth)
-      (when (zerop new-depth)
-        (setf (svref (slot-value domain 'reader-actors) slot) nil)
-        (decf (slot-value domain 'reader-count)))))
+    (let ((depths (slot-value domain 'reader-depths))
+          (actors (slot-value domain 'reader-actors))
+          (ewords (slot-value domain 'epoch-words)))
+      (declare (type (simple-array (unsigned-byte 64) (*)) depths)
+               (type simple-vector actors)
+               (type (simple-array (unsigned-byte 64) (2)) ewords))
+      (loop
+        (let ((cur (aref depths slot)))
+          (cond
+            ((<= cur 1)
+             (when (= cur (cas-u64-vector depths slot cur +epoch-slot-claiming+))
+               (setf (svref actors slot) nil)
+               (memory-fence-primitive :seq-cst)
+               (cas-u64-vector depths slot +epoch-slot-claiming+ 0)
+               (%atomic-dec-u64 ewords 1)
+               (return)))
+            (t
+             (when (= cur (cas-u64-vector depths slot cur (the (unsigned-byte 64) (1- cur))))
+               (return))))))))
   (values))
 
 (defmethod actor-epoch ((domain epoch-domain) actor)
@@ -366,20 +424,25 @@
       (aref (the (simple-array (unsigned-byte 64) (*)) (slot-value domain 'reader-epochs)) slot))))
 
 (defmethod epoch-quiescent-p ((domain epoch-domain) target-epoch)
+  (memory-fence-primitive :seq-cst)
   (let ((epochs (slot-value domain 'reader-epochs))
         (depths (slot-value domain 'reader-depths)))
-    (declare (type (simple-array (unsigned-byte 64) (*)) epochs)
-             (type (simple-array fixnum (*)) depths))
+    (declare (type (simple-array (unsigned-byte 64) (*)) epochs depths))
     (dotimes (i (length depths) t)
-      (when (and (plusp (aref depths i)) (< (aref epochs i) target-epoch))
-        (return nil)))))
+      (let ((d (aref depths i)))
+        (when (or (= d +epoch-slot-claiming+)
+                  (and (plusp d) (< (aref epochs i) target-epoch)))
+          (return nil))))))
 
 (defmethod advance-and-await-epoch ((domain epoch-domain) owner
                                     &key space shootdown-base shootdown-bytes)
   (unless owner
     (error 'protection-contract-error :domain domain
            :message "Epoch advance requires a non-NIL owner"))
-  (let ((target (1+ (current-epoch domain))))
+  (let* ((ewords (slot-value domain 'epoch-words))
+         (cur (aref ewords 0))
+         (target (the (unsigned-byte 64) (1+ cur))))
+    (declare (type (simple-array (unsigned-byte 64) (2)) ewords))
     (unless (epoch-quiescent-p domain target)
       (error 'epoch-quiescence-error :domain domain :target-epoch target
              :message "Active readers still hold a prior epoch"))
@@ -389,4 +452,6 @@
                :message "TLB shootdown requires SPACE, SHOOTDOWN-BASE, and SHOOTDOWN-BYTES"))
       (require-capability space 'tlb-shootdown-capability)
       (shootdown-tlb space shootdown-base shootdown-bytes :scope :all))
-    (setf (slot-value domain 'epoch) target)))
+    (cas-u64-vector ewords 0 cur target)
+    (memory-fence-primitive :seq-cst)
+    target))

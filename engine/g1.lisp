@@ -167,6 +167,8 @@
 (defclass g1-collector (precise-collector)
   ((space :type region-space :initarg :space :reader g1-space)
    (barrier :type g1-barrier :initarg :barrier :reader g1-barrier-of)
+   (conditionals :type (or null conditional-registry) :initarg :conditionals :initform nil
+                 :accessor g1-conditionals)
    ;; Active allocation targets
    (current-eden :type (or null heap-region) :initform nil :accessor g1-current-eden)
    (current-survivor :type (or null heap-region) :initform nil :accessor g1-current-survivor)
@@ -218,12 +220,14 @@
                                               (mixed-live-percent 85)
                                               (pause-budget-bytes 0)
                                               (work-capacity 4096)
+                                              conditionals
                                               (class 'g1-collector))
   (let* ((model (allocator-model rspace))
          (domain (allocator-domain rspace))
          (family (make-instance class
                                 :model model :domain domain
                                 :space rspace :barrier barrier
+                                :conditionals conditionals
                                 :max-eden-regions max-eden-regions
                                 :tenuring-threshold tenuring-threshold
                                 :ihop-percent ihop-percent
@@ -253,11 +257,16 @@
                      (eq family (barrier-collector barrier))))
       (error "Incompatible or unbound G1 region-space, remembering-model, or g1-barrier"))
     (bind-collection-user rspace family t)
-    (setf (slot-value family 'mark-visitor) (make-instance 'g1-mark-visitor :family family)
+    (setf (region-space-tlab-eden-cap rspace) max-eden-regions
+          (slot-value family 'mark-visitor) (make-instance 'g1-mark-visitor :family family)
           (slot-value family 'rset-builder) (make-instance 'g1-rset-builder :rspace rspace :model model)
           (barrier-collector barrier) family
           (g1-barrier-owner barrier) family)
     family))
+
+(defmethod mutator-route-allocator ((family g1-collector))
+  (g1-space family))
+(defmethod distinct-major-collection-p ((family g1-collector)) t)
 
 (defmethod collector-contains-start-p ((family g1-collector) address)
   (region-start-p (g1-space family) address))
@@ -891,6 +900,46 @@ reclaim dead old/humongous regions, and arm Mixed evacuation if garbage exists."
             (map-region-rset-objects rspace r family))))
       ;; 3. Drain copied destinations transitively.
       (g1-drain-evac-work family)
+      ;; 3b. Process conditionals (keep pending finalizers alive, repair moved refs, clear dead CSet weaks/ephemerons).
+      (let ((conds (g1-conditionals family)))
+        (when conds
+          (let ((conds (the conditional-registry conds))
+                (model (collector-model family)))
+            (let ((pt (conditional-pending-targets conds))
+                  (pn (conditional-pending-count conds)))
+              (declare (type (simple-array (unsigned-byte 64) (*)) pt) (type fixnum pn))
+              (dotimes (i pn)
+                (setf (aref pt i) (trace-reference family (aref pt i)))))
+            (g1-drain-evac-work family)
+            (conditionals-repair-forwarded conds model)
+            ;; Clear weak cells & ephemerons whose target/key died inside a non-evac-failed CSet region!
+            (let ((nw (conditional-nil-word conds))
+                  (wt (conditional-weak-targets conds))
+                  (wa (conditional-weak-active conds))
+                  (wn (conditional-weak-count conds)))
+              (declare (type (simple-array (unsigned-byte 64) (*)) wt)
+                       (type simple-bit-vector wa) (type fixnum wn))
+              (dotimes (i wn)
+                (when (= 1 (sbit wa i))
+                  (multiple-value-bind (addr ptr) (reference-address model (aref wt i))
+                    (when (and ptr (<= (allocator-base rspace) addr) (< addr (allocator-limit rspace)))
+                      (let ((r (region-of rspace addr)))
+                        (when (and (region-in-cset-p r) (not (region-evac-failed-p r)))
+                          (setf (sbit wa i) 0 (aref wt i) nw))))))))
+            (let ((nw (conditional-nil-word conds))
+                  (ek (conditional-eph-keys conds))
+                  (ev (conditional-eph-vals conds))
+                  (ea (conditional-eph-active conds))
+                  (en (conditional-eph-count conds)))
+              (declare (type (simple-array (unsigned-byte 64) (*)) ek ev)
+                       (type simple-bit-vector ea) (type fixnum en))
+              (dotimes (i en)
+                (when (= 1 (sbit ea i))
+                  (multiple-value-bind (kaddr kptr) (reference-address model (aref ek i))
+                    (when (and kptr (<= (allocator-base rspace) kaddr) (< kaddr (allocator-limit rspace)))
+                      (let ((r (region-of rspace kaddr)))
+                        (when (and (region-in-cset-p r) (not (region-evac-failed-p r)))
+                          (setf (sbit ea i) 0 (aref ek i) nw (aref ev i) nw)))))))))))
       ;; 4. Retire emptied CSet regions (or finalize evac-failed pinned regions).
       (begin-collection-mutation family)
       (dotimes (i (length regions))
@@ -960,6 +1009,16 @@ compact live objects into fresh :OLD regions when space permits, and rebuild all
     ;; 1. Complete precise full mark over ALL regions.
     (setf (mark-visitor-full-p mvis) t)
     (map-root-references roots mvis)
+    (let ((conds (g1-conditionals family)))
+      ;; Seed already-queued pending finalizers as strong roots before draining.
+      (when conds
+        (let* ((conds (the conditional-registry conds))
+               (pt (conditional-pending-targets conds))
+               (pn (conditional-pending-count conds)))
+          (declare (type (simple-array (unsigned-byte 64) (*)) pt) (type fixnum pn))
+          (dotimes (i pn)
+            (multiple-value-bind (addr ptr) (reference-address model (aref pt i))
+              (when ptr (g1-full-mark-address family addr)))))))
     (loop
       (loop
         (multiple-value-bind (addr ok) (g1-mark-pop family)
@@ -969,6 +1028,87 @@ compact live objects into fresh :OLD regions when space permits, and rebuild all
       (if (slot-value family 'mark-work-overflow)
           (g1-rescan-mark-overflow family t)
           (return)))
+    ;; 1b. Conditional liveness: Ephemeron fixed-point -> Weak/Ephemeron clearing -> Finalizer resurrection!
+    (let ((conds (g1-conditionals family)))
+      (when conds
+        (let* ((conds (the conditional-registry conds))
+               (nw (conditional-nil-word conds))
+               (ek (conditional-eph-keys conds))
+               (ev (conditional-eph-vals conds))
+               (ea (conditional-eph-active conds))
+               (en (conditional-eph-count conds)))
+          (declare (type (simple-array (unsigned-byte 64) (*)) ek ev)
+                   (type simple-bit-vector ea) (type fixnum en))
+          ;; Hayes 1997 exact ephemeron fixed-point loop!
+          (loop
+            (let ((marked-any nil))
+              (dotimes (i en)
+                (when (= 1 (sbit ea i))
+                  (multiple-value-bind (kaddr kptr) (reference-address model (aref ek i))
+                    (when (or (not kptr)
+                              (and (<= (allocator-base rspace) kaddr) (< kaddr (allocator-limit rspace))
+                                   (next-mark-bit-p rspace kaddr)))
+                      (multiple-value-bind (vaddr vptr) (reference-address model (aref ev i))
+                        (when (and vptr (<= (allocator-base rspace) vaddr) (< vaddr (allocator-limit rspace))
+                                   (not (next-mark-bit-p rspace vaddr)))
+                          (g1-full-mark-address family vaddr)
+                          (setf marked-any t)))))))
+              (unless marked-any (return))
+              (loop
+                (loop
+                  (multiple-value-bind (addr ok) (g1-mark-pop family)
+                    (unless ok (return))
+                    (when (region-start-p rspace addr)
+                      (scan-object mvis (reference-at model addr)))))
+                (if (slot-value family 'mark-work-overflow)
+                    (g1-rescan-mark-overflow family t)
+                    (return)))))
+          ;; Clear dead weak cells & dead ephemerons BEFORE finalizer resurrection.
+          (let ((wt (conditional-weak-targets conds))
+                (wa (conditional-weak-active conds))
+                (wn (conditional-weak-count conds)))
+            (declare (type (simple-array (unsigned-byte 64) (*)) wt)
+                     (type simple-bit-vector wa) (type fixnum wn))
+            (dotimes (i wn)
+              (when (= 1 (sbit wa i))
+                (multiple-value-bind (addr ptr) (reference-address model (aref wt i))
+                  (when (and ptr (<= (allocator-base rspace) addr) (< addr (allocator-limit rspace))
+                             (not (next-mark-bit-p rspace addr)))
+                    (setf (sbit wa i) 0 (aref wt i) nw))))))
+          (dotimes (i en)
+            (when (= 1 (sbit ea i))
+              (multiple-value-bind (kaddr kptr) (reference-address model (aref ek i))
+                (when (and kptr (<= (allocator-base rspace) kaddr) (< kaddr (allocator-limit rspace))
+                           (not (next-mark-bit-p rspace kaddr)))
+                  (setf (sbit ea i) 0 (aref ek i) nw (aref ev i) nw)))))
+          ;; Resurrect unreachable finalizer targets into pending queue & trace their subgraphs!
+          (let ((ft (conditional-fin-targets conds))
+                (fg (conditional-fin-tags conds))
+                (fa (conditional-fin-active conds))
+                (fn (conditional-fin-count conds))
+                (resurrected nil))
+            (declare (type (simple-array (unsigned-byte 64) (*)) ft fg)
+                     (type simple-bit-vector fa) (type fixnum fn))
+            (dotimes (i fn)
+              (when (= 1 (sbit fa i))
+                (multiple-value-bind (faddr fptr) (reference-address model (aref ft i))
+                  (when (and fptr (<= (allocator-base rspace) faddr) (< faddr (allocator-limit rspace))
+                             (not (next-mark-bit-p rspace faddr)))
+                    (setf (sbit fa i) 0)
+                    (queue-pending-finalizer conds (aref ft i) (aref fg i))
+                    (setf (aref ft i) nw)
+                    (g1-full-mark-address family faddr)
+                    (setf resurrected t)))))
+            (when resurrected
+              (loop
+                (loop
+                  (multiple-value-bind (addr ok) (g1-mark-pop family)
+                    (unless ok (return))
+                    (when (region-start-p rspace addr)
+                      (scan-object mvis (reference-at model addr)))))
+                (if (slot-value family 'mark-work-overflow)
+                    (g1-rescan-mark-overflow family t)
+                    (return))))))))
     (begin-collection-mutation family)
     ;; 2. Sweep dead starts and release completely empty & dead humongous regions!
     (let ((gshift (region-space-grain-shift rspace)))
@@ -1014,11 +1154,22 @@ compact live objects into fresh :OLD regions when space permits, and rebuild all
             (setf (region-in-cset-p (svref scratch i)) t))
           ;; Full-heap scan to repair every incoming edge to compacted regions!
           (map-root-references roots family)
+          (let ((conds (g1-conditionals family)))
+            (when conds
+              (let* ((conds (the conditional-registry conds))
+                     (pt (conditional-pending-targets conds))
+                     (pn (conditional-pending-count conds)))
+                (declare (type (simple-array (unsigned-byte 64) (*)) pt) (type fixnum pn))
+                (dotimes (i pn)
+                  (setf (aref pt i) (trace-reference family (aref pt i)))))))
           (dotimes (i (length regions))
             (let ((r (svref regions i)))
               (unless (or (region-in-cset-p r) (eq (region-role r) :free) (eq (region-role r) :humongous-cont))
                 (map-region-card-objects rspace r (region-base r) (region-limit r) family))))
           (g1-drain-evac-work family)
+          (let ((conds (g1-conditionals family)))
+            (when conds
+              (conditionals-repair-forwarded (the conditional-registry conds) model)))
           (dotimes (i compact-count)
             (let ((r (svref scratch i)))
               (setf (svref scratch i) nil)

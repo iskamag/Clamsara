@@ -220,8 +220,8 @@ hardware CAS/fetch-add on high-half VA #xFFFF800000000000 (C2.2)."
 
 #+sb-thread
 (defun test-mt-parallel-work-packet-trace ()
-  "4 OS threads tracing a 8,192-node cyclic/DAG graph in parallel using WORK-PACKET-POOL
-and lock-free hardware atomic RAW-BIT-MARKS claiming."
+  "4 OS threads tracing an 8,192-node cyclic/DAG graph in parallel using LOCK-FREE ABA-safe
+WORK-PACKET-POOL, atomic TERMINATION-COORDINATOR, and hardware atomic RAW-BIT-MARKS (ZERO mutexes!)."
   (let* ((nthreads 4)
          (nnodes 8192)
          (span 32)
@@ -233,8 +233,7 @@ and lock-free hardware atomic RAW-BIT-MARKS claiming."
          (alloc (make-bump-allocator model 0 heap-bytes))
          (marks (make-raw-bit-marks mem heap-bytes alloc))
          (pool (make-work-packet-pool :packet-count 512 :packet-capacity 64))
-         (coord (make-termination-coordinator pool))
-         (pool-lock (sb-thread:make-mutex :name "work-packet-pool-lock")))
+         (coord (make-termination-coordinator pool)))
     (clear-marks marks)
     ;; Build a connected graph of all 8,192 nodes (each node i -> (i+1) mod N and (i*3+7) mod N).
     (dotimes (i nnodes)
@@ -256,21 +255,19 @@ and lock-free hardware atomic RAW-BIT-MARKS claiming."
                      (let ((scanned 0)
                            (out-pkt nil))
                        (loop
-                         (let ((in-pkt (sb-thread:with-mutex (pool-lock)
-                                         (let ((p (steal-full-packet pool)))
-                                           (when p (worker-enter coord))
-                                           p))))
+                         ;; Lock-free enter BEFORE steal so no stolen packet is ever hidden at active=0!
+                         (worker-enter coord)
+                         (let ((in-pkt (steal-full-packet pool)))
                            (if (null in-pkt)
                                (progn
-                                 (when (sb-thread:with-mutex (pool-lock)
-                                         (and (null out-pkt) (work-terminated-p coord)))
-                                   (return scanned))
                                  (when out-pkt
-                                   (sb-thread:with-mutex (pool-lock)
-                                     (if (plusp (work-packet-count out-pkt))
-                                         (publish-full-packet pool out-pkt)
-                                         (return-empty-packet pool out-pkt))
-                                     (setf out-pkt nil)))
+                                   (if (plusp (work-packet-count out-pkt))
+                                       (publish-full-packet pool out-pkt)
+                                       (return-empty-packet pool out-pkt))
+                                   (setf out-pkt nil))
+                                 (worker-leave coord)
+                                 (when (work-terminated-p coord)
+                                   (return scanned))
                                  (sb-thread:thread-yield))
                                (progn
                                  (loop
@@ -282,19 +279,16 @@ and lock-free hardware atomic RAW-BIT-MARKS claiming."
                                          (multiple-value-bind (caddr ptr) (reference-address model child-word)
                                            (when (and ptr (eq (trace-claim-object marks caddr) :first))
                                              (unless out-pkt
-                                               (setf out-pkt (sb-thread:with-mutex (pool-lock)
-                                                               (claim-empty-packet pool))))
+                                               (setf out-pkt (claim-empty-packet pool)))
                                              (unless (work-packet-push out-pkt caddr)
-                                               (sb-thread:with-mutex (pool-lock)
-                                                 (publish-full-packet pool out-pkt)
-                                                 (setf out-pkt (claim-empty-packet pool)))
+                                               (publish-full-packet pool out-pkt)
+                                               (setf out-pkt (claim-empty-packet pool))
                                                (work-packet-push out-pkt caddr))))))))
-                                 (sb-thread:with-mutex (pool-lock)
-                                   (return-empty-packet pool in-pkt)
-                                   (when (and out-pkt (plusp (work-packet-count out-pkt)))
-                                     (publish-full-packet pool out-pkt)
-                                     (setf out-pkt nil))
-                                   (worker-leave coord)))))))))))
+                                 (return-empty-packet pool in-pkt)
+                                 (when (and out-pkt (plusp (work-packet-count out-pkt)))
+                                   (publish-full-packet pool out-pkt)
+                                   (setf out-pkt nil))
+                                 (worker-leave coord))))))))))
       ;; Every single one of the 8,192 nodes MUST be scanned EXACTLY ONCE across all 4 threads!
       (let ((total-scanned 0))
         (dotimes (tid nthreads) (incf total-scanned (svref counts tid)))

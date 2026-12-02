@@ -57,10 +57,11 @@
   :components ((:file "engine/raw-metadata")))
 
 (asdf:defsystem #:clamsara/concurrency
-  :description "TLAB fast paths, tiered barriers, scoped protection, epochs, and raw u64 work packets"
+  :description "TLAB fast paths, tiered barriers, scoped protection, epochs, raw u64 work packets, and weak/ephemeron/finalizer conditionals"
   :depends-on (#:clamsara #:clamsara/memory-protocol #:clamsara/raw-metadata)
   :serial t
   :components ((:file "engine/concurrency-core")
+               (:file "engine/conditionals")
                (:file "engine/concurrency")))
 
 (asdf:defsystem #:clamsara/regions

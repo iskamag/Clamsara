@@ -82,30 +82,30 @@
       (check (= 1 passes)))))
 
 (defun test-axis-admission ()
-  (let ((cheney (find-family-declaration 'cheney))
-        (c4 (find-family-declaration 'c4)))
+  (let ((cheney (find-family-declaration 'cheney-family))
+        (c4 (find-family-declaration 'c4-family)))
     (check (family-declaration-valid-p cheney))
     (check (family-declaration-valid-p c4))
-    (check (eq :concurrent-relocate (family-choice c4 :moving)))
-    (check (find-class 'clamsara::c4-family nil))
-    (check (typep (find-family-declaration 'genimmix) 'family-plan))
+    (check (typep c4 'moving-concurrent-relocate))
+    (check (find-class 'c4-family nil))
+    (check (typep (find-family-declaration 'genimmix-family) 'family-plan))
     (check (member :read-barrier (family-requirements c4)))
     (check (member :off-heap-forwarding (family-requirements c4)))
-    (check (null (admit-family 'c4 (make-host-capabilities
+    (check (null (admit-family 'c4-family (make-host-capabilities
                                     :write-barrier t :read-barrier t
                                     :off-heap-forwarding t :atomic-side-metadata t
                                     :scoped-stop t :tlb-shootdown t
                                     :off-heap-table t)
                                :errorp nil)))
-    (check (member :read-barrier (admit-family 'c4 (make-host-capabilities)
+    (check (member :read-barrier (admit-family 'c4-family (make-host-capabilities)
                                                :errorp nil)))
-    (rejects (construct-family 'c4 (make-family-components)))
-    (eval '(deffamily bad-moving
-             :structure :mark-region :metadata (:side) :reclamation (:trace)
-             :moving :concurrent-relocate :barriers (:card)
-             :scope (:global) :concurrency :concurrent-relocate))
-    (check (not (family-declaration-valid-p (find-family-declaration 'bad-moving))))
-    (rejects (admit-family 'bad-moving (make-host-capabilities
+    (rejects (construct-family 'c4-family (make-family-components)))
+    (eval '(deffamily bad-moving-family
+             structure-mark-region metadata-side reclamation-trace
+             moving-concurrent-relocate barriers-card
+             scope-global concurrency-concurrent-relocate))
+    (check (not (family-declaration-valid-p (find-family-declaration 'bad-moving-family))))
+    (rejects (admit-family 'bad-moving-family (make-host-capabilities
                                         :write-barrier t :read-barrier t
                                         :off-heap-forwarding t :atomic-side-metadata t
                                         :scoped-stop t :tlb-shootdown t)))))
@@ -170,7 +170,7 @@
                       :domain domain :model model :nursery young :mature mature
                       :barrier barrier
                       :roots (make-vector-roots domain (vector nil)))))
-    (let ((family (construct-family 'genimmix components)))
+    (let ((family (construct-family 'genimmix-family components)))
       (check (typep family 'genimmix))
       (check (eq barrier (model-write-barrier model)))
       (check (eq (collector-domain family) domain)))))

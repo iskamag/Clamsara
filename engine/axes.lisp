@@ -1,34 +1,8 @@
 (in-package #:clamsara)
 
-;;; v20 family composition with CLOS, MOP, multiple inheritance and method
-;;; combinations. Axis choices are classes composed into a family class. No
-;;; runtime family, axis, or builder registry exists.
-
-(eval-when (:compile-toplevel :load-toplevel :execute)
-  (defparameter *axis-order*
-    '(:structure :metadata :reclamation :moving :barriers :scope :concurrency))
-
-  (defun axis-category-class (axis)
-    (ecase axis
-      (:structure 'structure-axis)
-      (:metadata 'metadata-axis)
-      (:reclamation 'reclamation-axis)
-      (:moving 'moving-axis)
-      (:barriers 'barrier-axis)
-      (:scope 'scope-axis)
-      (:concurrency 'concurrency-axis)))
-
-  (defun axis-choice-class-name (axis value)
-    (intern (format nil "~A-~A" (symbol-name axis) (symbol-name value))
-            '#:clamsara))
-
-  (defun family-class-name (name)
-    (intern (format nil "~A-FAMILY" (symbol-name name)) '#:clamsara))
-
-  (defun axis-choice-mixins (axis value)
-    (if (listp value)
-        (mapcar (lambda (item) (axis-choice-class-name axis item)) value)
-        (list (axis-choice-class-name axis value)))))
+;;; v20 family composition. Axis choices and families are CLOS classes.
+;;; Multiple inheritance composes the axes; method combinations collect
+;;; requirements and constraints. No registries and no keyword-to-class table.
 
 (defclass family-plan () ()
   (:documentation "Base class for cold collector-family declarations."))
@@ -41,6 +15,45 @@
 (defclass scope-axis () ())
 (defclass concurrency-axis () ())
 
+(defmacro defaxis-choice (class category)
+  `(defclass ,class (,category) ()))
+
+(defaxis-choice structure-contiguous structure-axis)
+(defaxis-choice structure-free-list structure-axis)
+(defaxis-choice structure-mark-region structure-axis)
+(defaxis-choice structure-sliding structure-axis)
+(defaxis-choice structure-superblock structure-axis)
+(defaxis-choice structure-regions structure-axis)
+
+(defaxis-choice metadata-side metadata-axis)
+(defaxis-choice metadata-in-header metadata-axis)
+(defaxis-choice metadata-in-pointer metadata-axis)
+(defaxis-choice metadata-off-heap-table metadata-axis)
+
+(defaxis-choice reclamation-trace reclamation-axis)
+(defaxis-choice reclamation-rc reclamation-axis)
+(defaxis-choice reclamation-search reclamation-axis)
+
+(defaxis-choice moving-none moving-axis)
+(defaxis-choice moving-stw-copy moving-axis)
+(defaxis-choice moving-stw-evacuate moving-axis)
+(defaxis-choice moving-sliding moving-axis)
+(defaxis-choice moving-concurrent-relocate moving-axis)
+
+(defaxis-choice barriers-card barrier-axis)
+(defaxis-choice barriers-satb-pre barrier-axis)
+(defaxis-choice barriers-incremental-update barrier-axis)
+(defaxis-choice barriers-publication barrier-axis)
+(defaxis-choice barriers-field-log barrier-axis)
+(defaxis-choice barriers-lvb barrier-axis)
+
+(defaxis-choice scope-global scope-axis)
+(defaxis-choice scope-private scope-axis)
+
+(defaxis-choice concurrency-stop-the-world concurrency-axis)
+(defaxis-choice concurrency-concurrent-mark concurrency-axis)
+(defaxis-choice concurrency-concurrent-relocate concurrency-axis)
+
 (defclass family-class (closer-mop:standard-class)
   ((singleton :initform nil :accessor family-class-singleton))
   (:documentation "Metaclass that admits a composed family class at cold time."))
@@ -48,14 +61,6 @@
 (defmethod closer-mop:validate-superclass ((class family-class)
                                             (super closer-mop:standard-class))
   t)
-
-(defgeneric axis-choice-list (declaration axis-name)
-  (:method-combination append)
-  (:documentation "Append all declared choices for AXIS-NAME."))
-
-(defmethod axis-choice-list append ((declaration family-plan) axis-name)
-  (declare (ignore declaration axis-name))
-  nil)
 
 (defgeneric family-requirements (declaration)
   (:method-combination append)
@@ -69,129 +74,78 @@
 
 (defmethod family-constraint-p and ((declaration family-plan)) t)
 
-(defmacro defaxis-choice (axis value)
-  (let ((category (axis-category-class axis))
-        (class (axis-choice-class-name axis value)))
-    `(progn
-       (defclass ,class (,category) ())
-       (defmethod axis-choice-list append ((declaration ,class)
-                                            (axis-name (eql ,axis)))
-         (declare (ignore declaration axis-name))
-         (list ',value)))))
+(defmethod family-requirements append ((declaration barriers-card))
+  (declare (ignore declaration)) '(:write-barrier))
+(defmethod family-requirements append ((declaration barriers-satb-pre))
+  (declare (ignore declaration)) '(:write-barrier))
+(defmethod family-requirements append ((declaration barriers-incremental-update))
+  (declare (ignore declaration)) '(:write-barrier))
+(defmethod family-requirements append ((declaration barriers-publication))
+  (declare (ignore declaration)) '(:write-barrier))
+(defmethod family-requirements append ((declaration barriers-field-log))
+  (declare (ignore declaration)) '(:write-barrier))
+(defmethod family-requirements append ((declaration barriers-lvb))
+  (declare (ignore declaration)) '(:read-barrier))
 
-(defmacro defaxis-requirements (axis value requirements)
-  `(defmethod family-requirements append
-       ((declaration ,(axis-choice-class-name axis value)))
-     (declare (ignore declaration))
-     ',requirements))
+(defmethod family-requirements append ((declaration scope-private))
+  (declare (ignore declaration)) '(:scoped-stop))
 
-(defaxis-choice :structure :contiguous)
-(defaxis-choice :structure :free-list)
-(defaxis-choice :structure :mark-region)
-(defaxis-choice :structure :sliding)
-(defaxis-choice :structure :superblock)
-(defaxis-choice :structure :regions)
+(defmethod family-requirements append ((declaration concurrency-concurrent-relocate))
+  (declare (ignore declaration)) '(:tlb-shootdown))
 
-(defaxis-choice :metadata :side)
-(defaxis-choice :metadata :in-header)
-(defaxis-choice :metadata :in-pointer)
-(defaxis-choice :metadata :off-heap-table)
-
-(defaxis-choice :reclamation :trace)
-(defaxis-choice :reclamation :rc)
-(defaxis-choice :reclamation :search)
-
-(defaxis-choice :moving :none)
-(defaxis-choice :moving :stw-copy)
-(defaxis-choice :moving :stw-evacuate)
-(defaxis-choice :moving :sliding)
-(defaxis-choice :moving :concurrent-relocate)
-
-(defaxis-choice :barriers :card)
-(defaxis-choice :barriers :satb-pre)
-(defaxis-choice :barriers :incremental-update)
-(defaxis-choice :barriers :publication)
-(defaxis-choice :barriers :field-log)
-(defaxis-choice :barriers :lvb)
-
-(defaxis-choice :scope :global)
-(defaxis-choice :scope :private)
-
-(defaxis-choice :concurrency :stop-the-world)
-(defaxis-choice :concurrency :concurrent-mark)
-(defaxis-choice :concurrency :concurrent-relocate)
-
-(defaxis-requirements :barriers :card (:write-barrier))
-(defaxis-requirements :barriers :satb-pre (:write-barrier))
-(defaxis-requirements :barriers :incremental-update (:write-barrier))
-(defaxis-requirements :barriers :publication (:write-barrier))
-(defaxis-requirements :barriers :field-log (:write-barrier))
-(defaxis-requirements :barriers :lvb (:read-barrier))
-(defaxis-requirements :scope :private (:scoped-stop))
-(defaxis-requirements :concurrency :concurrent-relocate (:tlb-shootdown))
-(defaxis-requirements :metadata :off-heap-table (:off-heap-table))
+(defmethod family-requirements append ((declaration metadata-off-heap-table))
+  (declare (ignore declaration)) '(:off-heap-table))
 
 (defmethod family-requirements append ((declaration moving-concurrent-relocate))
-  (declare (ignore declaration))
-  '(:off-heap-forwarding :read-barrier))
+  (declare (ignore declaration)) '(:off-heap-forwarding :read-barrier))
 
 (defmethod family-constraint-p and ((declaration moving-concurrent-relocate))
-  (and (member :lvb (axis-choice-list declaration :barriers))
-       (member :off-heap-table (axis-choice-list declaration :metadata))))
+  (and (typep declaration 'concurrency-concurrent-relocate)
+       (typep declaration 'barriers-lvb)
+       (typep declaration 'metadata-off-heap-table)))
 
 (defmethod family-constraint-p and ((declaration concurrency-concurrent-relocate))
-  (and (member :lvb (axis-choice-list declaration :barriers))
-       (member :off-heap-table (axis-choice-list declaration :metadata))))
+  (and (typep declaration 'moving-concurrent-relocate)
+       (typep declaration 'barriers-lvb)
+       (typep declaration 'metadata-off-heap-table)))
 
 (defmethod family-constraint-p and ((declaration concurrency-concurrent-mark))
-  (intersection '(:satb-pre :incremental-update :field-log)
-                (axis-choice-list declaration :barriers)))
+  (typep declaration '(or barriers-satb-pre barriers-incremental-update
+                          barriers-field-log)))
 
 (defmethod family-constraint-p and ((declaration scope-private))
-  (member :publication (axis-choice-list declaration :barriers)))
+  (typep declaration 'barriers-publication))
 
-(defun family-declared-p (declaration axis)
-  (not (null (axis-choice-list declaration axis))))
-
-(defgeneric family-declaration-valid-p (declaration))
-(defmethod family-declaration-valid-p ((declaration family-plan))
-  (and (every (lambda (axis)
-                (or (eq axis :barriers)
-                    (family-declared-p declaration axis)))
-              *axis-order*)
-       (family-constraint-p declaration)))
-
-(defgeneric family-choice (declaration axis-name))
-(defmethod family-choice ((declaration family-plan) axis-name)
-  (let ((choices (axis-choice-list declaration axis-name)))
-    (if (cdr choices) choices (first choices))))
-
-(defmethod capabara:owner-of ((declaration family-plan)) :collector)
-(defmethod capabara:coverage-of ((declaration family-plan))
-  (family-choice declaration :scope))
-(defmethod capabara:phase-of ((declaration family-plan))
-  (family-choice declaration :concurrency))
+(defun required-axis-classes ()
+  '(structure-axis metadata-axis reclamation-axis moving-axis
+    scope-axis concurrency-axis))
 
 (defmethod closer-mop:finalize-inheritance :after ((class family-class))
   (let ((direct (closer-mop:class-direct-superclasses class)))
-    (dolist (axis *axis-order*)
-      (let ((category (axis-category-class axis)))
-        (unless (or (eq axis :barriers)
-                    (some (lambda (super)
-                            (and (symbolp (class-name super))
-                                 (subtypep (class-name super) category)))
-                          direct))
-          (error "Family class ~S does not declare axis ~S"
-                 (class-name class) axis))))))
+    (dolist (category (required-axis-classes))
+      (unless (some (lambda (super)
+                      (and (symbolp (class-name super))
+                           (subtypep (class-name super) category)))
+                    direct)
+        (error "Family class ~S does not declare ~S" (class-name class) category)))))
 
-(defmacro deffamily (name &rest axis-values)
-  (let ((mixins (loop for (axis value) on axis-values by #'cddr
-                      append (axis-choice-mixins axis value))))
-    `(defclass ,(family-class-name name) (,@mixins family-plan) ()
-       (:metaclass family-class))))
+(defgeneric family-declaration-valid-p (declaration))
+(defmethod family-declaration-valid-p ((declaration family-plan))
+  (family-constraint-p declaration))
+
+(defmethod capabara:owner-of ((declaration family-plan)) :collector)
+(defmethod capabara:coverage-of ((declaration scope-global)) :global)
+(defmethod capabara:coverage-of ((declaration scope-private)) :private)
+(defmethod capabara:phase-of ((declaration concurrency-stop-the-world)) :stop-the-world)
+(defmethod capabara:phase-of ((declaration concurrency-concurrent-mark)) :concurrent-mark)
+(defmethod capabara:phase-of ((declaration concurrency-concurrent-relocate)) :concurrent-relocate)
+
+(defmacro deffamily (name &rest mixins)
+  `(defclass ,name (,@mixins family-plan) ()
+     (:metaclass family-class)))
 
 (defun find-family-declaration (name)
-  (let ((class (or (find-class (family-class-name name) nil)
+  (let ((class (or (find-class name nil)
                    (error "Unknown collector family ~S" name))))
     (closer-mop:finalize-inheritance class)
     (or (family-class-singleton class)
@@ -199,7 +153,7 @@
 
 (defgeneric build-family (declaration components))
 (defmacro defbuilder (family builder)
-  `(defmethod build-family ((declaration ,(family-class-name family)) components)
+  `(defmethod build-family ((declaration ,family) components)
      (declare (ignore declaration))
      (funcall ',builder components)))
 
@@ -311,34 +265,32 @@
            (component-options components
                               '(:work :mature-marks :nursery-marks :defragment)))))
 
-(deffamily cheney
-  :structure :contiguous :metadata (:in-header) :reclamation (:trace)
-  :moving :stw-copy :barriers nil :scope (:global) :concurrency :stop-the-world)
-(defbuilder cheney build-cheney)
+(deffamily cheney-family
+  structure-contiguous metadata-in-header reclamation-trace
+  moving-stw-copy scope-global concurrency-stop-the-world)
+(defbuilder cheney-family build-cheney)
 
-(deffamily mark-sweep
-  :structure :free-list :metadata (:side) :reclamation (:trace)
-  :moving :none :barriers nil :scope (:global) :concurrency :stop-the-world)
-(defbuilder mark-sweep build-mark-sweep)
+(deffamily mark-sweep-family
+  structure-free-list metadata-side reclamation-trace
+  moving-none scope-global concurrency-stop-the-world)
+(defbuilder mark-sweep-family build-mark-sweep)
 
-(deffamily copying-generation
-  :structure :contiguous :metadata (:side) :reclamation (:trace)
-  :moving :stw-copy :barriers (:card) :scope (:global) :concurrency :stop-the-world)
-(defbuilder copying-generation build-copying-generation)
+(deffamily copying-generation-family
+  structure-contiguous metadata-side reclamation-trace
+  moving-stw-copy barriers-card scope-global concurrency-stop-the-world)
+(defbuilder copying-generation-family build-copying-generation)
 
-(deffamily sticky-mark-sweep
-  :structure :free-list :metadata (:side) :reclamation (:trace)
-  :moving :none :barriers (:card) :scope (:global) :concurrency :stop-the-world)
-(defbuilder sticky-mark-sweep build-sticky-mark-sweep)
+(deffamily sticky-mark-sweep-family
+  structure-free-list metadata-side reclamation-trace
+  moving-none barriers-card scope-global concurrency-stop-the-world)
+(defbuilder sticky-mark-sweep-family build-sticky-mark-sweep)
 
-(deffamily genimmix
-  :structure :mark-region :metadata (:side) :reclamation (:trace :rc)
-  :moving :stw-evacuate :barriers (:card) :scope (:global)
-  :concurrency :stop-the-world)
-(defbuilder genimmix build-genimmix)
+(deffamily genimmix-family
+  structure-mark-region metadata-side reclamation-trace reclamation-rc
+  moving-stw-evacuate barriers-card scope-global concurrency-stop-the-world)
+(defbuilder genimmix-family build-genimmix)
 
-(deffamily c4
-  :structure :mark-region :metadata (:side :off-heap-table)
-  :reclamation (:trace) :moving :concurrent-relocate
-  :barriers (:lvb :incremental-update) :scope (:global)
-  :concurrency :concurrent-relocate)
+(deffamily c4-family
+  structure-mark-region metadata-side metadata-off-heap-table reclamation-trace
+  moving-concurrent-relocate barriers-lvb barriers-incremental-update
+  scope-global concurrency-concurrent-relocate)

@@ -15,8 +15,8 @@
         (iso-register-actor family actor))
       family)))
 
-(deffamily iso-g1
-  :structure :regions :metadata (:side) :reclamation (:trace)
-  :moving :stw-evacuate :barriers (:satb-pre :card :publication)
-  :scope (:private) :concurrency :concurrent-mark)
-(defbuilder iso-g1 build-iso-g1)
+(deffamily iso-g1-family
+  structure-regions metadata-side reclamation-trace
+  moving-stw-evacuate barriers-satb-pre barriers-card barriers-publication
+  scope-private concurrency-concurrent-mark)
+(defbuilder iso-g1-family build-iso-g1)

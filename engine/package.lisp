@@ -83,20 +83,31 @@
    #:matrix-columns #:matrix-set-edge #:matrix-edge-p #:matrix-clear-row
    #:matrix-closure
     #:host-capabilities #:make-host-capabilities
-    #:family-plan #:family-class #:family-class-declaration
+    #:family-plan #:family-class #:family-class-singleton
     #:structure-axis #:metadata-axis #:reclamation-axis #:moving-axis
     #:barrier-axis #:scope-axis #:concurrency-axis
-    #:axis-choice-list #:family-requirements #:family-constraint-p
-    #:family-declaration-valid-p #:family-choice #:family-declared-p
-    #:defaxis-choice #:defaxis-requirements #:defaxis-admission
-    #:axis-order #:axis-choice-class-name
-    #:deffamily #:defbuilder #:build-family #:find-family-declaration
+    #:structure-contiguous #:structure-free-list #:structure-mark-region
+    #:structure-sliding #:structure-superblock #:structure-regions
+    #:metadata-side #:metadata-in-header #:metadata-in-pointer
+    #:metadata-off-heap-table
+    #:reclamation-trace #:reclamation-rc #:reclamation-search
+    #:moving-none #:moving-stw-copy #:moving-stw-evacuate #:moving-sliding
+    #:moving-concurrent-relocate
+    #:barriers-card #:barriers-satb-pre #:barriers-incremental-update
+    #:barriers-publication #:barriers-field-log #:barriers-lvb
+    #:scope-global #:scope-private
+    #:concurrency-stop-the-world #:concurrency-concurrent-mark
+    #:concurrency-concurrent-relocate
+    #:family-requirements #:family-constraint-p #:family-declaration-valid-p
+    #:defaxis-choice #:deffamily #:defbuilder #:build-family
+    #:find-family-declaration
     #:admit-family
     #:family-components #:make-family-components #:construct-family
     #:component-table #:components-options #:component
     #:optional-component #:component-option #:install-declared-write-barrier
-   #:cheney #:mark-sweep #:copying-generation #:sticky-mark-sweep
-   #:genimmix #:c4
+   #:cheney-family #:mark-sweep-family #:copying-generation-family
+   #:sticky-mark-sweep-family #:genimmix-family #:c4-family
+   #:g1-family #:iso-g1-family #:claimore-family
    ;; Block/line storage and direct-promotion GenImmix.
    #:immix-allocator #:make-immix-allocator #:immix-grain #:immix-line-size #:immix-block-size
    #:moving-marks-cover-p #:immix-current-start-p #:immix-promotion-fits-p #:reclaim-unmarked

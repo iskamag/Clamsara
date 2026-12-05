@@ -15,9 +15,10 @@
         (when nursery (claimore-register-nursery family nursery)))
       family)))
 
-(deffamily claimore
-  :structure (:sliding :superblock) :metadata (:side :off-heap-table)
-  :reclamation (:rc :trace) :moving :sliding
-  :barriers (:publication :field-log) :scope (:private :global)
-  :concurrency :concurrent-mark)
-(defbuilder claimore build-claimore)
+(deffamily claimore-family
+  structure-sliding structure-superblock
+  metadata-side metadata-off-heap-table
+  reclamation-rc reclamation-trace moving-sliding
+  barriers-publication barriers-field-log
+  scope-private scope-global concurrency-concurrent-mark)
+(defbuilder claimore-family build-claimore)

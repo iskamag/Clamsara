@@ -24,8 +24,10 @@
            ;; BOUNDED is the former sixty-four entry work stack; STACK passes
            ;; its large stack for both phases, and GRAY shares one exact set.
            (marking-work (if (eq mode :bounded) (make-pending-stack 64) nil))
-           (family (make-full-copying-generation eden a b mature cards
-                                                :pending pending :marking-work marking-work))
+           (family (make-family-full-copying-generation eden a b mature cards
+                                                       :pending pending :marking-work marking-work
+                                                       :host (make-family-host-capabilities
+                                                              :write-barrier t)))
            (roots (make-vector-roots domain (vector nil)))
            (total (retained-bytes family roots))
            (backing (* 4 region-bytes)) (auxiliary (- total backing)))
@@ -46,7 +48,11 @@
                                    :class (if sticky 'sticky-pool-allocator 'pool-allocator)))
          (cards (when sticky (make-object-cards pool))))
     (when cards (bind-object-cards memory cards))
-    (let* ((family (if sticky (make-sticky-mark-sweep pool cards) (make-mark-sweep pool)))
+    (let* ((family (if sticky
+                       (make-family-sticky-mark-sweep pool cards
+                                                      :host (make-family-host-capabilities
+                                                             :write-barrier t))
+                       (make-family-mark-sweep pool)))
            (roots (make-vector-roots domain (vector nil)))
            (auxiliary (- (retained-bytes family roots) bytes)))
       (format t "~&~S ~S heap=~D auxiliary=~D aux/usable=~,4F% retained-data-pass=~S~%"

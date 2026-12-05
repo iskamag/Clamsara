@@ -31,9 +31,11 @@
          (rspace (make-region-space model 0 total :region-size rsize :grain 16 :card-size 256))
          (barrier (make-g1-barrier rspace))
          (g1 (progn (bind-write-barrier model barrier)
-                    (make-g1-collector rspace barrier :max-eden-regions 4
-                                                      :tenuring-threshold 2
-                                                      :ihop-percent 95)))
+                    (make-family-g1 rspace barrier :max-eden-regions 4
+                                                   :tenuring-threshold 2
+                                                   :ihop-percent 95
+                                                   :host (make-family-host-capabilities
+                                                          :write-barrier t))))
          (rvec (make-array 2 :initial-element +raw-nil+))
          (roots (make-vector-roots domain rvec)))
     (values g1 roots)))
@@ -83,8 +85,10 @@
          (rspace (make-region-space model 0 total :region-size rsize :grain 16 :card-size 256))
          (barrier (make-iso-g1-barrier rspace))
          (iso (progn (bind-write-barrier model barrier)
-                     (make-iso-g1-collector rspace barrier :max-eden-regions 4
-                                                           :tenuring-threshold 2)))
+                    (make-family-iso-g1 rspace barrier :max-eden-regions 4
+                                                       :tenuring-threshold 2
+                                                       :host (make-family-host-capabilities
+                                                              :write-barrier t :scoped-stop t))))
          (actor (iso-register-actor iso (make-iso-actor :a1 :max-local-regions 4)))
          (rvec (make-array 2 :initial-element +raw-nil+))
          (roots (make-vector-roots domain rvec)))
@@ -129,7 +133,10 @@
          (cspace (make-claimore-space model 0 total :block-size bsize :grain 16 :blocks-per-mb 8))
          (barrier (make-claimore-barrier cspace))
          (clm (progn (bind-write-barrier model barrier)
-                     (make-claimore-collector cspace barrier)))
+                    (make-family-claimore
+                     cspace barrier
+                     :host (make-family-host-capabilities :write-barrier t :scoped-stop t
+                                                          :off-heap-table t))))
          (nursery (claimore-register-nursery clm (make-claimore-nursery :t1 :max-nursery-blocks 6)))
          (rvec (make-array 2 :initial-element +raw-nil+))
          (roots (make-vector-roots domain rvec)))

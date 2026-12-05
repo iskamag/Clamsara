@@ -77,7 +77,8 @@
          (mature (make-immix-allocator model nursery-bytes total :block-size 32768 :line-size 128 :grain 8))
          (barrier (make-immix-line-barrier mature))
          (_ (bind-write-barrier model barrier))
-         (family (make-genimmix nursery mature barrier))
+         (family (make-family-genimmix nursery mature barrier
+                                       :host (make-family-host-capabilities :write-barrier t)))
          (rvec (make-array 2 :initial-element +raw-nil+))
          (roots (make-vector-roots domain rvec)))
     (declare (ignore _))
@@ -105,7 +106,8 @@
          (rspace (make-region-space model 0 total :region-size rsize :grain 16 :card-size 256))
          (barrier (make-g1-barrier rspace))
          (_ (bind-write-barrier model barrier))
-         (g1 (make-g1-collector rspace barrier :max-eden-regions 4 :tenuring-threshold 2 :ihop-percent 95))
+         (g1 (make-family-g1 rspace barrier :max-eden-regions 4 :tenuring-threshold 2 :ihop-percent 95
+                             :host (make-family-host-capabilities :write-barrier t)))
          (rvec (make-array 2 :initial-element +raw-nil+))
          (roots (make-vector-roots domain rvec)))
     (declare (ignore _))
@@ -133,7 +135,8 @@
          (rspace (make-region-space model 0 total :region-size rsize :grain 16 :card-size 256))
          (barrier (make-iso-g1-barrier rspace))
          (_ (bind-write-barrier model barrier))
-         (iso (make-iso-g1-collector rspace barrier :max-eden-regions 4 :tenuring-threshold 2))
+         (iso (make-family-iso-g1 rspace barrier :max-eden-regions 4 :tenuring-threshold 2
+                                  :host (make-family-host-capabilities :write-barrier t :scoped-stop t)))
          (actor (iso-register-actor iso (make-iso-actor :a1 :max-local-regions 4)))
          (rvec (make-array 2 :initial-element +raw-nil+))
          (roots (make-vector-roots domain rvec)))
@@ -158,7 +161,10 @@
          (cspace (make-claimore-space model 0 total :block-size bsize :grain 16 :blocks-per-mb 8))
          (barrier (make-claimore-barrier cspace))
          (_ (bind-write-barrier model barrier))
-         (clm (make-claimore-collector cspace barrier))
+         (clm (make-family-claimore
+               cspace barrier
+               :host (make-family-host-capabilities :write-barrier t :scoped-stop t
+                                                    :off-heap-table t)))
          (nursery (claimore-register-nursery clm (make-claimore-nursery :t1 :max-nursery-blocks 6)))
          (rvec (make-array 2 :initial-element +raw-nil+))
          (roots (make-vector-roots domain rvec)))

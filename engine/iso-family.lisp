@@ -11,7 +11,7 @@
                    :tenuring-threshold (component-option components :tenuring-threshold 2)
                    :mixed-cset-max (component-option components :mixed-cset-max 4)
                    :work-capacity (component-option components :work-capacity 4096))))
-      (dolist (actor (getf (components-options components) :actors))
+      (dolist (actor (optional-component components :actors))
         (iso-register-actor family actor))
       family)))
 
@@ -20,3 +20,15 @@
   moving-stw-evacuate barriers-satb-pre barriers-card barriers-publication
   scope-private concurrency-concurrent-mark)
 (defbuilder iso-g1-family build-iso-g1)
+
+(defun make-family-iso-g1 (space barrier &key conditionals max-eden-regions
+                                              tenuring-threshold mixed-cset-max
+                                              work-capacity actors host)
+  (call-with-family
+   'iso-g1-family
+   (family-role-components :space space :barrier barrier :conditionals conditionals
+                           :max-eden-regions max-eden-regions
+                           :tenuring-threshold tenuring-threshold
+                           :mixed-cset-max mixed-cset-max
+                           :work-capacity work-capacity :actors actors)
+   host))

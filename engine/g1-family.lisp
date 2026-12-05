@@ -19,3 +19,18 @@
   moving-stw-evacuate barriers-satb-pre barriers-card
   scope-global concurrency-concurrent-mark)
 (defbuilder g1-family build-g1)
+
+(defun make-family-g1 (space barrier &key conditionals max-eden-regions
+                                          tenuring-threshold ihop-percent
+                                          mixed-cset-max mixed-live-percent
+                                          pause-budget-bytes work-capacity host)
+  (call-with-family
+   'g1-family
+   (family-role-components :space space :barrier barrier :conditionals conditionals
+                           :max-eden-regions max-eden-regions
+                           :tenuring-threshold tenuring-threshold
+                           :ihop-percent ihop-percent :mixed-cset-max mixed-cset-max
+                           :mixed-live-percent mixed-live-percent
+                           :pause-budget-bytes pause-budget-bytes
+                           :work-capacity work-capacity)
+   host))

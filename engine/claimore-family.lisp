@@ -22,3 +22,15 @@
   barriers-publication barriers-field-log
   scope-private scope-global concurrency-concurrent-mark)
 (defbuilder claimore-family build-claimore)
+
+(defun make-family-claimore (space barrier &key conditionals work-capacity
+                                                tenuring-threshold query-mode
+                                                peel-pass-limit nursery host)
+  (call-with-family
+   'claimore-family
+   (family-role-components :space space :barrier barrier :conditionals conditionals
+                           :work-capacity work-capacity
+                           :tenuring-threshold tenuring-threshold
+                           :query-mode query-mode :peel-pass-limit peel-pass-limit
+                           :nursery nursery)
+   host))

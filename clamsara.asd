@@ -49,7 +49,8 @@
                (:file "engine/generation-major")
                (:file "engine/sticky")
                (:file "engine/immix")
-               (:file "engine/genimmix"))
+               (:file "engine/genimmix")
+               (:file "engine/family-constructors"))
   :in-order-to ((asdf:test-op (asdf:test-op #:clamsara/tests))))
 
 (asdf:defsystem #:clamsara/raw-metadata

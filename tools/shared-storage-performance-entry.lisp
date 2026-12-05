@@ -7,7 +7,10 @@
                   :class (if sticky 'sticky-pool-allocator 'pool-allocator)))
          (cards (when sticky (make-object-cards pool))))
     (when cards (bind-object-cards model cards))
-    (let ((family (if sticky (make-sticky-mark-sweep pool cards) (make-mark-sweep pool)))
+    (let ((family (if sticky
+                      (make-family-sticky-mark-sweep pool cards
+                                                     :host (make-family-host-capabilities :write-barrier t))
+                      (make-family-mark-sweep pool)))
           (head nil))
       (dotimes (i 4096) (setf head (allocate-node pool (vector head (- (1+ i))))))
       (values family (make-vector-roots domain (vector head))))))

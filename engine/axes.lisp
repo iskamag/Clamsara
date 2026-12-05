@@ -196,22 +196,31 @@
   (or (gethash :options (component-table components)) nil))
 
 (defmethod capabara:protocol-value ((components family-components) key &optional default)
-  (capabara:plist-value (components-options components) key default))
+  (component-option components key default))
 
-(defun component-options (components keys)
-  (let ((options (components-options components))
-        (result nil))
-    (dolist (key keys result)
-      (when (capabara:value-present-p options key)
-        (setf (getf result key) (capabara:plist-value options key))))))
+(defun component-value (components key)
+  (multiple-value-bind (value present-p) (gethash key (component-table components))
+    (if present-p
+        (values value t)
+        (let ((options (components-options components)))
+          (if (capabara:value-present-p options key)
+              (values (capabara:plist-value options key) t)
+              (values nil nil))))))
 
 (defun component-option (components key &optional default)
-  (capabara:protocol-value components key default))
+  (multiple-value-bind (value present-p) (component-value components key)
+    (if present-p value default)))
+
+(defun component-or (components key default-thunk)
+  (multiple-value-bind (value present-p) (component-value components key)
+    (if present-p value (funcall default-thunk))))
 
 (defun construct-family (name components)
   (let ((declaration (find-family-declaration name)))
     (unless (family-declaration-valid-p declaration)
       (error "Family ~S is inadmissible" name))
+    (let ((host (optional-component components :host)))
+      (when host (admit-family name host)))
     (build-family declaration components)))
 
 (defun admit-family (name host &key (errorp t))
@@ -235,35 +244,54 @@
 
 (defun build-cheney (components)
   (make-cheney (component components :source)
-               (component components :destination)))
+               (component components :destination)
+               :class (component-option components :class 'cheney)))
 
 (defun build-mark-sweep (components)
-  (apply #'make-mark-sweep (component components :allocator)
-         (component-options components '(:marks))))
+  (let ((allocator (component components :allocator)))
+    (make-mark-sweep allocator
+                     :marks (component-or components :marks
+                                          (lambda () (make-bit-marks allocator)))
+                     :pending (component-or components :pending
+                                            (lambda () (make-pending-storage allocator))))))
 
 (defun build-copying-generation (components)
   (let ((cards (component components :cards)))
     (install-declared-write-barrier (allocator-model (component components :mature)) cards)
-    (apply #'make-full-copying-generation
-           (component components :eden) (component components :survivor)
-           (component components :spare) (component components :mature) cards
-           (component-options components '(:pending :marking-work)))))
+    (let ((eden (component components :eden))
+          (survivor (component components :survivor))
+          (spare (component components :spare))
+          (mature (component components :mature)))
+      (make-full-copying-generation eden survivor spare mature cards
+                                    :pending (component-option components :pending)
+                                    :marking-work (component-option components :marking-work)
+                                    :mature-marks
+                                    (component-or components :mature-marks
+                                                  (lambda () (make-bit-marks mature)))))))
 
 (defun build-sticky-mark-sweep (components)
   (let ((allocator (component components :allocator))
         (cards (component components :cards)))
     (install-declared-write-barrier (allocator-model allocator) cards)
-    (apply #'make-sticky-mark-sweep allocator cards
-           (component-options components '(:marks :pending)))))
+    (make-sticky-mark-sweep allocator cards
+                            :marks (component-or components :marks
+                                                 (lambda () (make-bit-marks allocator)))
+                            :pending (component-or components :pending
+                                                   (lambda () (make-pending-storage allocator))))))
 
 (defun build-genimmix (components)
   (let* ((nursery (component components :nursery))
          (mature (component components :mature))
          (barrier (component components :barrier)))
     (install-declared-write-barrier (allocator-model nursery) barrier)
-    (apply #'make-genimmix nursery mature barrier
-           (component-options components
-                              '(:work :mature-marks :nursery-marks :defragment)))))
+    (make-genimmix nursery mature barrier
+                   :work (component-or components :work
+                                       (lambda () (make-work-buffer 1024)))
+                   :mature-marks (component-or components :mature-marks
+                                               (lambda () (make-bit-marks mature)))
+                   :nursery-marks (component-or components :nursery-marks
+                                                (lambda () (make-bit-marks nursery)))
+                   :defragment (component-option components :defragment t))))
 
 (deffamily cheney-family
   structure-contiguous metadata-in-header reclamation-trace

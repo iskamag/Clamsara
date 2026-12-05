@@ -15,7 +15,8 @@
     (bind-write-barrier model barrier)
     (dotimes (i count)
       (setf head (allocate-node mature (vector head (- (1+ i))))))
-    (values (make-genimmix nursery mature barrier :defragment defragment)
+    (values (make-family-genimmix nursery mature barrier :defragment defragment
+                                  :host (make-family-host-capabilities :write-barrier t))
             (clamsara.stream-roots-test:make-mapped-roots domain (vector head -91 head) bitmap))))
 
 (defun run-major (family roots)

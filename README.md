@@ -22,6 +22,9 @@ every profile.
 
 Register this checkout with ASDF, then load or test normally:
 
+`clamsara` depends on Capabara as a separate sibling checkout. Register
+`../Capabara/` before loading this system.
+
 ```lisp
 (asdf:load-system :clamsara)
 (asdf:test-system :clamsara)

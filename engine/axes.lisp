@@ -1,88 +1,180 @@
 (in-package #:clamsara)
 
-;;; Declarative collector families. A family is a point in seven declared axes
-;;; plus the resources and capabilities needed to admit that point at cold time.
+;;; v20 collector-family declarations.
+;;; Axes are registered protocol objects. A family is a choice per axis.
+;;; Components are role-indexed; there is no fixed mega-record.
 
-(defstruct (host-capabilities (:constructor make-host-capabilities (&key
-                                                                   write-barrier
-                                                                   read-barrier
-                                                                   off-heap-forwarding
-                                                                   atomic-side-metadata
-                                                                   scoped-stop
-                                                                   tlb-shootdown)))
-  write-barrier read-barrier off-heap-forwarding atomic-side-metadata
-  scoped-stop tlb-shootdown)
+(defclass capability-host ()
+  ((capabilities :initarg :capabilities :initform nil :reader host-capabilities))
+  (:documentation "Test/protocol host backed by a capability plist."))
 
-(defstruct (family-declaration (:constructor make-family-declaration (name choices builder)))
-  name choices builder)
+(defun make-host-capabilities (&rest capabilities)
+  (make-instance 'capability-host :capabilities capabilities))
 
-(defstruct (family-admission (:constructor make-family-admission (family missing)))
-  family missing)
+(defmethod capabara:admitted-p ((host capability-host) requirement)
+  (capabara:plist-value (host-capabilities host) requirement))
 
-(defvar *family-registry* (make-hash-table :test 'eq))
+(defmethod capabara:protocol-value ((host capability-host) key &optional default)
+  (capabara:plist-value (host-capabilities host) key default))
 
-(defun register-family (name choices &optional builder)
-  (unless (symbolp name) (error "Family name must be a symbol"))
-  (setf (gethash name *family-registry*)
-        (make-family-declaration name choices builder))
+(defclass axis ()
+  ((name :initarg :name :reader axis-name)
+   (domain :initarg :domain :reader axis-domain)))
+
+(defclass singleton-axis (axis) ())
+(defclass set-axis (axis) ())
+
+(defclass barrier-axis (set-axis) ())
+(defclass metadata-axis (set-axis) ())
+(defclass scope-axis (set-axis) ())
+(defclass concurrency-axis (singleton-axis) ())
+
+(defgeneric axis-admits-p (axis value)
+  (:documentation "Return true when VALUE is admitted by AXIS."))
+(defgeneric axis-requirements (axis value declaration)
+  (:documentation "Capabilities required by an axis choice."))
+
+(defmethod axis-admits-p ((axis singleton-axis) value)
+  (member value (axis-domain axis)))
+
+(defmethod axis-admits-p ((axis set-axis) value)
+  (and (listp value)
+       (every (lambda (item) (member item (axis-domain axis))) value)))
+
+(defmethod axis-requirements (axis value declaration)
+  (declare (ignore axis value declaration))
+  nil)
+
+(defmethod axis-requirements ((axis barrier-axis) value declaration)
+  (declare (ignore axis declaration))
+  (append (when (set-difference value '(:lvb)) '(:write-barrier))
+          (when (member :lvb value) '(:read-barrier))))
+
+(defmethod axis-requirements ((axis scope-axis) value declaration)
+  (declare (ignore axis declaration))
+  (when (member :private value) '(:scoped-stop)))
+
+(defmethod axis-requirements ((axis concurrency-axis) value declaration)
+  (declare (ignore axis declaration))
+  (when (eq value :concurrent-relocate) '(:tlb-shootdown)))
+
+(defvar *axis-registry* (make-hash-table :test 'eq))
+(defvar *axis-order* '())
+
+(defun register-axis (name axis)
+  (setf (gethash name *axis-registry*) axis)
+  (pushnew name *axis-order*)
   name)
 
-(defmacro deffamily (name choices &key builder)
+(defmacro defaxis (name class &rest initargs)
   `(eval-when (:load-toplevel :execute)
-     (register-family ',name ',choices ',builder)))
+     (register-axis ',name
+                    (make-instance ',class :name ',name ,@initargs))))
+
+(defaxis :structure singleton-axis
+  :domain '(:contiguous :free-list :mark-region :sliding :superblock :regions))
+(defaxis :metadata metadata-axis
+  :domain '(:side :in-header :in-pointer :off-heap-table))
+(defaxis :reclamation set-axis
+  :domain '(:trace :rc :search))
+(defaxis :moving singleton-axis
+  :domain '(:none :stw-copy :stw-evacuate :sliding :concurrent-relocate))
+(defaxis :barriers barrier-axis
+  :domain '(:card :satb-pre :incremental-update :publication :field-log :lvb))
+(defaxis :scope scope-axis
+  :domain '(:global :private))
+(defaxis :concurrency concurrency-axis
+  :domain '(:stop-the-world :concurrent-mark :concurrent-relocate))
+
+(defun axis-order () (reverse *axis-order*))
+
+(defun find-axis (name)
+  (or (gethash name *axis-registry*)
+      (error "Unknown axis ~S" name)))
+
+(defclass family-declaration ()
+  ((name :initarg :name :reader family-declaration-name)
+   (choices :initarg :choices :reader family-declaration-choices)))
+
+(defclass family-admission ()
+  ((family :initarg :family :reader family-admission-family)
+   (missing :initarg :missing :reader family-admission-missing)))
+
+(defvar *family-registry* (make-hash-table :test 'eq))
+(defvar *family-builder-registry* (make-hash-table :test 'eq))
+
+(defun register-family (name choices)
+  (unless (symbolp name) (error "Family name must be a symbol"))
+  (dolist (axis (axis-order))
+    (unless (capabara:value-present-p choices axis)
+      (error "Family ~S omits axis ~S" name axis)))
+  (setf (gethash name *family-registry*)
+        (make-instance 'family-declaration :name name :choices choices))
+  name)
+
+(defmacro deffamily (name choices)
+  `(eval-when (:load-toplevel :execute)
+     (register-family ',name ',choices)))
+
+(defun register-family-builder (family builder)
+  (setf (gethash family *family-builder-registry*) builder)
+  family)
+
+(defmacro defbuilder (family builder)
+  `(eval-when (:load-toplevel :execute)
+     (register-family-builder ',family ',builder)))
 
 (defun find-family-declaration (name)
   (or (gethash name *family-registry*)
       (error "Unknown collector family ~S" name)))
 
-(defun family-choice (declaration key)
-  (getf (family-declaration-choices declaration) key))
+(defun find-family-builder (name &optional (errorp t))
+  (let ((designator (gethash name *family-builder-registry*)))
+    (cond ((null designator)
+           (and errorp (error "No builder is registered for family ~S" name)))
+          ((functionp designator) designator)
+          ((symbolp designator) (fdefinition designator))
+          (t (error "Invalid builder designator ~S for family ~S" designator name)))))
 
-(defun family-choice-list (declaration key)
-  (let ((value (family-choice declaration key)))
-    (if (listp value) value (and value (list value)))))
+(defgeneric family-choice (declaration axis-name))
+(defmethod family-choice ((declaration family-declaration) axis-name)
+  (getf (family-declaration-choices declaration) axis-name))
 
-(defun family-has-choice-p (declaration key &rest values)
-  (intersection values (family-choice-list declaration key)))
+(defun family-choice-list (declaration axis-name)
+  (let ((value (family-choice declaration axis-name)))
+    (if (listp value) (copy-list value) (and value (list value)))))
 
-(defun family-choice-valid-p (declaration key allowed)
-  (every (lambda (choice) (member choice allowed))
-         (family-choice-list declaration key)))
+(defun family-has-choice-p (declaration axis-name &rest values)
+  (not (null (intersection values (family-choice-list declaration axis-name)))))
 
-(defun family-declaration-valid-p (declaration)
-  (and
-   (family-choice-valid-p declaration :structure
-                          '(:contiguous :free-list :mark-region :sliding :superblock :regions))
-   (family-choice-valid-p declaration :metadata
-                          '(:side :in-header :in-pointer :off-heap-table))
-   (family-choice-valid-p declaration :reclamation '(:trace :rc :search))
-   (family-choice-valid-p declaration :moving
-                          '(:none :stw-copy :stw-evacuate :sliding :concurrent-relocate))
-   (family-choice-valid-p declaration :barriers
-                          '(:card :satb-pre :incremental-update :publication
-                            :field-log :lvb))
-   (family-choice-valid-p declaration :scope '(:global :private))
-   (family-choice-valid-p declaration :concurrency
-                          '(:stop-the-world :concurrent-mark :concurrent-relocate))
-   (family-choice-valid-p declaration :metadata-storage
-                          '(:contiguous :two-level :active-set))
-   (let ((moving (family-choice declaration :moving))
-         (concurrency (family-choice declaration :concurrency))
-         (storage (family-choice declaration :metadata-storage)))
-     (and
-      (or (not (eq moving :concurrent-relocate))
-          (and (eq concurrency :concurrent-relocate)
-               (family-has-choice-p declaration :barriers :lvb)
-               (family-has-choice-p declaration :metadata :off-heap-table)))
-      (or (not (eq concurrency :concurrent-mark))
-          (family-has-choice-p declaration :barriers :satb-pre :incremental-update
-                               :field-log))
-      (or (not (eq (family-choice declaration :scope) :private))
-          (family-has-choice-p declaration :barriers :publication))
-      (or (not (eq storage :two-level))
-          (family-has-choice-p declaration :metadata :side))
-      (or (not (eq storage :active-set))
-          (eq concurrency :stop-the-world))))))
+(defgeneric family-combination-valid-p (declaration))
+(defmethod family-combination-valid-p ((declaration family-declaration))
+  (let ((moving (family-choice declaration :moving))
+        (concurrency (family-choice declaration :concurrency)))
+    (and
+     (or (not (eq moving :concurrent-relocate))
+         (and (eq concurrency :concurrent-relocate)
+              (family-has-choice-p declaration :barriers :lvb)
+              (family-has-choice-p declaration :metadata :off-heap-table)))
+     (or (not (eq concurrency :concurrent-mark))
+         (family-has-choice-p declaration :barriers
+                              :satb-pre :incremental-update :field-log))
+     (or (not (family-has-choice-p declaration :scope :private))
+         (family-has-choice-p declaration :barriers :publication)))))
+
+(defgeneric family-declaration-valid-p (declaration))
+(defmethod family-declaration-valid-p ((declaration family-declaration))
+  (and (every (lambda (axis)
+                (axis-admits-p (find-axis axis)
+                               (family-choice declaration axis)))
+              (axis-order))
+       (family-combination-valid-p declaration)))
+
+(defmethod capabara:owner-of ((declaration family-declaration)) :collector)
+(defmethod capabara:coverage-of ((declaration family-declaration))
+  (family-choice declaration :scope))
+(defmethod capabara:phase-of ((declaration family-declaration))
+  (family-choice declaration :concurrency))
 
 (defun require-family-declaration (declaration)
   (unless (family-declaration-valid-p declaration)
@@ -91,153 +183,151 @@
            (family-declaration-choices declaration)))
   declaration)
 
-(defun family-requirements (declaration)
-  "Cold resources implied by the declared axes."
+(defgeneric family-combination-requirements (declaration))
+(defmethod family-combination-requirements ((declaration family-declaration))
+  (append
+   (when (and (family-has-choice-p declaration :metadata :off-heap-table)
+              (eq (family-choice declaration :moving) :concurrent-relocate))
+     '(:off-heap-forwarding))
+   (when (and (family-has-choice-p declaration :metadata :side)
+              (not (eq (family-choice declaration :concurrency) :stop-the-world)))
+     '(:atomic-side-metadata))))
+
+(defgeneric family-requirements (declaration))
+(defmethod family-requirements ((declaration family-declaration))
   (require-family-declaration declaration)
-  (let ((requirements '()))
-    (flet ((need (item) (pushnew item requirements)))
-      (when (family-choice-list declaration :barriers) (need :write-barrier))
-      (when (or (family-has-choice-p declaration :barriers :lvb)
-                (eq (family-choice declaration :moving) :concurrent-relocate))
-        (need :read-barrier))
-      (when (and (family-has-choice-p declaration :metadata :off-heap-table)
-                 (eq (family-choice declaration :moving) :concurrent-relocate))
-        (need :off-heap-forwarding))
-      (when (member (family-choice declaration :metadata-storage) '(:contiguous :two-level))
-        (need :atomic-side-metadata))
-      (when (eq (family-choice declaration :scope) :private) (need :scoped-stop))
-      (when (eq (family-choice declaration :concurrency) :concurrent-relocate)
-        (need :tlb-shootdown)))
+  (let ((requirements nil))
+    (dolist (axis (axis-order))
+      (dolist (requirement
+               (axis-requirements (find-axis axis)
+                                  (family-choice declaration axis)
+                                  declaration))
+        (pushnew requirement requirements)))
+    (dolist (requirement (family-combination-requirements declaration))
+      (pushnew requirement requirements))
     (nreverse requirements)))
 
 (defun admit-family (name host &key (errorp t))
   (let* ((declaration (find-family-declaration name))
          (requirements (family-requirements declaration))
          (missing (remove-if (lambda (requirement)
-                               (slot-value host
-                                           (intern (symbol-name requirement)
-                                                   'clamsara)))
-                             requirements)))
-    (let ((report (make-family-admission name missing)))
-      (when (and errorp missing)
-        (error "Family ~S needs missing host capabilities ~S" name missing))
-      report)))
+                               (capabara:admitted-p host requirement))
+                             requirements))
+         (report (make-instance 'family-admission :family name :missing missing)))
+    (when (and errorp missing)
+      (error "Family ~S needs missing host capabilities ~S" name missing))
+    report))
 
-;;; A components record carries only already-built objects. The declaration
-;;; selects the builder; no collector algorithm is copied into the registry.
-(defstruct family-components
-  domain memory model roots source destination allocator nursery mature
-  eden survivor spare space cards barrier load-barrier conditionals
-  (options nil))
+;;; Role-indexed component environment. Builders name the roles they need.
+(defclass family-components ()
+  ((components :initarg :components :initform nil :reader component-table)))
 
-(defun component (components name)
-  (let ((value (slot-value components name)))
-    (unless value (error "Family component ~S is required" name))
+(defun make-family-components (&rest role-values)
+  (let ((table (make-hash-table :test 'eq)))
+    (loop for (role value) on role-values by #'cddr
+          do (setf (gethash role table) value))
+    (make-instance 'family-components :components table)))
+
+(defgeneric component (components role))
+(defmethod component ((components family-components) role)
+  (let ((value (gethash role (component-table components))))
+    (unless value (error "Family component ~S is required" role))
     value))
 
-(defun component-option (components key &optional default)
-  (let ((absent (load-time-value (list :absent))))
-    (let ((value (getf (family-components-options components) key absent)))
-      (if (eq value absent) default value))))
+(defgeneric (setf component) (value components role))
+(defmethod (setf component) (value (components family-components) role)
+  (setf (gethash role (component-table components)) value))
+
+(defun optional-component (components role &optional default)
+  (or (gethash role (component-table components)) default))
+
+(defun components-options (components)
+  (or (gethash :options (component-table components)) nil))
 
 (defun component-options (components keys)
-  "Return only supplied KEY/value pairs."
-  (let ((absent (load-time-value (list :absent)))
-        (options nil))
-    (dolist (key keys options)
-      (let ((value (getf (family-components-options components) key absent)))
-        (unless (eq value absent)
-          (setf (getf options key) value))))))
+  (let ((options (components-options components))
+        (result nil))
+    (dolist (key keys result)
+      (when (capabara:value-present-p options key)
+        (setf (getf result key) (capabara:plist-value options key))))))
+
+(defun component-option (components key &optional default)
+  (capabara:protocol-value components key default))
+
+(defmethod capabara:protocol-value ((components family-components) key &optional default)
+  (capabara:plist-value (components-options components) key default))
 
 (defun construct-family (name components)
-  "Build an admitted family from its declaration and prebuilt components."
   (require-family-declaration (find-family-declaration name))
-  (let ((builder (family-declaration-builder (find-family-declaration name))))
-    (unless builder
-      (error "Family ~S is declared but has no admitted builder" name))
-    (funcall (if (functionp builder) builder (fdefinition builder))
-             (find-family-declaration name) components)))
+  (funcall (find-family-builder name) components))
 
 (defun install-declared-write-barrier (model barrier)
   (unless (eq (model-write-barrier model) barrier)
-    (if (typep barrier 'write-barrier)
-        (if (typep barrier 'object-cards)
-            (bind-object-cards model barrier)
-            (bind-write-barrier model barrier))
-        (error "Declared barrier ~S is not a write barrier" barrier)))
+    (cond ((typep barrier 'object-cards) (bind-object-cards model barrier))
+          ((typep barrier 'write-barrier) (bind-write-barrier model barrier))
+          (t (error "Declared barrier ~S is not a write barrier" barrier))))
   barrier)
 
-(defun build-cheney (declaration components)
-  (declare (ignore declaration))
-  (make-cheney (component components 'source) (component components 'destination)))
+(defun build-cheney (components)
+  (make-cheney (component components :source)
+               (component components :destination)))
 
-(defun build-mark-sweep (declaration components)
-  (declare (ignore declaration))
-  (apply #'make-mark-sweep
-         (component components 'allocator)
+(defun build-mark-sweep (components)
+  (apply #'make-mark-sweep (component components :allocator)
          (component-options components '(:marks))))
 
-(defun build-copying-generation (declaration components)
-  (declare (ignore declaration))
-  (let ((cards (component components 'cards)))
-    (install-declared-write-barrier (allocator-model (component components 'mature)) cards)
+(defun build-copying-generation (components)
+  (let ((cards (component components :cards)))
+    (install-declared-write-barrier (allocator-model (component components :mature)) cards)
     (apply #'make-full-copying-generation
-           (component components 'eden) (component components 'survivor)
-           (component components 'spare) (component components 'mature) cards
+           (component components :eden) (component components :survivor)
+           (component components :spare) (component components :mature) cards
            (component-options components '(:pending :marking-work)))))
 
-(defun build-sticky-mark-sweep (declaration components)
-  (declare (ignore declaration))
-  (let ((allocator (component components 'allocator))
-        (cards (component components 'cards)))
+(defun build-sticky-mark-sweep (components)
+  (let ((allocator (component components :allocator))
+        (cards (component components :cards)))
     (install-declared-write-barrier (allocator-model allocator) cards)
     (apply #'make-sticky-mark-sweep allocator cards
            (component-options components '(:marks :pending)))))
 
-(defun build-genimmix (declaration components)
-  (declare (ignore declaration))
-  (let* ((nursery (component components 'nursery))
-         (mature (component components 'mature))
-         (barrier (component components 'barrier)))
+(defun build-genimmix (components)
+  (let* ((nursery (component components :nursery))
+         (mature (component components :mature))
+         (barrier (component components :barrier)))
     (install-declared-write-barrier (allocator-model nursery) barrier)
     (apply #'make-genimmix nursery mature barrier
            (component-options components
                               '(:work :mature-marks :nursery-marks :defragment)))))
 
 (deffamily cheney
-    (:structure :contiguous :metadata :in-header :reclamation :trace
-     :moving :stw-copy :barriers () :scope :global :concurrency :stop-the-world
-     :metadata-storage :contiguous)
-  :builder build-cheney)
+    (:structure :contiguous :metadata (:in-header) :reclamation (:trace)
+     :moving :stw-copy :barriers () :scope (:global) :concurrency :stop-the-world))
+(defbuilder cheney build-cheney)
 
 (deffamily mark-sweep
-    (:structure :free-list :metadata :side :reclamation :trace
-     :moving :none :barriers () :scope :global :concurrency :stop-the-world
-     :metadata-storage :contiguous)
-  :builder build-mark-sweep)
+    (:structure :free-list :metadata (:side) :reclamation (:trace)
+     :moving :none :barriers () :scope (:global) :concurrency :stop-the-world))
+(defbuilder mark-sweep build-mark-sweep)
 
 (deffamily copying-generation
-    (:structure :contiguous :metadata :side :reclamation :trace
-     :moving :stw-copy :barriers (:card) :scope :global :concurrency :stop-the-world
-     :metadata-storage :contiguous)
-  :builder build-copying-generation)
+    (:structure :contiguous :metadata (:side) :reclamation (:trace)
+     :moving :stw-copy :barriers (:card) :scope (:global) :concurrency :stop-the-world))
+(defbuilder copying-generation build-copying-generation)
 
 (deffamily sticky-mark-sweep
-    (:structure :free-list :metadata :side :reclamation :trace
-     :moving :none :barriers (:card) :scope :global :concurrency :stop-the-world
-     :metadata-storage :contiguous)
-  :builder build-sticky-mark-sweep)
+    (:structure :free-list :metadata (:side) :reclamation (:trace)
+     :moving :none :barriers (:card) :scope (:global) :concurrency :stop-the-world))
+(defbuilder sticky-mark-sweep build-sticky-mark-sweep)
 
 (deffamily genimmix
-    (:structure :mark-region :metadata :side :reclamation (:trace :rc)
-     :moving :stw-evacuate :barriers (:card) :scope :global
-     :concurrency :stop-the-world :metadata-storage :contiguous)
-  :builder build-genimmix)
+    (:structure :mark-region :metadata (:side) :reclamation (:trace :rc)
+     :moving :stw-evacuate :barriers (:card) :scope (:global)
+     :concurrency :stop-the-world))
+(defbuilder genimmix build-genimmix)
 
-;;; C4 is deliberately declared before it is built. An omitted builder is a
-;;; missing implementation, not a defect in the axis vocabulary.
 (deffamily c4
     (:structure :mark-region :metadata (:side :off-heap-table)
-     :reclamation :trace :moving :concurrent-relocate
-     :barriers (:lvb :incremental-update) :scope :global
-     :concurrency :concurrent-relocate :metadata-storage :contiguous))
+     :reclamation (:trace) :moving :concurrent-relocate
+     :barriers (:lvb :incremental-update) :scope (:global)
+     :concurrency :concurrent-relocate))

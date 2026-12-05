@@ -87,6 +87,8 @@
     (check (family-declaration-valid-p cheney))
     (check (family-declaration-valid-p c4))
     (check (eq :concurrent-relocate (family-choice c4 :moving)))
+    (check (null (find-family-builder 'c4 nil)))
+    (check (functionp (find-family-builder 'genimmix nil)))
     (check (member :read-barrier (family-requirements c4)))
     (check (member :off-heap-forwarding (family-requirements c4)))
     (check (null (family-admission-missing
@@ -98,10 +100,9 @@
                                   (admit-family 'c4 (make-host-capabilities) :errorp nil))))
     (rejects (construct-family 'c4 (make-family-components)))
     (register-family 'bad-moving
-                     '(:structure :mark-region :metadata :side :reclamation :trace
+                     '(:structure :mark-region :metadata (:side) :reclamation (:trace)
                        :moving :concurrent-relocate :barriers (:card)
-                       :scope :global :concurrency :concurrent-relocate
-                       :metadata-storage :contiguous))
+                       :scope (:global) :concurrency :concurrent-relocate))
     (check (not (family-declaration-valid-p (find-family-declaration 'bad-moving))))
     (rejects (admit-family 'bad-moving (make-host-capabilities
                                         :write-barrier t :read-barrier t

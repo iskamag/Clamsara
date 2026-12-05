@@ -82,14 +82,20 @@
    #:matrix-stratum #:make-matrix-stratum #:matrix-rows
    #:matrix-columns #:matrix-set-edge #:matrix-edge-p #:matrix-clear-row
    #:matrix-closure
-   #:host-capabilities #:make-host-capabilities #:family-declaration
-   #:family-declaration-name #:family-declaration-choices
-   #:register-family #:deffamily #:find-family-declaration #:family-choice
-   #:family-choice-list #:family-has-choice-p #:family-declaration-valid-p
-   #:family-requirements #:admit-family #:family-admission
-   #:family-admission-family #:family-admission-missing
-   #:family-components #:make-family-components #:construct-family
-   #:component #:component-option #:install-declared-write-barrier
+    #:host-capabilities #:make-host-capabilities
+    #:axis #:singleton-axis #:set-axis #:axis-name #:axis-domain
+    #:axis-admits-p #:axis-requirements #:register-axis #:find-axis
+    #:defaxis #:axis-order
+    #:family-declaration #:family-declaration-name #:family-declaration-choices
+    #:register-family #:deffamily #:register-family-builder #:defbuilder
+    #:find-family-declaration #:find-family-builder #:family-choice
+    #:family-choice-list #:family-has-choice-p
+    #:family-combination-valid-p #:family-combination-requirements
+    #:family-declaration-valid-p #:family-requirements #:admit-family #:family-admission
+    #:family-admission-family #:family-admission-missing
+    #:family-components #:make-family-components #:construct-family
+    #:component-table #:components-options #:component
+    #:optional-component #:component-option #:install-declared-write-barrier
    #:cheney #:mark-sweep #:copying-generation #:sticky-mark-sweep
    #:genimmix #:c4
    ;; Block/line storage and direct-promotion GenImmix.

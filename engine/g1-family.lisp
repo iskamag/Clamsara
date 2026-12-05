@@ -15,7 +15,7 @@
                        :work-capacity (component-option components :work-capacity 4096))))
 
 (deffamily g1
-    (:structure :regions :metadata (:side) :reclamation (:trace)
-     :moving :stw-evacuate :barriers (:satb-pre :card) :scope (:global)
-     :concurrency :concurrent-mark))
+  :structure :regions :metadata (:side) :reclamation (:trace)
+  :moving :stw-evacuate :barriers (:satb-pre :card) :scope (:global)
+  :concurrency :concurrent-mark)
 (defbuilder g1 build-g1)

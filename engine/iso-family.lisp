@@ -16,7 +16,7 @@
       family)))
 
 (deffamily iso-g1
-    (:structure :regions :metadata (:side) :reclamation (:trace)
-     :moving :stw-evacuate :barriers (:satb-pre :card :publication)
-     :scope (:private) :concurrency :concurrent-mark))
+  :structure :regions :metadata (:side) :reclamation (:trace)
+  :moving :stw-evacuate :barriers (:satb-pre :card :publication)
+  :scope (:private) :concurrency :concurrent-mark)
 (defbuilder iso-g1 build-iso-g1)

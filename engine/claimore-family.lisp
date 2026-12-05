@@ -16,8 +16,8 @@
       family)))
 
 (deffamily claimore
-    (:structure (:sliding :superblock) :metadata (:side :off-heap-table)
-     :reclamation (:rc :trace) :moving :sliding
-     :barriers (:publication :field-log) :scope (:private :global)
-     :concurrency :concurrent-mark))
+  :structure (:sliding :superblock) :metadata (:side :off-heap-table)
+  :reclamation (:rc :trace) :moving :sliding
+  :barriers (:publication :field-log) :scope (:private :global)
+  :concurrency :concurrent-mark)
 (defbuilder claimore build-claimore)

@@ -496,7 +496,7 @@
                             (make-family-components
                              :space cspace :barrier barrier
                              :host (make-host-capabilities
-                                    :write-barrier t :atomic-side-metadata t :off-heap-table t :scoped-stop t)))))
+                                    :write-barrier t :atomic-side-metadata t :scoped-stop t)))))
             (nursery (claimore-register-nursery family (make-claimore-nursery :main :max-nursery-blocks 4)))
             (client (adapter:make-client family memory :class client-class
                                          :stack-size stack-size

@@ -178,7 +178,7 @@
                (make-family-components
                 :space cspace :barrier barrier
                 :host (make-host-capabilities
-                       :write-barrier t :atomic-side-metadata t :off-heap-table t :scoped-stop t))))
+                       :write-barrier t :atomic-side-metadata t :scoped-stop t))))
          (nursery (claimore-register-nursery clm (make-claimore-nursery :t1 :max-nursery-blocks 6)))
          (rvec (make-array 2 :initial-element +raw-nil+))
          (roots (make-vector-roots domain rvec)))

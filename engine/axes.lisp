@@ -93,11 +93,8 @@
 (defmethod family-requirements append ((declaration concurrency-concurrent-relocate))
   (declare (ignore declaration)) '(:tlb-shootdown))
 
-(defmethod family-requirements append ((declaration metadata-off-heap-table))
-  (declare (ignore declaration)) '(:off-heap-table))
-
 (defmethod family-requirements append ((declaration moving-concurrent-relocate))
-  (declare (ignore declaration)) '(:off-heap-forwarding :read-barrier))
+  (declare (ignore declaration)) '(:read-barrier))
 
 (defmethod family-constraint-p and ((declaration moving-concurrent-relocate))
   (and (typep declaration 'concurrency-concurrent-relocate)
@@ -157,18 +154,42 @@
      (declare (ignore declaration))
      (funcall ',builder components)))
 
-;;; Capability hosts and component environments remain protocol-backed.
+;;; Capability hosts are clients implementing Capabara's admission protocol.
 (defclass capability-host ()
-  ((capabilities :initarg :capabilities :initform nil :reader host-capabilities)))
+  ((write-barrier :initform nil)
+   (read-barrier :initform nil)
+   (atomic-side-metadata :initform nil)
+   (scoped-stop :initform nil)
+   (tlb-shootdown :initform nil)))
 
-(defun make-host-capabilities (&rest capabilities)
-  (make-instance 'capability-host :capabilities capabilities))
+(defun make-host-capabilities (&rest capability-designators)
+  (let ((host (make-instance 'capability-host)))
+    (loop for (requirement value) on capability-designators by #'cddr do
+      (let ((slot (case requirement
+                    (:write-barrier 'write-barrier)
+                    (:read-barrier 'read-barrier)
+                    (:atomic-side-metadata 'atomic-side-metadata)
+                    (:scoped-stop 'scoped-stop)
+                    (:tlb-shootdown 'tlb-shootdown)
+                    (otherwise (error "Unknown host capability ~S" requirement)))))
+        (setf (slot-value host slot) (not (null value)))))
+    host))
 
-(defmethod capabara:admitted-p ((host capability-host) requirement)
-  (capabara:plist-value (host-capabilities host) requirement))
-
-(defmethod capabara:protocol-value ((host capability-host) key &optional default)
-  (capabara:plist-value (host-capabilities host) key default))
+(defmethod capabara:admitted-p ((host capability-host)
+                                 (requirement (eql :write-barrier)))
+  (slot-value host 'write-barrier))
+(defmethod capabara:admitted-p ((host capability-host)
+                                 (requirement (eql :read-barrier)))
+  (slot-value host 'read-barrier))
+(defmethod capabara:admitted-p ((host capability-host)
+                                 (requirement (eql :atomic-side-metadata)))
+  (slot-value host 'atomic-side-metadata))
+(defmethod capabara:admitted-p ((host capability-host)
+                                 (requirement (eql :scoped-stop)))
+  (slot-value host 'scoped-stop))
+(defmethod capabara:admitted-p ((host capability-host)
+                                 (requirement (eql :tlb-shootdown)))
+  (slot-value host 'tlb-shootdown))
 
 (defclass family-components ()
   ((components :initarg :components :initform nil :reader component-table)))
@@ -196,16 +217,20 @@
 (defun components-options (components)
   (gethash :options (component-table components)))
 
-(defmethod capabara:protocol-value ((components family-components) key &optional default)
-  (component-option components key default))
+(defun option-present-p (plist key)
+  (let ((absent (load-time-value (list :absent))))
+    (not (eq (getf plist key absent) absent))))
+
+(defun option-value (plist key &optional default)
+  (getf plist key default))
 
 (defun component-value (components key)
   (multiple-value-bind (value present-p) (gethash key (component-table components))
     (if present-p
         (values value t)
         (let ((options (components-options components)))
-          (if (capabara:value-present-p options key)
-              (values (capabara:plist-value options key) t)
+          (if (option-present-p options key)
+              (values (option-value options key) t)
               (values nil nil))))))
 
 (defun component-option (components key &optional default)
@@ -229,9 +254,11 @@
     (unless (family-declaration-valid-p declaration)
       (error "Family ~S is inadmissible" name))
     (let* ((requirements (remove-duplicates (family-requirements declaration)))
-           (missing (remove-if (lambda (requirement)
-                                 (capabara:admitted-p host requirement))
-                               requirements)))
+           (missing-capabilities
+             (remove-if (lambda (requirement)
+                          (capabara:admitted-p host requirement))
+                        requirements))
+           (missing missing-capabilities))
       (when (and errorp missing)
         (error "Family ~S needs missing host capabilities ~S" name missing))
       missing)))

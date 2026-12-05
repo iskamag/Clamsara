@@ -90,12 +90,11 @@
     (check (find-class 'c4-family nil))
     (check (typep (find-family-declaration 'genimmix-family) 'family-plan))
     (check (member :read-barrier (family-requirements c4)))
-    (check (member :off-heap-forwarding (family-requirements c4)))
     (check (null (admit-family 'c4-family (make-host-capabilities
                                     :write-barrier t :read-barrier t
-                                    :off-heap-forwarding t :atomic-side-metadata t
+                                    :atomic-side-metadata t
                                     :scoped-stop t :tlb-shootdown t
-                                    :off-heap-table t)
+                                   )
                                :errorp nil)))
     (check (member :read-barrier (admit-family 'c4-family (make-host-capabilities)
                                                :errorp nil)))
@@ -107,7 +106,7 @@
     (check (not (family-declaration-valid-p (find-family-declaration 'bad-moving-family))))
     (rejects (admit-family 'bad-moving-family (make-host-capabilities
                                         :write-barrier t :read-barrier t
-                                        :off-heap-forwarding t :atomic-side-metadata t
+                                        :atomic-side-metadata t
                                         :scoped-stop t :tlb-shootdown t)))))
 
 (defclass logging-barrier (write-barrier)
@@ -203,8 +202,8 @@
   (let ((components (make-family-components
                      :host (make-host-capabilities
                             :write-barrier t :read-barrier t
-                            :off-heap-forwarding t :atomic-side-metadata t
-                            :scoped-stop t :tlb-shootdown t :off-heap-table t))))
+                            :atomic-side-metadata t
+                            :scoped-stop t :tlb-shootdown t))))
     (check (null (admit-family 'c4-family (component components :host))))
     (rejects (construct-family 'c4-family components))))
 

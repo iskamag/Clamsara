@@ -2,8 +2,13 @@
 
 ;;; Core write-barrier and remembering-model protocol (shared by all barriered collectors:
 ;;; Generational, Sticky, GenImmix, G1, Iso+G1, Claimore v2).
+(defclass load-barrier ()
+  ((allocator :type (or null allocator) :initarg :allocator :initform nil
+              :reader load-barrier-allocator)))
+
 (defclass remembering-model (object-model)
-  ((cards :type (or null write-barrier) :initform nil :reader model-write-barrier)))
+  ((cards :type (or null write-barrier) :initform nil :reader model-write-barrier)
+   (load-barrier :type (or null load-barrier) :initform nil :reader model-load-barrier)))
 (defclass write-barrier ()
   ((allocator :type (or null allocator) :initform nil :initarg :allocator :reader barrier-allocator)
    (collector :type (or null collector) :initform nil :accessor barrier-collector)))
@@ -57,6 +62,8 @@ Default delegates to REMEMBER-STORE on the location address; G1 logs SATB and cr
 (defgeneric initialize-write-barrier (barrier)
   (:documentation "Cold seeding of existing allocations before first installation."))
 
+(defmethod initialize-write-barrier ((barrier write-barrier)) barrier)
+
 (defun bind-write-barrier (model barrier)
   "Install one barrier for this model; seed stores predating installation."
   (require-access (model-domain model) nil)
@@ -78,3 +85,78 @@ Default delegates to REMEMBER-STORE on the location address; G1 logs SATB and cr
             (record-reference-post-store barrier model location old value)
             result))
         (store-reference model location value))))
+
+;;; Load barriers are a separate axis. The default load path is unchanged.
+(defgeneric barrier-load (barrier model location)
+  (:documentation "Load LOCATION through BARRIER. Moving families heal forwarding here."))
+(defmethod barrier-load (barrier (model object-model) location)
+  (declare (ignore barrier))
+  (load-reference model location))
+
+(defgeneric load-barrier-covers-model-p (barrier model)
+  (:documentation "Cold proof that BARRIER covers every mutator load in MODEL."))
+(defmethod load-barrier-covers-model-p ((barrier load-barrier) (model object-model))
+  (let ((allocator (load-barrier-allocator barrier)))
+    (and allocator
+         (eq (allocator-model allocator) model)
+         (eq t (barrier-covers-p barrier allocator)))))
+
+(defun bind-load-barrier (model barrier)
+  "Install one load barrier for MODEL; reject an unrelated or conflicting barrier."
+  (require-access (model-domain model) nil)
+  (unless (and (typep model 'remembering-model) (typep barrier 'load-barrier)
+               (eq t (load-barrier-covers-model-p barrier model))
+               (or (null (slot-value model 'load-barrier))
+                   (eq (slot-value model 'load-barrier) barrier)))
+    (error "Load barrier must cover this model's loads"))
+  (setf (slot-value model 'load-barrier) barrier))
+
+(defmethod mutator-load-reference ((model remembering-model) location)
+  (let ((barrier (slot-value model 'load-barrier)))
+    (if barrier
+        (barrier-load barrier model location)
+        (load-reference model location))))
+
+;;; A bundle fuses declared barrier components into one store path.
+(defclass composed-write-barrier (write-barrier)
+  ((components :initarg :components :reader barrier-components)))
+
+(defun make-barrier-bundle (components)
+  (unless (and (listp components) (every (lambda (b) (typep b 'write-barrier)) components))
+    (error "A barrier bundle requires a list of write barriers"))
+  (make-instance 'composed-write-barrier
+                 :components components
+                 :allocator (and components (barrier-allocator (first components)))))
+
+(defmethod barrier-covers-model-p ((barrier composed-write-barrier) (model object-model))
+  (every (lambda (component) (eq t (barrier-covers-model-p component model)))
+         (barrier-components barrier)))
+
+(defmethod barrier-needs-old-value-p ((barrier composed-write-barrier))
+  (some #'barrier-needs-old-value-p (barrier-components barrier)))
+
+(defmethod initialize-write-barrier ((barrier composed-write-barrier))
+  (dolist (component (barrier-components barrier))
+    (initialize-write-barrier component))
+  barrier)
+
+(defmethod remember-store ((barrier composed-write-barrier) address)
+  (dolist (component (barrier-components barrier))
+    (remember-store component address))
+  barrier)
+
+(defmethod record-reference-pre-store ((barrier composed-write-barrier) model location old new)
+  (dolist (component (barrier-components barrier))
+    (record-reference-pre-store component model location old new))
+  (values))
+
+(defmethod record-reference-post-store ((barrier composed-write-barrier) model location old new)
+  (dolist (component (barrier-components barrier))
+    (record-reference-post-store component model location old new))
+  (values))
+
+(defun bind-barrier-bundle (model bundle-or-components)
+  (let ((bundle (if (typep bundle-or-components 'composed-write-barrier)
+                    bundle-or-components
+                    (make-barrier-bundle bundle-or-components))))
+    (bind-write-barrier model bundle)))

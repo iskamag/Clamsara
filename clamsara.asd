@@ -27,7 +27,7 @@
   :description "Composable garbage collector engines for Common Lisp"
   :version "18.0.0"
   :license "MIT"
-  :depends-on (#:closer-mop)
+  :depends-on (#:closer-mop #:capabara)
   :serial t
   :components ((:file "engine/package")
                (:file "engine/admission")
@@ -37,6 +37,8 @@
                (:file "engine/allocators")
                (:file "engine/cheney")
                (:file "engine/index-set")
+               (:file "engine/strata")
+               (:file "engine/axes")
                (:file "engine/pending")
                (:file "engine/tracing-work")
                (:file "engine/region-pending")
@@ -76,14 +78,16 @@
   :depends-on (#:clamsara #:clamsara/regions #:clamsara/concurrency)
   :serial t
   :components ((:file "engine/g1-package")
-               (:file "engine/g1")))
+               (:file "engine/g1")
+               (:file "engine/g1-family")))
 
 (asdf:defsystem #:clamsara/iso
   :description "Iso actor-isolated heaps with Strong DLG eager publication composed over G1"
   :depends-on (#:clamsara #:clamsara/regions #:clamsara/concurrency #:clamsara/g1)
   :serial t
   :components ((:file "engine/iso-package")
-               (:file "engine/iso"))
+               (:file "engine/iso")
+               (:file "engine/iso-family"))
   :in-order-to ((asdf:test-op (asdf:test-op #:clamsara/iso/tests))))
 
 (asdf:defsystem #:clamsara/iso/tests
@@ -99,7 +103,8 @@
   :depends-on (#:clamsara #:clamsara/concurrency)
   :serial t
   :components ((:file "engine/claimore-package")
-               (:file "engine/claimore"))
+               (:file "engine/claimore")
+               (:file "engine/claimore-family"))
   :in-order-to ((asdf:test-op (asdf:test-op #:clamsara/claimore/tests))))
 
 (asdf:defsystem #:clamsara/claimore/tests
@@ -226,13 +231,14 @@
 (asdf:defsystem #:clamsara/tests
   :depends-on (#:clamsara/word-memory #:clamsara/test-harness)
   :serial t
-  :components ((:file "test/engine") (:file "test/generations") (:file "test/generation-major")
+  :components ((:file "test/engine") (:file "test/composition") (:file "test/generations") (:file "test/generation-major")
                (:file "test/sticky") (:file "test/pending") (:file "test/generation-pending")
                (:file "test/requests") (:file "test/remembered") (:file "test/genimmix")
                (:file "test/stream-roots") (:file "test/slot-types"))
   :perform (asdf:test-op (op system)
              (declare (ignore op system))
              (uiop:symbol-call '#:clamsara.engine-tests '#:run)
+             (uiop:symbol-call '#:clamsara.composition-tests '#:run)
              (uiop:symbol-call '#:clamsara.engine-tests '#:run-generations)
              (uiop:symbol-call '#:clamsara.engine-tests '#:run-major)
              (uiop:symbol-call '#:clamsara.engine-tests '#:run-sticky)

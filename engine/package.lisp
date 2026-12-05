@@ -66,7 +66,32 @@
    #:barrier-covers-model-p #:barrier-needs-old-value-p
    #:record-reference-pre-store #:record-reference-post-store #:record-reference-store
    #:initialize-write-barrier #:bind-write-barrier
+   #:load-barrier #:load-barrier-allocator #:model-load-barrier
+   #:barrier-load #:load-barrier-covers-model-p #:bind-load-barrier
+   #:composed-write-barrier #:barrier-components #:make-barrier-bundle #:bind-barrier-bundle
    #:dirty-object-barrier #:map-dirty-objects #:clear-dirty-objects
+   ;; Declared side metadata and collector-family composition.
+   #:stratum #:make-stratum #:stratum-granularity #:stratum-cell-type
+   #:stratum-default #:stratum-backing-kind #:stratum-index-kind
+   #:stratum-shared-p #:stratum-phase #:stratum-atomicity #:stratum-cell-index
+   #:stratum-base #:stratum-extent #:stratum-cell-count #:stratum-ref
+   #:stratum-cas #:stratum-get #:stratum-bit-p #:stratum-set-bit
+   #:stratum-clear-bit #:stratum-clear #:stratum-fold #:stratum-map-set-cells
+   #:stratum-charge #:stratum-project #:seal-stratum #:begin-stratum-use
+   #:retire-stratum #:fail-stratum
+   #:matrix-stratum #:make-matrix-stratum #:matrix-rows
+   #:matrix-columns #:matrix-set-edge #:matrix-edge-p #:matrix-clear-row
+   #:matrix-closure
+   #:host-capabilities #:make-host-capabilities #:family-declaration
+   #:family-declaration-name #:family-declaration-choices
+   #:register-family #:deffamily #:find-family-declaration #:family-choice
+   #:family-choice-list #:family-has-choice-p #:family-declaration-valid-p
+   #:family-requirements #:admit-family #:family-admission
+   #:family-admission-family #:family-admission-missing
+   #:family-components #:make-family-components #:construct-family
+   #:component #:component-option #:install-declared-write-barrier
+   #:cheney #:mark-sweep #:copying-generation #:sticky-mark-sweep
+   #:genimmix #:c4
    ;; Block/line storage and direct-promotion GenImmix.
    #:immix-allocator #:make-immix-allocator #:immix-grain #:immix-line-size #:immix-block-size
    #:moving-marks-cover-p #:immix-current-start-p #:immix-promotion-fits-p #:reclaim-unmarked

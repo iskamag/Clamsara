@@ -24,10 +24,12 @@
            ;; BOUNDED is the former sixty-four entry work stack; STACK passes
            ;; its large stack for both phases, and GRAY shares one exact set.
            (marking-work (if (eq mode :bounded) (make-pending-stack 64) nil))
-           (family (make-family-full-copying-generation eden a b mature cards
-                                                       :pending pending :marking-work marking-work
-                                                       :host (make-family-host-capabilities
-                                                              :write-barrier t)))
+           (family (construct-family
+                    'copying-generation-family
+                    (make-family-components
+                     :eden eden :survivor a :spare b :mature mature :cards cards
+                     :pending pending :marking-work marking-work
+                     :host (make-host-capabilities :write-barrier t))))
            (roots (make-vector-roots domain (vector nil)))
            (total (retained-bytes family roots))
            (backing (* 4 region-bytes)) (auxiliary (- total backing)))
@@ -49,10 +51,16 @@
          (cards (when sticky (make-object-cards pool))))
     (when cards (bind-object-cards memory cards))
     (let* ((family (if sticky
-                       (make-family-sticky-mark-sweep pool cards
-                                                      :host (make-family-host-capabilities
-                                                             :write-barrier t))
-                       (make-family-mark-sweep pool)))
+                       (construct-family
+                        'sticky-mark-sweep-family
+                        (make-family-components
+                         :allocator pool :cards cards
+                         :host (make-host-capabilities :write-barrier t)))
+                       (construct-family
+                        'mark-sweep-family
+                        (make-family-components
+                         :allocator pool
+                         :host (make-host-capabilities)))))
            (roots (make-vector-roots domain (vector nil)))
            (auxiliary (- (retained-bytes family roots) bytes)))
       (format t "~&~S ~S heap=~D auxiliary=~D aux/usable=~,4F% retained-data-pass=~S~%"

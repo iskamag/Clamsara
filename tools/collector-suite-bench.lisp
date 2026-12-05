@@ -77,8 +77,11 @@
          (mature (make-immix-allocator model nursery-bytes total :block-size 32768 :line-size 128 :grain 8))
          (barrier (make-immix-line-barrier mature))
          (_ (bind-write-barrier model barrier))
-         (family (make-family-genimmix nursery mature barrier
-                                       :host (make-family-host-capabilities :write-barrier t)))
+         (family (construct-family
+                  'genimmix-family
+                  (make-family-components
+                   :nursery nursery :mature mature :barrier barrier
+                   :host (make-host-capabilities :write-barrier t))))
          (rvec (make-array 2 :initial-element +raw-nil+))
          (roots (make-vector-roots domain rvec)))
     (declare (ignore _))
@@ -106,8 +109,12 @@
          (rspace (make-region-space model 0 total :region-size rsize :grain 16 :card-size 256))
          (barrier (make-g1-barrier rspace))
          (_ (bind-write-barrier model barrier))
-         (g1 (make-family-g1 rspace barrier :max-eden-regions 4 :tenuring-threshold 2 :ihop-percent 95
-                             :host (make-family-host-capabilities :write-barrier t)))
+         (g1 (construct-family
+              'g1-family
+              (make-family-components
+               :space rspace :barrier barrier
+               :max-eden-regions 4 :tenuring-threshold 2 :ihop-percent 95
+               :host (make-host-capabilities :write-barrier t))))
          (rvec (make-array 2 :initial-element +raw-nil+))
          (roots (make-vector-roots domain rvec)))
     (declare (ignore _))
@@ -135,8 +142,13 @@
          (rspace (make-region-space model 0 total :region-size rsize :grain 16 :card-size 256))
          (barrier (make-iso-g1-barrier rspace))
          (_ (bind-write-barrier model barrier))
-         (iso (make-family-iso-g1 rspace barrier :max-eden-regions 4 :tenuring-threshold 2
-                                  :host (make-family-host-capabilities :write-barrier t :scoped-stop t)))
+         (iso (construct-family
+               'iso-g1-family
+               (make-family-components
+                :space rspace :barrier barrier
+                :max-eden-regions 4 :tenuring-threshold 2
+                :host (make-host-capabilities
+                       :write-barrier t :atomic-side-metadata t :scoped-stop t))))
          (actor (iso-register-actor iso (make-iso-actor :a1 :max-local-regions 4)))
          (rvec (make-array 2 :initial-element +raw-nil+))
          (roots (make-vector-roots domain rvec)))
@@ -161,10 +173,12 @@
          (cspace (make-claimore-space model 0 total :block-size bsize :grain 16 :blocks-per-mb 8))
          (barrier (make-claimore-barrier cspace))
          (_ (bind-write-barrier model barrier))
-         (clm (make-family-claimore
-               cspace barrier
-               :host (make-family-host-capabilities :write-barrier t :scoped-stop t
-                                                    :off-heap-table t)))
+         (clm (construct-family
+               'claimore-family
+               (make-family-components
+                :space cspace :barrier barrier
+                :host (make-host-capabilities
+                       :write-barrier t :atomic-side-metadata t :off-heap-table t :scoped-stop t))))
          (nursery (claimore-register-nursery clm (make-claimore-nursery :t1 :max-nursery-blocks 6)))
          (rvec (make-array 2 :initial-element +raw-nil+))
          (roots (make-vector-roots domain rvec)))

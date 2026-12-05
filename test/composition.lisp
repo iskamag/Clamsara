@@ -175,10 +175,61 @@
       (check (eq barrier (model-write-barrier model)))
       (check (eq (collector-domain family) domain)))))
 
+(defun test-explicit-family-host ()
+  (let* ((domain (make-local-domain))
+         (model (make-remembered-headered-memory domain 1048576))
+         (young (make-bounded-bump-allocator model 0 131072 1024
+                                             :requests (make-quantized-requests 16 16 1024)))
+         (mature (make-immix-allocator model 131072 1048576 :grain 16))
+         (barrier (make-immix-block-barrier mature))
+         (host (make-host-capabilities :write-barrier t))
+         (components (make-family-components
+                      :nursery young :mature mature :barrier barrier
+                      :defragment nil :host host)))
+    (let ((family (construct-family 'genimmix-family components)))
+      (check (typep family 'genimmix))
+      (check (eq barrier (model-write-barrier model)))
+      (check (null (clamsara::genimmix-defragment family)))
+      (check (eq host (component components :host)))))
+  (let ((components (make-family-components
+                     :nursery :young :mature :mature :barrier :barrier
+                     :host (make-host-capabilities))))
+    (rejects (construct-family 'genimmix-family components))
+    (check (equal '(:write-barrier)
+                  (admit-family 'genimmix-family
+                                (component components :host) :errorp nil)))))
+
+(defun test-family-without-builder ()
+  (let ((components (make-family-components
+                     :host (make-host-capabilities
+                            :write-barrier t :read-barrier t
+                            :off-heap-forwarding t :atomic-side-metadata t
+                            :scoped-stop t :tlb-shootdown t :off-heap-table t))))
+    (check (null (admit-family 'c4-family (component components :host))))
+    (rejects (construct-family 'c4-family components))))
+
+(defun test-explicit-nil-components ()
+  (let ((components (make-family-components :empty nil :options '(:fallback 17))))
+    (check (null (component components :empty)))
+    (check (null (component-option components :empty :default)))
+    (check (eq :default (component-option components :absent :default)))
+    (check (eq 17 (component-option components :fallback :default)))
+    (check (null (clamsara::component-or components :empty
+                                         (lambda () :default))))
+    (check (eq :default (clamsara::component-or components :absent
+                                                (lambda () :default)))))
+  (rejects (component (make-family-components) :empty))
+  (let ((components (make-family-components :empty nil)))
+    (check (null (optional-component components :empty :default)))
+    (check (eq :default (optional-component components :absent :default)))))
+
 (defun run ()
   (let ((*checks* 0))
     (test-strata)
     (test-axis-admission)
     (test-composed-barriers)
     (test-declared-construction)
+    (test-explicit-family-host)
+    (test-family-without-builder)
+    (test-explicit-nil-components)
     (report "Clamsara axis, stratum and barrier composition")))

@@ -20,15 +20,3 @@
   moving-stw-evacuate barriers-satb-pre barriers-card barriers-publication
   scope-private concurrency-concurrent-mark)
 (defbuilder iso-g1-family build-iso-g1)
-
-(defun make-family-iso-g1 (space barrier &key conditionals max-eden-regions
-                                              tenuring-threshold mixed-cset-max
-                                              work-capacity actors host)
-  (call-with-family
-   'iso-g1-family
-   (family-role-components :space space :barrier barrier :conditionals conditionals
-                           :max-eden-regions max-eden-regions
-                           :tenuring-threshold tenuring-threshold
-                           :mixed-cset-max mixed-cset-max
-                           :work-capacity work-capacity :actors actors)
-   host))

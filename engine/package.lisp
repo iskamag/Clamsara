@@ -103,12 +103,8 @@
     #:find-family-declaration
     #:admit-family
     #:family-components #:make-family-components #:construct-family
-    #:make-family-cheney #:make-family-mark-sweep
-    #:make-family-copying-generation #:make-family-full-copying-generation
-    #:make-family-sticky-mark-sweep #:make-family-genimmix
     #:component-table #:components-options #:component
     #:optional-component #:component-option #:install-declared-write-barrier
-    #:family-role-components #:call-with-family #:make-family-host-capabilities
    #:cheney-family #:mark-sweep-family #:copying-generation-family
    #:sticky-mark-sweep-family #:genimmix-family #:c4-family
    #:g1-family #:iso-g1-family #:claimore-family

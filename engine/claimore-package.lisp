@@ -28,7 +28,6 @@
    #:claimore-read-barrier #:make-claimore-read-barrier #:claimore-read-barrier-heals
    ;; Claimore v2 Generational Collector (Nursery MGC/line-recycling/OVC + Promotion + Mature MGC/OVC/Fine)
    #:claimore-collector #:make-claimore-collector #:claimore-space-of #:claimore-barrier-of
-   #:make-family-claimore
    #:claimore-conditionals
    #:claimore-register-nursery #:claimore-nurseries
    #:claimore-reserve #:%claimore-reserve

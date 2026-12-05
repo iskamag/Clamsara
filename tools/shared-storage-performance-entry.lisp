@@ -8,9 +8,16 @@
          (cards (when sticky (make-object-cards pool))))
     (when cards (bind-object-cards model cards))
     (let ((family (if sticky
-                      (make-family-sticky-mark-sweep pool cards
-                                                     :host (make-family-host-capabilities :write-barrier t))
-                      (make-family-mark-sweep pool)))
+                      (construct-family
+                       'sticky-mark-sweep-family
+                       (make-family-components
+                        :allocator pool :cards cards
+                        :host (make-host-capabilities :write-barrier t)))
+                      (construct-family
+                       'mark-sweep-family
+                       (make-family-components
+                        :allocator pool
+                        :host (make-host-capabilities)))))
           (head nil))
       (dotimes (i 4096) (setf head (allocate-node pool (vector head (- (1+ i))))))
       (values family (make-vector-roots domain (vector head))))))

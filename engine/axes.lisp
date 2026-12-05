@@ -181,8 +181,8 @@
 
 (defgeneric component (components role))
 (defmethod component ((components family-components) role)
-  (let ((value (gethash role (component-table components))))
-    (unless value (error "Family component ~S is required" role))
+  (multiple-value-bind (value present-p) (component-value components role)
+    (unless present-p (error "Family component ~S is required" role))
     value))
 
 (defgeneric (setf component) (value components role))
@@ -190,10 +190,11 @@
   (setf (gethash role (component-table components)) value))
 
 (defun optional-component (components role &optional default)
-  (or (gethash role (component-table components)) default))
+  (multiple-value-bind (value present-p) (component-value components role)
+    (if present-p value default)))
 
 (defun components-options (components)
-  (or (gethash :options (component-table components)) nil))
+  (gethash :options (component-table components)))
 
 (defmethod capabara:protocol-value ((components family-components) key &optional default)
   (component-option components key default))
@@ -219,8 +220,8 @@
   (let ((declaration (find-family-declaration name)))
     (unless (family-declaration-valid-p declaration)
       (error "Family ~S is inadmissible" name))
-    (let ((host (optional-component components :host)))
-      (when host (admit-family name host)))
+    (multiple-value-bind (host host-p) (component-value components :host)
+      (when (and host-p host) (admit-family name host)))
     (build-family declaration components)))
 
 (defun admit-family (name host &key (errorp t))

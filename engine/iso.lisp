@@ -130,17 +130,7 @@ with zero dynamic allocation. Returns number of newly published objects."
                                            :initial-element 0)))
     barrier))
 
-(defun containing-object-start (rspace region interior-addr)
-  "Find the exact start address of the object containing INTERIOR-ADDR in REGION."
-  (declare (type (unsigned-byte 64) interior-addr))
-  (let* ((rbase (region-base region))
-         (gshift (region-space-grain-shift rspace))
-         (idx (ash (- interior-addr rbase) (- gshift)))
-         (starts (region-starts region))
-         (hit (position 1 starts :from-end t :start 0 :end (min (1+ idx) (length starts)))))
-    (declare (type fixnum gshift idx) (type simple-bit-vector starts))
-    (unless hit (error "Write location does not lie inside any current object start"))
-    (+ rbase (ash hit gshift))))
+;;; Enclosing object start resolution uses the shared CLAMSARA:CONTAINING-OBJECT-START protocol.
 
 (defmethod barrier-tier ((barrier iso-g1-barrier)) :inline)
 (defmethod barrier-fast-spec ((barrier iso-g1-barrier))
@@ -176,7 +166,9 @@ Fast O(1) path for purely-private :LOCAL source regions (public-count = 0 skips 
                   ;; Source is inside a mixed :LOCAL region -> check if source object is public!
                   ;; When (zerop (region-public-count src-region)), source is GUARANTEED private: O(1) skip!
                   ((and (plusp (region-public-count src-region))
-                        (region-object-public-p rspace (containing-object-start rspace src-region src-addr)))
+                        (multiple-value-bind (start ok) (containing-object-start rspace src-addr)
+                          (unless ok (error "Write location does not lie inside any current object start"))
+                          (region-object-public-p rspace start)))
                    (incf (iso-barrier-publications barrier) (iso-publish-graph barrier dst-addr)))
                   ;; Source is private in Actor A, target is private in Actor B -> reject BEFORE write!
                   ((not (eql (region-owner-actor src-region) (region-owner-actor dst-region)))

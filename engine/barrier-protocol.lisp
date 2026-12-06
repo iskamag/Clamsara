@@ -1,21 +1,50 @@
 (in-package #:clamsara)
 
-;;; Core write-barrier and remembering-model protocol (shared by all barriered collectors:
-;;; Generational, Sticky, GenImmix, G1, Iso+G1, Claimore v2).
-(defclass remembering-model (object-model)
-  ((cards :type (or null write-barrier) :initform nil :reader model-write-barrier)))
+;;; ---------------------------------------------------------------------------
+;;; Unified Transactional Read & Write Barrier Protocol (Concept 4)
+;;;
+;;; Single READ-BARRIER + WRITE-BARRIER protocol shared by every collector:
+;;;   Generational, Sticky, GenImmix, G1, Iso+G1, DLG-r, Claimore, C4, LXR.
+;;;
+;;; Store / CAS Transaction:
+;;;   1. barrier-pre-admit (reserve capacity / join epoch guard)
+;;;   2. [load-reference] iff barrier-needs-old-value-p
+;;;   3. record-reference-pre-store (isolation / Strong DLG publication)
+;;;   4. barrier-transform-store-value -> (VALUES final-value retry-p)
+;;;      (DLG-r stand-in transform, Evha pre-chi retry!)
+;;;   5. COMMIT (chi): sole store-reference / cas-reference
+;;;   6. Win: record-reference-post-store
+;;;      Loss / Retry: barrier-rollback-store (+ barrier-post-load-heal on CAS loss)
+;;;
+;;; Load Transaction:
+;;;   1. barrier-pre-load-admit -> token
+;;;   2. raw load-reference
+;;;   3. barrier-post-load-validate -> valid-p (NIL => discard & retry!)
+;;;   4. barrier-post-load-heal -> healed value (C4 LVB / DLG-r foreign trap)
+;;; ---------------------------------------------------------------------------
+
+(defclass read-barrier ()
+  ((allocator :type (or null allocator) :initform nil :initarg :allocator :reader barrier-allocator)
+   (collector :type (or null collector) :initform nil :accessor barrier-collector)))
+
 (defclass write-barrier ()
   ((allocator :type (or null allocator) :initform nil :initarg :allocator :reader barrier-allocator)
    (collector :type (or null collector) :initform nil :accessor barrier-collector)))
 
+(defclass remembering-model (object-model)
+  ((cards :type (or null write-barrier) :initform nil :reader model-write-barrier)
+   (read-barrier :type (or null read-barrier) :initform nil :reader model-read-barrier)))
+
+;;; ---------------------------------------------------------------------------
+;;; Write-Barrier Coverage, Data Requirements & Transactional Hooks
+;;; ---------------------------------------------------------------------------
 (defgeneric barrier-covers-p (barrier allocator)
-  (:documentation "Cold exact-T coverage of every pointer store in ALLOCATOR."))
+  (:documentation "Cold exact-T coverage of every pointer store or load in ALLOCATOR."))
 (defmethod barrier-covers-p ((barrier write-barrier) (allocator allocator)) nil)
+(defmethod barrier-covers-p ((barrier read-barrier) (allocator allocator)) nil)
 
 (defgeneric barrier-covers-model-p (barrier model)
-  (:documentation "Cold exact-T proof that BARRIER covers mutator pointer stores in MODEL.
-Single-allocator barriers check BARRIER-COVERS-P; whole-space barriers (G1, Iso, Claimore)
-specialize this directly."))
+  (:documentation "Cold exact-T proof that WRITE-BARRIER covers mutator pointer stores in MODEL."))
 (defmethod barrier-covers-model-p ((barrier write-barrier) (model object-model))
   (let ((alloc (barrier-allocator barrier)))
     (and alloc
@@ -23,9 +52,31 @@ specialize this directly."))
          (eq t (barrier-covers-p barrier alloc)))))
 
 (defgeneric barrier-needs-old-value-p (barrier)
-  (:documentation "True iff RECORD-REFERENCE-STORE requires the overwritten reference
-(e.g., SATB pre-write barriers or RC decrement barriers). Default NIL avoids an extra load."))
+  (:documentation "True iff store/CAS requires loading the overwritten old reference (SATB / RC)."))
 (defmethod barrier-needs-old-value-p ((barrier write-barrier)) nil)
+
+(defgeneric barrier-needs-source-object-p (barrier)
+  (:documentation "True iff store barrier triggers on the enclosing source object (LXR coalescing / Steele)."))
+(defmethod barrier-needs-source-object-p ((barrier write-barrier)) nil)
+
+(defgeneric barrier-pre-admit (barrier model location)
+  (:documentation "Pre-chi admission / buffer-space reservation / epoch guard join before raw load/store.
+Returns an opaque reservation TOKEN passed to BARRIER-ROLLBACK-STORE on CAS loss or retry."))
+(defmethod barrier-pre-admit ((barrier write-barrier) (model object-model) location)
+  (declare (ignore location)) nil)
+
+(defgeneric barrier-transform-store-value (barrier model location old-value new-value)
+  (:documentation "Optional pre-commit value transform or retry signal.
+Returns (VALUES final-value retry-p). When RETRY-P is true, rolls back and retries before chi."))
+(defmethod barrier-transform-store-value ((barrier write-barrier) (model object-model)
+                                          location old-value new-value)
+  (declare (ignore location old-value))
+  (values new-value nil))
+
+(defgeneric barrier-rollback-store (barrier model location token)
+  (:documentation "Release pre-admit reservations when a store retries or a CAS loses before chi."))
+(defmethod barrier-rollback-store ((barrier write-barrier) (model object-model) location token)
+  (declare (ignore location token)) (values))
 
 (defgeneric remember-store (storage location-address)
   (:documentation "Record barrier-specific evidence for LOCATION-ADDRESS if covered."))
@@ -40,8 +91,7 @@ before NEW-VALUE can become visible in memory."))
   (values))
 
 (defgeneric record-reference-post-store (barrier model location old-value new-value)
-  (:documentation "Post-store barrier hook invoked AFTER a mutator store or winning CAS commits.
-Default delegates to REMEMBER-STORE on the location address; G1 logs SATB and cross-region RSet."))
+  (:documentation "Post-store barrier hook invoked AFTER a mutator store or winning CAS commits."))
 (defmethod record-reference-post-store ((barrier write-barrier) (model object-model)
                                         location old-value new-value)
   (declare (ignore old-value new-value))
@@ -54,11 +104,18 @@ Default delegates to REMEMBER-STORE on the location address; G1 logs SATB and cr
   (record-reference-pre-store barrier model location old-value new-value)
   (record-reference-post-store barrier model location old-value new-value))
 
+(defgeneric record-reference-init-store (barrier model location new-value)
+  (:documentation "Post-store hook for initializing a newborn object slot (default: no-op)."))
+(defmethod record-reference-init-store ((barrier write-barrier) (model object-model)
+                                        location new-value)
+  (declare (ignore location new-value)) (values))
+
 (defgeneric initialize-write-barrier (barrier)
   (:documentation "Cold seeding of existing allocations before first installation."))
+(defmethod initialize-write-barrier ((barrier write-barrier)) barrier)
 
 (defun bind-write-barrier (model barrier)
-  "Install one barrier for this model; seed stores predating installation."
+  "Install one write barrier for MODEL; seed stores predating installation."
   (require-access (model-domain model) nil)
   (unless (and (typep model 'remembering-model) (typep barrier 'write-barrier)
                (eq t (barrier-covers-model-p barrier model))
@@ -67,14 +124,116 @@ Default delegates to REMEMBER-STORE on the location address; G1 logs SATB and cr
   (unless (slot-value model 'cards) (initialize-write-barrier barrier))
   (setf (slot-value model 'cards) barrier))
 
+;;; ---------------------------------------------------------------------------
+;;; Unified Read-Barrier Protocol (Load Transaction: Admit -> Load -> Validate/Retry -> Heal)
+;;; ---------------------------------------------------------------------------
+(defgeneric read-barrier-covers-model-p (barrier model)
+  (:documentation "Cold exact-T proof that READ-BARRIER covers every mutator load in MODEL."))
+(defmethod read-barrier-covers-model-p ((barrier read-barrier) (model object-model))
+  (let ((alloc (barrier-allocator barrier)))
+    (and alloc
+         (eq (allocator-model alloc) model)
+         (eq t (barrier-covers-p barrier alloc)))))
+
+(defgeneric barrier-pre-load-admit (barrier model location)
+  (:documentation "Pre-load admission / epoch entry before sole raw load. Returns opaque TOKEN."))
+(defmethod barrier-pre-load-admit ((barrier read-barrier) (model object-model) location)
+  (declare (ignore location)) nil)
+
+(defgeneric barrier-post-load-validate (barrier model location raw-value token)
+  (:documentation "Validate loaded RAW-VALUE (e.g. Evha sticky exposure check).
+Return T to accept, or NIL to discard RAW-VALUE and retry the load transaction."))
+(defmethod barrier-post-load-validate ((barrier read-barrier) (model object-model)
+                                       location raw-value token)
+  (declare (ignore location raw-value token)) t)
+
+(defgeneric barrier-post-load-heal (barrier model location raw-value)
+  (:documentation "Heal/transform validated RAW-VALUE (C4 LVB self-healing, DLG-r foreign trap)."))
+(defmethod barrier-post-load-heal ((barrier read-barrier) (model object-model)
+                                   location raw-value)
+  (declare (ignore location)) raw-value)
+
+(defgeneric barrier-read (barrier model location)
+  (:documentation "Execute full read-barrier load transaction from LOCATION."))
+(defmethod barrier-read ((barrier read-barrier) (model object-model) location)
+  (loop
+    (let* ((token (barrier-pre-load-admit barrier model location))
+           (raw (load-reference-ordered model location :acquire)))
+      (when (barrier-post-load-validate barrier model location raw token)
+        (return (barrier-post-load-heal barrier model location raw))))))
+(defmethod barrier-read ((barrier null) (model object-model) location)
+  (load-reference model location))
+
+(defun bind-read-barrier (model barrier)
+  "Install one read barrier for MODEL; reject an unrelated or conflicting barrier."
+  (require-access (model-domain model) nil)
+  (unless (and (typep model 'remembering-model) (typep barrier 'read-barrier)
+               (eq t (read-barrier-covers-model-p barrier model))
+               (or (null (slot-value model 'read-barrier))
+                   (eq (slot-value model 'read-barrier) barrier)))
+    (error "Read barrier must cover this model's loads"))
+  (setf (slot-value model 'read-barrier) barrier))
+
+;;; ---------------------------------------------------------------------------
+;;; Mutator Entry Points on REMEMBERING-MODEL
+;;; ---------------------------------------------------------------------------
+(defmethod mutator-load-reference ((model remembering-model) location)
+  (require-access (model-domain model) nil)
+  (let ((rb (slot-value model 'read-barrier)))
+    (if rb
+        (barrier-read rb model location)
+        (load-reference model location))))
+
 (defmethod mutator-store-reference ((model remembering-model) location value)
   (require-access (model-domain model) nil)
   (let ((barrier (slot-value model 'cards)))
     (if barrier
-        (let ((old (when (barrier-needs-old-value-p barrier)
-                     (load-reference model location))))
-          (record-reference-pre-store barrier model location old value)
-          (let ((result (store-reference model location value)))
-            (record-reference-post-store barrier model location old value)
-            result))
+        (loop
+          (let ((token (barrier-pre-admit barrier model location))
+                (old (when (barrier-needs-old-value-p barrier)
+                       (load-reference model location))))
+            (record-reference-pre-store barrier model location old value)
+            (multiple-value-bind (final retry-p)
+                (barrier-transform-store-value barrier model location old value)
+              (if retry-p
+                  (barrier-rollback-store barrier model location token)
+                  (let ((result (store-reference model location final)))
+                    (record-reference-post-store barrier model location old final)
+                    (return result))))))
         (store-reference model location value))))
+
+(defmethod mutator-cas-reference ((model remembering-model) location expected new &optional (order :acq-rel))
+  (require-access (model-domain model) nil)
+  (let ((wb (slot-value model 'cards))
+        (rb (slot-value model 'read-barrier)))
+    (if wb
+        (loop
+          (let ((token (barrier-pre-admit wb model location)))
+            (record-reference-pre-store wb model location expected new)
+            (multiple-value-bind (final retry-p)
+                (barrier-transform-store-value wb model location expected new)
+              (if retry-p
+                  (barrier-rollback-store wb model location token)
+                  (multiple-value-bind (old won)
+                      (cas-reference model location expected final order)
+                    (cond
+                      (won
+                       (record-reference-post-store wb model location old final)
+                       (return (values old t)))
+                      (t
+                       (barrier-rollback-store wb model location token)
+                       (return (values (if rb
+                                           (barrier-post-load-heal rb model location old)
+                                           old)
+                                       nil)))))))))
+        (multiple-value-bind (old won) (cas-reference model location expected new order)
+          (if (and (not won) rb)
+              (values (barrier-post-load-heal rb model location old) nil)
+              (values old won))))))
+
+(defmethod mutator-init-store-reference ((model remembering-model) location value)
+  (require-access (model-domain model) nil)
+  (let ((result (store-reference model location value))
+        (wb (slot-value model 'cards)))
+    (when wb (record-reference-init-store wb model location value))
+    result))

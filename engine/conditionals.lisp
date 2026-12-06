@@ -1,14 +1,18 @@
 (in-package #:clamsara.concurrency)
 
 ;;; ---------------------------------------------------------------------------
-;;; Preallocated Zero-Consing Conditional Liveness Registry:
-;;;   1. Weak Cells (clear to NIL-WORD when target dies; repair on evacuation)
-;;;   2. Ephemerons (Hayes 1997 exact fixed-point: mark VAL iff KEY is live)
-;;;   3. Finalizers (one-shot resurrection + pending queue, zero host allocation)
+;;; Preallocated Zero-Consing Conditional Liveness Registry (Concept 5):
+;;;   1. Weak Cells (explicit :WEAK-BEFORE-FINALIZER [L] vs :WEAK-AFTER-FINALIZER [S])
+;;;   2. Ephemerons (Hayes 1997 exact least fixed-point: mark VAL iff KEY is live)
+;;;   3. Finalizers (one-shot resurrection + callback support-root ownership + pending queue)
+;;;   4. Implements REFERENCE-PARTICIPANT for uniform integration across all collectors!
 ;;; ---------------------------------------------------------------------------
 
-(defclass conditional-registry ()
+(defclass conditional-registry (reference-participant)
   ((nil-word :type (unsigned-byte 64) :initarg :nil-word :reader conditional-nil-word)
+   (weak-policy :type (member :weak-before-finalizer :weak-after-finalizer)
+                :initarg :weak-policy :initform :weak-before-finalizer
+                :accessor conditional-weak-policy)
    ;; Weak cells
    (weak-targets :type (simple-array (unsigned-byte 64) (*)) :initarg :weak-targets
                  :reader conditional-weak-targets)
@@ -23,11 +27,13 @@
    (eph-active :type simple-bit-vector :initarg :eph-active
                :reader conditional-eph-active)
    (eph-count :type fixnum :initform 0 :accessor conditional-eph-count)
-   ;; Finalizers (target + 64-bit handler tag) & resurrected pending queue
+   ;; Finalizers (target + 64-bit handler tag + optional callback support root)
    (fin-targets :type (simple-array (unsigned-byte 64) (*)) :initarg :fin-targets
                 :reader conditional-fin-targets)
    (fin-tags :type (simple-array (unsigned-byte 64) (*)) :initarg :fin-tags
              :reader conditional-fin-tags)
+   (fin-support :type (simple-array (unsigned-byte 64) (*)) :initarg :fin-support
+                :reader conditional-fin-support)
    (fin-active :type simple-bit-vector :initarg :fin-active
                :reader conditional-fin-active)
    (fin-count :type fixnum :initform 0 :accessor conditional-fin-count)
@@ -38,14 +44,17 @@
    (pending-count :type fixnum :initform 0 :accessor conditional-pending-count)))
 
 (defun make-conditional-registry (&key (nil-word 2) (max-weak 256) (max-ephemerons 256)
-                                       (max-finalizers 256))
+                                       (max-finalizers 256)
+                                       (weak-policy :weak-before-finalizer))
   "Create a preallocated, zero-consing registry for weak cells, ephemerons, and finalizers."
   (unless (and (typep max-weak 'fixnum) (plusp max-weak)
                (typep max-ephemerons 'fixnum) (plusp max-ephemerons)
-               (typep max-finalizers 'fixnum) (plusp max-finalizers))
-    (error 'clamsara-error :message "Conditional registry capacities must be positive fixnums"))
+               (typep max-finalizers 'fixnum) (plusp max-finalizers)
+               (member weak-policy '(:weak-before-finalizer :weak-after-finalizer)))
+    (error 'clamsara-error :message "Invalid conditional registry capacities or weak policy"))
   (make-instance 'conditional-registry
                  :nil-word nil-word
+                 :weak-policy weak-policy
                  :weak-targets (make-array max-weak :element-type '(unsigned-byte 64) :initial-element nil-word)
                  :weak-active (make-array max-weak :element-type 'bit :initial-element 0)
                  :eph-keys (make-array max-ephemerons :element-type '(unsigned-byte 64) :initial-element nil-word)
@@ -53,6 +62,7 @@
                  :eph-active (make-array max-ephemerons :element-type 'bit :initial-element 0)
                  :fin-targets (make-array max-finalizers :element-type '(unsigned-byte 64) :initial-element nil-word)
                  :fin-tags (make-array max-finalizers :element-type '(unsigned-byte 64) :initial-element 0)
+                 :fin-support (make-array max-finalizers :element-type '(unsigned-byte 64) :initial-element nil-word)
                  :fin-active (make-array max-finalizers :element-type 'bit :initial-element 0)
                  :pending-targets (make-array max-finalizers :element-type '(unsigned-byte 64) :initial-element nil-word)
                  :pending-tags (make-array max-finalizers :element-type '(unsigned-byte 64) :initial-element 0)))
@@ -116,17 +126,20 @@
           (aref (conditional-eph-vals reg) id) nw))
   (values))
 
-(defun register-finalizer (reg target-word tag)
+(defun register-finalizer (reg target-word tag &optional support-root-word)
   (declare (type (unsigned-byte 64) target-word tag))
   (let ((targets (conditional-fin-targets reg))
         (tags (conditional-fin-tags reg))
+        (support (conditional-fin-support reg))
         (active (conditional-fin-active reg)))
-    (declare (type (simple-array (unsigned-byte 64) (*)) targets tags) (type simple-bit-vector active))
+    (declare (type (simple-array (unsigned-byte 64) (*)) targets tags support)
+             (type simple-bit-vector active))
     (let ((slot (position 0 active)))
       (unless slot
         (error 'clamsara-error :message "Finalizer registry capacity exhausted"))
       (setf (aref targets slot) target-word
             (aref tags slot) tag
+            (aref support slot) (or support-root-word (conditional-nil-word reg))
             (sbit active slot) 1)
       (when (>= slot (conditional-fin-count reg))
         (setf (conditional-fin-count reg) (1+ slot)))
@@ -164,44 +177,152 @@
             (values target tag t)))
         (values (conditional-nil-word reg) 0 nil))))
 
-(defun %conditional-repair-word (model word)
-  (declare (type (unsigned-byte 64) word))
-  (multiple-value-bind (addr ptr) (reference-address model word)
-    (declare (ignore addr))
-    (if ptr
-        (multiple-value-bind (target fwd) (forwarded-address model word)
-          (if fwd (rebuild-reference model word target) word))
-        word)))
-
-(defun conditionals-repair-forwarded (reg model)
-  "Update all live weak cells, ephemeron keys/values, finalizers, and pending finalizers
-whose targets were forwarded during an evacuation or compaction pause."
+;;; ---------------------------------------------------------------------------
+;;; Stratified Conditional Resolution (Hayes Ephemerons + L vs S Weak/Finalizer)
+;;; ---------------------------------------------------------------------------
+(defun %clear-dead-weaks (reg model live-p-fn)
   (let ((wt (conditional-weak-targets reg))
         (wa (conditional-weak-active reg))
-        (wn (conditional-weak-count reg)))
-    (declare (type (simple-array (unsigned-byte 64) (*)) wt) (type simple-bit-vector wa) (type fixnum wn))
+        (wn (conditional-weak-count reg))
+        (nw (conditional-nil-word reg)))
     (dotimes (i wn)
       (when (= 1 (sbit wa i))
-        (setf (aref wt i) (%conditional-repair-word model (aref wt i))))))
+        (multiple-value-bind (addr ptr) (reference-address model (aref wt i))
+          (when (and ptr (not (funcall live-p-fn addr)))
+            (setf (sbit wa i) 0
+                  (aref wt i) nw)))))))
+
+(defun %ephemeron-fixed-point (reg model live-p-fn mark-fn drain-fn)
   (let ((ek (conditional-eph-keys reg))
         (ev (conditional-eph-vals reg))
         (ea (conditional-eph-active reg))
         (en (conditional-eph-count reg)))
-    (declare (type (simple-array (unsigned-byte 64) (*)) ek ev) (type simple-bit-vector ea) (type fixnum en))
+    (loop
+      (let ((progressed nil))
+        (dotimes (i en)
+          (when (= 1 (sbit ea i))
+            (multiple-value-bind (kaddr kptr) (reference-address model (aref ek i))
+              (when (or (not kptr) (funcall live-p-fn kaddr))
+                (multiple-value-bind (vaddr vptr) (reference-address model (aref ev i))
+                  (when (and vptr (not (funcall live-p-fn vaddr)))
+                    (funcall mark-fn vaddr)
+                    (setf progressed t)))))))
+        (unless progressed (return))
+        (funcall drain-fn)))))
+
+(defun resolve-conditionals (reg model live-p-fn mark-fn drain-fn)
+  "Exact stratified conditional liveness resolution:
+  1. Keep pending finalizer targets & active finalizer callback support roots live.
+  2. Hayes ephemeron least fixed point -> logical liveness L.
+  3. If :WEAK-BEFORE-FINALIZER, freeze & clear dead weak cells against L now!
+  4. Discover dying finalizers, resurrect targets, re-run strong + ephemeron closure -> S.
+  5. If :WEAK-AFTER-FINALIZER, clear dead weak cells against S; clear dead ephemerons."
+  (let ((nw (conditional-nil-word reg)))
+    ;; Pending finalizers & active callback support roots are always strong roots.
+    (let ((pt (conditional-pending-targets reg))
+          (pn (conditional-pending-count reg)))
+      (dotimes (i pn)
+        (multiple-value-bind (addr ptr) (reference-address model (aref pt i))
+          (when (and ptr (not (funcall live-p-fn addr)))
+            (funcall mark-fn addr)))))
+    (let ((fs (conditional-fin-support reg))
+          (fa (conditional-fin-active reg))
+          (fn (conditional-fin-count reg)))
+      (dotimes (i fn)
+        (when (= 1 (sbit fa i))
+          (multiple-value-bind (addr ptr) (reference-address model (aref fs i))
+            (when (and ptr (not (funcall live-p-fn addr)))
+              (funcall mark-fn addr))))))
+    (funcall drain-fn)
+    ;; Phase A: Hayes ephemeron fixed point -> logical liveness L
+    (%ephemeron-fixed-point reg model live-p-fn mark-fn drain-fn)
+    ;; Policy :WEAK-BEFORE-FINALIZER freezes weak judgment against L
+    (when (eq (conditional-weak-policy reg) :weak-before-finalizer)
+      (%clear-dead-weaks reg model live-p-fn))
+    ;; Phase B: Finalizer discovery & resurrection -> physical survivors S
+    (let ((ft (conditional-fin-targets reg))
+          (fg (conditional-fin-tags reg))
+          (fs (conditional-fin-support reg))
+          (fa (conditional-fin-active reg))
+          (fn (conditional-fin-count reg))
+          (resurrected nil))
+      (dotimes (i fn)
+        (when (= 1 (sbit fa i))
+          (let ((tw (aref ft i)))
+            (multiple-value-bind (addr ptr) (reference-address model tw)
+              (when (and ptr (not (funcall live-p-fn addr)))
+                (setf (sbit fa i) 0
+                      (aref ft i) nw
+                      (aref fs i) nw)
+                (queue-pending-finalizer reg tw (aref fg i))
+                (funcall mark-fn addr)
+                (setf resurrected t))))))
+      (when resurrected
+        (funcall drain-fn)
+        (%ephemeron-fixed-point reg model live-p-fn mark-fn drain-fn)))
+    ;; Policy :WEAK-AFTER-FINALIZER clears dead weaks against S
+    (when (eq (conditional-weak-policy reg) :weak-after-finalizer)
+      (%clear-dead-weaks reg model live-p-fn))
+    ;; Clear dead ephemerons against S
+    (let ((ek (conditional-eph-keys reg))
+          (ev (conditional-eph-vals reg))
+          (ea (conditional-eph-active reg))
+          (en (conditional-eph-count reg)))
+      (dotimes (i en)
+        (when (= 1 (sbit ea i))
+          (multiple-value-bind (kaddr kptr) (reference-address model (aref ek i))
+            (when (and kptr (not (funcall live-p-fn kaddr)))
+              (setf (sbit ea i) 0
+                    (aref ek i) nw
+                    (aref ev i) nw)))))))
+  (values))
+
+(defun %conditional-repair-word (model word &optional forwarding)
+  (declare (type (unsigned-byte 64) word))
+  (multiple-value-bind (addr ptr) (reference-address model word)
+    (declare (ignore addr))
+    (if ptr
+        (multiple-value-bind (target fwd)
+            (if forwarding
+                (forwarding-lookup forwarding word)
+                (forwarded-address model word))
+          (if fwd (rebuild-reference model word target) word))
+        word)))
+
+(defun conditionals-repair-forwarded (reg model &optional forwarding)
+  "Update all live weak cells, ephemeron keys/values, finalizers, callback support roots,
+and pending finalizers whose targets were forwarded (in-header or off-heap forwarding)."
+  (let ((wt (conditional-weak-targets reg))
+        (wa (conditional-weak-active reg))
+        (wn (conditional-weak-count reg)))
+    (dotimes (i wn)
+      (when (= 1 (sbit wa i))
+        (setf (aref wt i) (%conditional-repair-word model (aref wt i) forwarding)))))
+  (let ((ek (conditional-eph-keys reg))
+        (ev (conditional-eph-vals reg))
+        (ea (conditional-eph-active reg))
+        (en (conditional-eph-count reg)))
     (dotimes (i en)
       (when (= 1 (sbit ea i))
-        (setf (aref ek i) (%conditional-repair-word model (aref ek i))
-              (aref ev i) (%conditional-repair-word model (aref ev i))))))
+        (setf (aref ek i) (%conditional-repair-word model (aref ek i) forwarding)
+              (aref ev i) (%conditional-repair-word model (aref ev i) forwarding)))))
   (let ((ft (conditional-fin-targets reg))
+        (fs (conditional-fin-support reg))
         (fa (conditional-fin-active reg))
         (fn (conditional-fin-count reg)))
-    (declare (type (simple-array (unsigned-byte 64) (*)) ft) (type simple-bit-vector fa) (type fixnum fn))
     (dotimes (i fn)
       (when (= 1 (sbit fa i))
-        (setf (aref ft i) (%conditional-repair-word model (aref ft i))))))
+        (setf (aref ft i) (%conditional-repair-word model (aref ft i) forwarding)
+              (aref fs i) (%conditional-repair-word model (aref fs i) forwarding)))))
   (let ((pt (conditional-pending-targets reg))
         (pn (conditional-pending-count reg)))
-    (declare (type (simple-array (unsigned-byte 64) (*)) pt) (type fixnum pn))
     (dotimes (i pn)
-      (setf (aref pt i) (%conditional-repair-word model (aref pt i)))))
+      (setf (aref pt i) (%conditional-repair-word model (aref pt i) forwarding))))
   (values))
+
+;;; REFERENCE-PARTICIPANT methods on CONDITIONAL-REGISTRY
+(defmethod participant-resolve-conditionals ((reg conditional-registry) collector live-p-fn mark-fn drain-fn)
+  (resolve-conditionals reg (collector-model collector) live-p-fn mark-fn drain-fn))
+
+(defmethod participant-repair-forwarded ((reg conditional-registry) model forwarding)
+  (conditionals-repair-forwarded reg model forwarding))

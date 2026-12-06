@@ -73,9 +73,10 @@
 
 (asdf:defsystem #:clamsara
   :description "Composable garbage collector engines for Common Lisp"
-  :version "18.0.0"
+  :version "20.0.0"
   :license "MIT"
-  :depends-on (#:closer-mop)
+  :depends-on (#:closer-mop #:clamsara/memory-protocol #:clamsara/strata-protocol
+               #:clamsara/strata #:clamsara/lowering)
   :serial t
   :components ((:file "engine/package")
                (:file "engine/admission")
@@ -95,6 +96,8 @@
                (:file "engine/generation-major")
                (:file "engine/sticky")
                (:file "engine/immix")
+               (:file "engine/geometry")
+               (:file "engine/forwarding")
                (:file "engine/genimmix"))
   :in-order-to ((asdf:test-op (asdf:test-op #:clamsara/tests))))
 
@@ -175,12 +178,15 @@
   :in-order-to ((asdf:test-op (asdf:test-op #:clamsara/raw-word-model/tests))))
 
 (asdf:defsystem #:clamsara/raw-word-model/tests
-  :depends-on (#:clamsara/raw-word-model #:clamsara/memory-sim #:clamsara/raw-metadata #:clamsara/concurrency #:clamsara/test-harness)
+  :depends-on (#:clamsara/raw-word-model #:clamsara/memory-sim #:clamsara/raw-metadata
+               #:clamsara/concurrency #:clamsara/regions #:clamsara/test-harness)
   :serial t
-  :components ((:file "test/raw-concurrency"))
+  :components ((:file "test/raw-concurrency")
+               (:file "test/transactions"))
   :perform (asdf:test-op (op system)
              (declare (ignore op system))
-             (uiop:symbol-call '#:clamsara.raw-concurrency-tests '#:run)))
+             (uiop:symbol-call '#:clamsara.raw-concurrency-tests '#:run)
+             (uiop:symbol-call '#:clamsara.transaction-tests '#:run)))
 
 (asdf:defsystem #:clamsara/word-memory
   :description "Two hosted physical object formats for the Clamsara engine"

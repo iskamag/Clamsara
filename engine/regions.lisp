@@ -131,6 +131,22 @@
 (defmethod allocator-reclaimable-p ((rspace region-space)) nil)
 (defmethod allocator-tlab-supported-p ((rspace region-space)) t)
 
+(defmethod containing-object-start ((rspace region-space) interior-address)
+  (declare (type (unsigned-byte 64) interior-address))
+  (unless (and (<= (allocator-base rspace) interior-address)
+               (< interior-address (allocator-limit rspace)))
+    (return-from containing-object-start (values 0 nil)))
+  (let* ((region (region-of rspace interior-address))
+         (rbase (region-base region))
+         (gshift (region-space-grain-shift rspace))
+         (idx (ash (- interior-address rbase) (- gshift)))
+         (starts (region-starts region))
+         (hit (position 1 (the simple-bit-vector starts)
+                        :from-end t :start 0 :end (min (1+ idx) (length starts)))))
+    (if hit
+        (values (+ rbase (ash hit gshift)) t)
+        (values 0 nil))))
+
 (defun %region-space-eden-count (rspace)
   (let ((regions (region-space-regions rspace))
         (count 0))

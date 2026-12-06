@@ -13,6 +13,8 @@
   (:use #:cl #:clamsara #:clamsara.memory-protocol #:clamsara.concurrency)
   (:export
    #:raw-word-model #:make-raw-word-model #:raw-model-space
+   #:colored-raw-word-model #:make-colored-raw-word-model
+   #:+raw-color-shift+ #:+raw-color-mask+ #:+raw-color-field-mask+
    #:raw-model-base #:raw-model-limit
    #:+raw-nil+ #:+raw-t+ #:+raw-forward-tag+ #:+raw-free+
    #:encode-raw-fixnum #:decode-raw-fixnum #:raw-pointer-p #:tag-raw-pointer
@@ -117,7 +119,7 @@
 
 (defun raw-ref-count (model reference)
   (declare (type (unsigned-byte 64) reference))
-  (let ((header (read-raw-header (raw-model-space model) (logandc2 reference 7))))
+  (let ((header (read-raw-header (raw-model-space model) (reference-address model reference))))
     (unless (zerop (logand header 7))
       (error "Cannot read ref-count of forwarded or free raw header"))
     (ldb (byte 32 32) header)))
@@ -221,6 +223,95 @@ REFERENCE, returns the winning destination and NIL."
 (defmethod store-reference ((model raw-word-model) location value)
   (setf (mem-u64 (raw-model-space model) location) value))
 
+(defmethod load-reference-ordered ((model raw-word-model) location &optional (order :acquire))
+  (let ((space (raw-model-space model)))
+    (if (typep space 'atomic-memory)
+        (mem-atomic-load-u64 space location order)
+        (mem-u64 space location))))
+
+(defmethod store-reference-ordered ((model raw-word-model) location value &optional (order :release))
+  (let ((space (raw-model-space model)))
+    (if (typep space 'atomic-memory)
+        (mem-atomic-store-u64 space location value order)
+        (setf (mem-u64 space location) value))))
+
+(defmethod cas-reference ((model raw-word-model) location expected new &optional (order :acq-rel))
+  (let ((space (raw-model-space model)))
+    (if (typep space 'atomic-memory)
+        (mem-cas-u64 space location expected new order)
+        (let ((old (mem-u64 space location)))
+          (if (= old expected)
+              (progn (setf (mem-u64 space location) new) (values old t))
+              (values old nil))))))
+
+;;; Colored-pointer subclass (C4 / ZGC edge metadata in bits 57..59 of 64-bit references).
+(defconstant +raw-color-shift+ 57)
+(defconstant +raw-color-mask+ #x7)
+(defconstant +raw-color-field-mask+ (ash #x7 57))
+(defconstant +raw-colored-addr-mask+ (logandc2 #xfffffffffffffff8 (ash #x7 57)))
+
+(defclass colored-raw-word-model (raw-word-model) ())
+
+(defun make-colored-raw-word-model (domain space base limit)
+  (unless (and (typep space 'memory-space)
+               (typep base '(unsigned-byte 64))
+               (typep limit '(integer 1 #x10000000000000000))
+               (< base limit)
+               (zerop (logand base +raw-color-field-mask+))
+               (zerop (logand (1- limit) +raw-color-field-mask+))
+               (zerop (logand base 7))
+               (zerop (logand (- limit base) 7)))
+    (error "Invalid colored-raw-word-model extent (must fit below bit 57)"))
+  (make-instance 'colored-raw-word-model :domain domain :space space :base base :limit limit))
+
+(defmethod reference-address ((model colored-raw-word-model) value)
+  (declare (ignore model))
+  (if (and (typep value '(unsigned-byte 64)) (logbitp 0 value))
+      (values (logand value +raw-colored-addr-mask+) t)
+      (values nil nil)))
+
+(defmethod reference-color ((model colored-raw-word-model) value)
+  (declare (ignore model))
+  (if (and (typep value '(unsigned-byte 64)) (logbitp 0 value))
+      (logand (ash value (- +raw-color-shift+)) +raw-color-mask+)
+      0))
+
+(defmethod with-reference-color ((model colored-raw-word-model) value color)
+  (declare (ignore model) (type (unsigned-byte 64) value) (type (integer 0 7) color))
+  (if (logbitp 0 value)
+      (logior (logandc2 value +raw-color-field-mask+)
+              (ash (logand color +raw-color-mask+) +raw-color-shift+))
+      value))
+
+(defmethod rebuild-reference ((model colored-raw-word-model) original address)
+  (declare (ignore model) (type (unsigned-byte 64) original address))
+  (logior (logand address +raw-colored-addr-mask+)
+          (logand original (logior 7 +raw-color-field-mask+))))
+
+(defmethod object-span ((model colored-raw-word-model) reference)
+  (declare (type (unsigned-byte 64) reference))
+  (let ((header (read-raw-header (raw-model-space model) (logand reference +raw-colored-addr-mask+))))
+    (unless (zerop (logand header 7))
+      (error "Cannot read object-span of forwarded or free raw header"))
+    (ldb (byte 32 0) header)))
+
+(defmethod map-object-references ((model colored-raw-word-model) reference visitor)
+  (declare (type (unsigned-byte 64) reference))
+  (raw-stat-incf model 1)
+  (let* ((address (logand reference +raw-colored-addr-mask+))
+         (header (read-raw-header (raw-model-space model) address))
+         (count (ldb (byte 32 32) header)))
+    (dotimes (i count)
+      (visit-reference visitor model (+ address 8 (ash i 3))))))
+
+(defmethod copy-object ((model colored-raw-word-model) reference destination)
+  (declare (type (unsigned-byte 64) reference destination))
+  (raw-stat-incf model 0)
+  (let ((src (logand reference +raw-colored-addr-mask+))
+        (span (object-span model reference)))
+    (mem-copy (raw-model-space model) destination src span)
+    destination))
+
 (defmethod reference-location-address ((model raw-word-model) location)
   (declare (ignore model))
   location)
@@ -274,17 +365,19 @@ rounding extent up to the allocator's request quantum when needed."
         ref))))
 
 (defun raw-ref-slot (model reference index)
-  (load-reference model (+ (logandc2 reference 7) 8 (ash index 3))))
+  (let ((addr (reference-address model reference)))
+    (load-reference model (+ addr 8 (ash index 3)))))
 
 (defun (setf raw-ref-slot) (value model reference index)
-  (mutator-store-reference model (+ (logandc2 reference 7) 8 (ash index 3)) value))
+  (let ((addr (reference-address model reference)))
+    (mutator-store-reference model (+ addr 8 (ash index 3)) value)))
 
 (defun raw-payload-word (model reference index)
-  (let* ((addr (logandc2 reference 7))
+  (let* ((addr (reference-address model reference))
          (nrefs (raw-ref-count model reference)))
     (mem-u64 (raw-model-space model) (+ addr 8 (ash (+ nrefs index) 3)))))
 
 (defun (setf raw-payload-word) (value model reference index)
-  (let* ((addr (logandc2 reference 7))
+  (let* ((addr (reference-address model reference))
          (nrefs (raw-ref-count model reference)))
     (setf (mem-u64 (raw-model-space model) (+ addr 8 (ash (+ nrefs index) 3))) value)))

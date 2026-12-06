@@ -31,14 +31,14 @@
    #:termination-active-workers #:termination-satb-buffers
    #:register-satb-buffer #:worker-enter #:worker-leave #:work-terminated-p
    #:conditional-registry #:make-conditional-registry #:conditional-nil-word
-   #:conditional-weak-targets #:conditional-weak-active #:conditional-weak-count
+   #:conditional-weak-policy #:conditional-weak-targets #:conditional-weak-active #:conditional-weak-count
    #:conditional-eph-keys #:conditional-eph-vals #:conditional-eph-active #:conditional-eph-count
-   #:conditional-fin-targets #:conditional-fin-tags #:conditional-fin-active #:conditional-fin-count
+   #:conditional-fin-targets #:conditional-fin-tags #:conditional-fin-support #:conditional-fin-active #:conditional-fin-count
    #:conditional-pending-targets #:conditional-pending-tags #:conditional-pending-count
    #:register-weak-cell #:weak-cell-value #:unregister-weak-cell
    #:register-ephemeron #:ephemeron-entry #:unregister-ephemeron
    #:register-finalizer #:pending-finalizer-count #:queue-pending-finalizer #:pop-pending-finalizer
-   #:conditionals-repair-forwarded))
+   #:resolve-conditionals #:conditionals-repair-forwarded))
 (in-package #:clamsara.concurrency)
 
 ;;; ---------------------------------------------------------------------------
@@ -72,25 +72,20 @@
   (:documentation "Cold declarative specification for compiler inline fast-path emission."))
 (defmethod barrier-fast-spec ((barrier write-barrier)) '(:kind :slow-hook))
 
-;;; Separate READ-BARRIER root class (not a WRITE-BARRIER).
-(defclass read-barrier ()
-  ((allocator :type allocator :initarg :allocator :reader barrier-allocator)))
-
-(defgeneric barrier-read (barrier model location)
-  (:documentation "Read-barrier load from LOCATION. Concurrent moving barriers heal forwarding idempotently."))
-(defmethod barrier-read (barrier (model object-model) location)
-  (declare (ignore barrier))
-  (load-reference model location))
-
-;;; Healing read barrier for concurrent moving collectors.
+;;; Healing read barrier specializing the unified CLAMSARA:READ-BARRIER protocol.
 (defclass healing-read-barrier (read-barrier)
-  ((space :type atomic-memory :initarg :space :reader healing-barrier-space)))
+  ((space :type atomic-memory :initarg :space :reader healing-barrier-space)
+   (forwarding :type (or null forwarding-storage) :initarg :forwarding :initform nil
+               :reader healing-barrier-forwarding)))
 
-(defun heal-forwarded-word (space model addr word)
+(defun heal-forwarded-word (space model addr word &optional forwarding)
   (multiple-value-bind (target pointer) (reference-address model word)
     (declare (ignore target))
     (if pointer
-        (multiple-value-bind (forwarded present) (forwarded-address model word)
+        (multiple-value-bind (forwarded present)
+            (if forwarding
+                (forwarding-lookup forwarding word)
+                (forwarded-address model word))
           (if present
               (let ((healed (rebuild-reference model word forwarded)))
                 ;; Best-effort idempotent self-healing CAS.
@@ -101,13 +96,17 @@
 
 (defgeneric heal-forwarded-slot (barrier model location observed)
   (:documentation "Heal a forwarded OBSERVED reference at LOCATION; specialized by collectors
-such as Claimore that must maintain edge/RC metadata when healing."))
+such as Claimore or C4 that maintain edge/RC/color metadata when healing."))
 
 (defmethod heal-forwarded-slot ((barrier healing-read-barrier) (model object-model) location observed)
   (heal-forwarded-word (healing-barrier-space barrier)
                        model
                        (reference-location-address model location)
-                       observed))
+                       observed
+                       (healing-barrier-forwarding barrier)))
+
+(defmethod barrier-post-load-heal ((barrier healing-read-barrier) (model object-model) location raw-value)
+  (heal-forwarded-slot barrier model location raw-value))
 
 (defmethod barrier-read ((barrier healing-read-barrier) (model object-model) location)
   (let* ((space (healing-barrier-space barrier))

@@ -1,5 +1,5 @@
 (defpackage #:clamsara
-  (:use #:cl)
+  (:use #:cl #:clamsara.strata-protocol #:clamsara.strata)
   (:export
    ;; Cold construction and explicit host protection.
    #:protection-domain #:make-local-domain #:admit-protection-domain #:domain-owner
@@ -14,16 +14,35 @@
    #:major-collection-supported-p #:begin-collection-mutation #:abort-collection
    #:visitor-domain #:trace-reference #:next-pending-object
    #:prepare-collection #:finish-collection #:drain-pending
-   ;; Physical representation; locations are borrowed, never retained.
+   ;; Physical representation & Graph Substrate (Concept 1).
    #:object-model #:model-domain #:allocation-quantum #:model-covers-extent-p
-   #:reference-address #:rebuild-reference #:reference-at #:object-span
+   #:reference-address #:reference-target #:reference-color #:with-reference-color
+   #:rebuild-reference #:reference-at #:object-span
    #:copy-object #:forwarded-address #:install-forwarding #:try-install-forwarding
    #:map-object-references #:map-root-references #:visit-reference #:scan-object
-   #:load-reference #:store-reference #:reference-location-address
-   #:mutator-load-reference #:mutator-store-reference #:retire-region
-   ;; An allocator owns its inventory and free storage.
+   #:load-reference #:store-reference #:load-reference-ordered #:store-reference-ordered
+   #:cas-reference #:location-strength #:describe-reference-location
+   #:reference-location-address
+   #:mutator-load-reference #:mutator-store-reference #:mutator-cas-reference
+   #:mutator-init-store-reference #:mutator-bulk-copy-references #:retire-region
+   ;; Reference Participants (roots, conditionals, DLG-r published roots, Evha directories).
+   #:reference-participant
+   #:participant-seed-roots #:participant-resolve-conditionals
+   #:participant-repair-forwarded #:participant-retire-dead
+   ;; Pluggable Forwarding Storage & Collection Scopes (Concept 5).
+   #:forwarding-storage #:forwarding-lookup #:forwarding-try-install
+   #:forwarding-clear #:forwarding-destructive-p #:forwarding-charge
+   #:in-header-forwarding #:make-in-header-forwarding
+   #:off-heap-forwarding-table #:make-off-heap-forwarding-table
+   #:forwarding-table-indexer #:forwarding-table-stratum
+   #:collection-scope #:scope-contains-address-p #:scope-boundary-seed
+   #:full-heap-scope #:make-full-heap-scope
+   #:allocator-scope #:make-allocator-scope
+   #:predicate-scope #:make-predicate-scope
+   ;; An allocator owns its inventory and free storage (Concept 3 Geometry).
    #:allocator #:allocator-model #:allocator-domain #:allocator-base
    #:allocator-limit #:allocated-count #:adjust-allocated-count #:admit-allocator #:allocation-capacity
+   #:containing-object-start #:allocator-indexer
    #:request-language #:quantized-requests #:make-quantized-requests
    #:request-minimum #:request-maximum #:request-quantum
    #:valid-request-p #:requests-aligned-p #:requests-cover-p #:allocator-requests
@@ -50,7 +69,8 @@
    #:generation-pending-storage #:make-generation-pending
    #:region-pending-storage #:make-region-pending
    #:mark-storage-of #:pending-storage-of
-   #:remembering-model #:model-write-barrier #:object-cards #:make-object-cards #:bind-object-cards
+   #:remembering-model #:model-write-barrier #:model-read-barrier
+   #:object-cards #:make-object-cards #:bind-object-cards
    #:remembered-storage #:remembered-allocator #:remembered-covers-p
    #:set-remembered #:remembered-empty-p #:next-remembered #:clear-remembered
    #:rotate-remembered #:restore-remembered #:remember-store
@@ -60,11 +80,16 @@
    #:full-copying-generation #:make-full-copying-generation
    #:generation-major-old-live #:generation-major-survivor-live
    #:sticky-pool-allocator #:sticky-mark-sweep #:make-sticky-mark-sweep #:sticky-cards
-   ;; Shared bounded tracing and coarse write barriers.
+   ;; Shared bounded tracing and unified transactional read/write barriers (Concept 4).
    #:bounded-marking #:enqueue-marked #:reset-marking-work #:finish-marking-work
-   #:rescan-marked-objects #:write-barrier #:barrier-allocator #:barrier-collector #:barrier-covers-p
-   #:barrier-covers-model-p #:barrier-needs-old-value-p
+   #:rescan-marked-objects
+   #:read-barrier #:read-barrier-covers-model-p #:bind-read-barrier
+   #:barrier-pre-load-admit #:barrier-post-load-validate #:barrier-post-load-heal #:barrier-read
+   #:write-barrier #:barrier-allocator #:barrier-collector #:barrier-covers-p
+   #:barrier-covers-model-p #:barrier-needs-old-value-p #:barrier-needs-source-object-p
+   #:barrier-pre-admit #:barrier-transform-store-value #:barrier-rollback-store
    #:record-reference-pre-store #:record-reference-post-store #:record-reference-store
+   #:record-reference-init-store
    #:initialize-write-barrier #:bind-write-barrier
    #:dirty-object-barrier #:map-dirty-objects #:clear-dirty-objects
    ;; Block/line storage and direct-promotion GenImmix.

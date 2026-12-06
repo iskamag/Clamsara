@@ -1,5 +1,5 @@
 (defpackage #:clamsara.raw-metadata
-  (:use #:cl #:clamsara #:clamsara.memory-protocol)
+  (:use #:cl #:clamsara #:clamsara.memory-protocol #:clamsara.strata-protocol)
   (:export
    #:va-bit-plane-storage #:va-byte-plane-storage
    #:metadata-space #:metadata-table-base #:metadata-table-bytes
@@ -395,3 +395,53 @@
         (setf scanned-through
               (map-allocator-range allocator page-start (+ page-start psize)
                                    visitor scanned-through))))))
+
+;;; Reflective Stratum protocol bridge for raw-metadata storage classes.
+(defmethod stratum-charge ((storage va-bit-plane-storage))
+  (metadata-table-bytes storage))
+(defmethod stratum-charge ((storage va-byte-plane-storage))
+  (metadata-table-bytes storage))
+(defmethod stratum-charge ((barrier pte-dirty-barrier)) 0)
+
+(defmethod stratum-backing-descriptor ((storage va-bit-plane-storage))
+  (list :kind :spatial
+        :indexer (list :kind :shift
+                       :base (metadata-region-base storage)
+                       :limit (metadata-region-limit storage)
+                       :granule-size (metadata-granularity storage)
+                       :shift (metadata-granularity-shift storage))
+        :storage (list :kind :va-bit-plane
+                       :space (metadata-space storage)
+                       :table-base (metadata-table-base storage)
+                       :table-bytes (metadata-table-bytes storage)
+                       :cells (metadata-bit-count storage)
+                       :shared-p (typep (metadata-space storage) 'atomic-memory))))
+
+(defmethod stratum-backing-descriptor ((storage va-byte-plane-storage))
+  (list :kind :spatial
+        :indexer (list :kind :shift
+                       :base (metadata-region-base storage)
+                       :limit (metadata-region-limit storage)
+                       :granule-size (metadata-granularity storage)
+                       :shift (metadata-granularity-shift storage))
+        :storage (list :kind :va-byte-plane
+                       :space (metadata-space storage)
+                       :table-base (metadata-table-base storage)
+                       :table-bytes (metadata-table-bytes storage)
+                       :cells (metadata-entry-count storage)
+                       :shared-p (typep (metadata-space storage) 'atomic-memory))))
+
+(defmethod stratum-backing-descriptor ((barrier pte-dirty-barrier))
+  (let ((alloc (barrier-allocator barrier))
+        (space (metadata-space barrier)))
+    (list :kind :spatial
+          :indexer (list :kind :shift
+                         :base (allocator-base alloc)
+                         :limit (allocator-limit alloc)
+                         :granule-size (page-size space)
+                         :shift (page-shift space))
+          :storage (list :kind :hardware-pte-dirty
+                         :space space
+                         :base (allocator-base alloc)
+                         :limit (allocator-limit alloc)
+                         :page-shift (page-shift space)))))

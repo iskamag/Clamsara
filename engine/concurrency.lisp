@@ -107,31 +107,41 @@ READ-BARRIER is supplied."))
   (require-access (model-domain model) nil)
   (let* ((space (or (model-memory-space model)
                     (error 'clamsara-error :message "Atomic CAS requires a raw MEMORY-SPACE model")))
-         (addr (reference-location-address model location)))
+         (addr (reference-location-address model location))
+         (rb (or read-barrier (and (typep model 'remembering-model) (model-read-barrier model)))))
     (require-capability space 'atomic-memory)
-    ;; Pre-ensure SATB capacity and run pre-store admission/publication BEFORE
-    ;; committing the CAS so illegal stores reject untouched and Strong DLG
-    ;; publishes NEW before any other actor can observe the CAS!
-    (when satb-buffer
-      (satb-ensure-space satb-buffer satb-flush))
-    (when barrier
-      (record-reference-pre-store barrier model location expected new))
-    (multiple-value-bind (old won)
-        (mem-cas-u64 space addr expected new order)
-      (cond
-        (won
-         (when satb-buffer
-           (multiple-value-bind (old-addr ptr) (reference-address model old)
-             (declare (ignore old-addr))
-             (when ptr (satb-record satb-buffer old satb-flush))))
-         (when barrier
-           (record-reference-post-store barrier model location old new))
-         (values old t))
-        (t
-         (values (if (typep read-barrier 'healing-read-barrier)
-                     (heal-forwarded-slot read-barrier model location old)
-                     old)
-                 nil))))))
+    (loop
+      (let ((token (when barrier (barrier-pre-admit barrier model location))))
+        (when satb-buffer
+          (satb-ensure-space satb-buffer satb-flush))
+        (when barrier
+          (record-reference-pre-store barrier model location expected new))
+        (multiple-value-bind (final retry-p)
+            (if barrier
+                (barrier-transform-store-value barrier model location expected new)
+                (values new nil))
+          (if retry-p
+              (when barrier (barrier-rollback-store barrier model location token))
+              (multiple-value-bind (old won)
+                  (mem-cas-u64 space addr expected final order)
+                (cond
+                  (won
+                   (when satb-buffer
+                     (multiple-value-bind (old-addr ptr) (reference-address model old)
+                       (declare (ignore old-addr))
+                       (when ptr (satb-record satb-buffer old satb-flush))))
+                   (when barrier
+                     (record-reference-post-store barrier model location old final))
+                   (return (values old t)))
+                  (t
+                   (when barrier (barrier-rollback-store barrier model location token))
+                   (return (values (cond
+                                     ((typep rb 'healing-read-barrier)
+                                      (heal-forwarded-slot rb model location old))
+                                     (rb
+                                      (barrier-post-load-heal rb model location old))
+                                     (t old))
+                                   nil)))))))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 3. Mutator Context & TLAB Inline Bump Fast Path + Bounded Refill

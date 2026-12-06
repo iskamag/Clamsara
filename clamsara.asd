@@ -130,11 +130,12 @@
                (:file "engine/g1")))
 
 (asdf:defsystem #:clamsara/iso
-  :description "Iso actor-isolated heaps with Strong DLG eager publication composed over G1"
+  :description "Iso actor-isolated heaps with Strong DLG eager publication and DLG-r lazy guarded publication composed over G1"
   :depends-on (#:clamsara #:clamsara/regions #:clamsara/concurrency #:clamsara/g1)
   :serial t
   :components ((:file "engine/iso-package")
-               (:file "engine/iso"))
+               (:file "engine/iso")
+               (:file "engine/dlg-r"))
   :in-order-to ((asdf:test-op (asdf:test-op #:clamsara/iso/tests))))
 
 (asdf:defsystem #:clamsara/iso/tests

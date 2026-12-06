@@ -111,16 +111,22 @@ with zero dynamic allocation. Returns number of newly published objects."
   ((publish-visitor :type t :initform nil)
    (total-publications :type (integer 0 *) :initform 0 :accessor iso-barrier-publications)))
 
-(defun make-iso-g1-barrier (rspace &key (satb-capacity 1024) (publish-work-capacity 1024))
+(defun make-iso-g1-barrier (rspace &key (satb-capacity 1024) (publish-work-capacity 1024)
+                                        (card-buffer-capacity 64))
   (unless (and (typep rspace 'region-space)
                (typep satb-capacity 'fixnum) (plusp satb-capacity)
-               (typep publish-work-capacity 'fixnum) (plusp publish-work-capacity))
-    (error "Iso+G1 barrier requires a region-space and positive SATB/publish capacities"))
-  (let ((barrier (make-instance 'iso-g1-barrier
-                                :allocator rspace
-                                :space rspace
-                                :satb-words (make-array satb-capacity :element-type '(unsigned-byte 64)
-                                                        :initial-element 0))))
+               (typep publish-work-capacity 'fixnum) (plusp publish-work-capacity)
+               (typep card-buffer-capacity 'fixnum) (plusp card-buffer-capacity))
+    (error "Iso+G1 barrier requires a region-space and positive SATB/publish/card capacities"))
+  (let* ((total-cards (* (region-space-count rspace) (region-space-cards-per-region rspace)))
+         (barrier (make-instance 'iso-g1-barrier
+                                 :allocator rspace
+                                 :space rspace
+                                 :satb-words (make-array satb-capacity :element-type '(unsigned-byte 64)
+                                                         :initial-element 0)
+                                 :dirty-cards (make-host-byte-stratum total-cards :shared-p t)
+                                 :dirty-queue (make-array card-buffer-capacity :element-type '(unsigned-byte 32)
+                                                          :initial-element 0))))
     (setf (slot-value barrier 'publish-visitor)
           (make-instance 'iso-publish-visitor
                          :rspace rspace
@@ -142,9 +148,9 @@ with zero dynamic allocation. Returns number of newly published objects."
 
 (defmethod record-reference-pre-store ((barrier iso-g1-barrier) (model object-model)
                                        location old-value new-value)
-  "Enforce Strong DLG and cross-actor isolation BEFORE committing the store or CAS.
+  "Enforce Strong DLG and cross-actor isolation BEFORE committing the store or CAS,
+then chain into G1-SATB-PRE-BARRIER via CALL-NEXT-METHOD.
 Fast O(1) path for purely-private :LOCAL source regions (public-count = 0 skips start scan)."
-  (declare (ignore old-value))
   (let ((rspace (g1-barrier-space barrier)))
     (multiple-value-bind (dst-addr dst-ptr) (reference-address model new-value)
       (when (and dst-ptr
@@ -174,7 +180,8 @@ Fast O(1) path for purely-private :LOCAL source regions (public-count = 0 skips 
                   ((not (eql (region-owner-actor src-region) (region-owner-actor dst-region)))
                    (error 'clamsara-error
                           :message "Iso isolation violation: cannot store foreign actor private object")))))))))
-    (values)))
+    ;; Chain into G1-SATB-PRE-BARRIER pre-store snapshot!
+    (call-next-method)))
 
 ;;; 3. Iso Actor Context & Independent Local-GC Visitor
 (defclass iso-local-gc-visitor ()
@@ -744,6 +751,7 @@ long-lived private survivors into actor-local :LOCAL-OLD regions to eliminate co
                ;; can reach private objects in CSet!
                (map-root-references actor-roots visitor)
                (when (and (not do-major) (plusp oc))
+                 (g1-refine-cards family)
                  (dotimes (i cset-count)
                    (map-region-rset-local-objects rspace (region-at cset i) actor-id visitor)))
                ;; Drain evacuated/pinned private objects transitively until both

@@ -12,37 +12,61 @@
 ;;;   - Full-GC fallback (precise mark + compaction / in-place retention + RSet rebuild)
 ;;; ---------------------------------------------------------------------------
 
-;;; 1. G1 Dual Write Barrier (Pre-Write SATB + Post-Write Cross-Region RSet)
-(defclass g1-barrier (write-barrier)
+;;; 1. G1 Composed Dual Write Barrier:
+;;;    - G1-SATB-PRE-BARRIER        (Pre-store SATB snapshot + CAS rollback)
+;;;    - G1-CARD-REFINEMENT-BARRIER (Post-store XOR filter -> dirty-card Stratum + refinement queue)
+;;;    - G1-BARRIER                 (Static CLOS mixin composition, zero runtime dolist!)
+(defclass g1-satb-pre-barrier (write-barrier)
   ((space :type region-space :initarg :space :reader g1-barrier-space)
    (marking-active :type boolean :initform nil :accessor g1-barrier-marking-active-p)
    (satb-words :type (simple-array (unsigned-byte 64) (*)) :initarg :satb-words)
    (satb-count :type fixnum :initform 0 :accessor g1-barrier-satb-count)
    (owner-collector :type t :initform nil :accessor g1-barrier-owner)))
 
-(defun make-g1-barrier (rspace &key (satb-capacity 1024))
-  (unless (and (typep rspace 'region-space) (typep satb-capacity 'fixnum) (plusp satb-capacity))
-    (error "G1 barrier requires a region-space and positive SATB capacity"))
-  (make-instance 'g1-barrier
-                 :allocator rspace
-                 :space rspace
-                 :satb-words (make-array satb-capacity :element-type '(unsigned-byte 64)
-                                         :initial-element 0)))
+(defclass g1-card-refinement-barrier (write-barrier)
+  ((space :type region-space :initarg :space :reader g1-barrier-space)
+   (dirty-cards :type shared-host-byte-stratum :initarg :dirty-cards :reader g1-barrier-dirty-cards)
+   (dirty-queue :type (simple-array (unsigned-byte 32) (*)) :initarg :dirty-queue)
+   (dirty-queue-count :type fixnum :initform 0 :accessor g1-barrier-dirty-queue-count)
+   (cards-refined :type (integer 0 *) :initform 0 :accessor g1-barrier-cards-refined)
+   (owner-collector :type t :initform nil :accessor g1-barrier-owner)))
+
+(defclass g1-barrier (g1-satb-pre-barrier g1-card-refinement-barrier) ())
+
+(defun make-g1-barrier (rspace &key (satb-capacity 1024) (card-buffer-capacity 64))
+  (unless (and (typep rspace 'region-space)
+               (typep satb-capacity 'fixnum) (plusp satb-capacity)
+               (typep card-buffer-capacity 'fixnum) (plusp card-buffer-capacity))
+    (error "G1 barrier requires a region-space and positive SATB/card-buffer capacities"))
+  (let ((total-cards (* (region-space-count rspace) (region-space-cards-per-region rspace))))
+    (make-instance 'g1-barrier
+                   :allocator rspace
+                   :space rspace
+                   :satb-words (make-array satb-capacity :element-type '(unsigned-byte 64)
+                                           :initial-element 0)
+                   :dirty-cards (make-host-byte-stratum total-cards :shared-p t)
+                   :dirty-queue (make-array card-buffer-capacity :element-type '(unsigned-byte 32)
+                                            :initial-element 0))))
 
 (defmethod barrier-tier ((barrier g1-barrier)) :inline)
 (defmethod barrier-fast-spec ((barrier g1-barrier))
   (let ((rspace (g1-barrier-space barrier)))
-    (list :kind :g1-satb-xor-rset
+    (list :kind :g1-satb-pre-plus-card-refinement
           :space rspace
           :region-invert-mask (region-space-invert-mask rspace)
-          :card-shift (region-space-card-shift rspace))))
-(defmethod barrier-covers-p ((barrier g1-barrier) (allocator region-space))
+          :card-shift (region-space-card-shift rspace)
+          :card-stratum (stratum-backing-descriptor (g1-barrier-dirty-cards barrier)))))
+(defmethod barrier-covers-p ((barrier g1-satb-pre-barrier) (allocator region-space))
   (eq (g1-barrier-space barrier) allocator))
-(defmethod barrier-covers-model-p ((barrier g1-barrier) (model object-model))
+(defmethod barrier-covers-model-p ((barrier g1-satb-pre-barrier) (model object-model))
   (eq (allocator-model (g1-barrier-space barrier)) model))
-(defmethod barrier-needs-old-value-p ((barrier g1-barrier))
+(defmethod barrier-covers-p ((barrier g1-card-refinement-barrier) (allocator region-space))
+  (eq (g1-barrier-space barrier) allocator))
+(defmethod barrier-covers-model-p ((barrier g1-card-refinement-barrier) (model object-model))
+  (eq (allocator-model (g1-barrier-space barrier)) model))
+(defmethod barrier-needs-old-value-p ((barrier g1-satb-pre-barrier))
   (g1-barrier-marking-active-p barrier))
-(defmethod initialize-write-barrier ((barrier g1-barrier))
+(defmethod initialize-write-barrier ((barrier g1-card-refinement-barrier))
   ;; Seed RSets for any cross-region pointers already present before binding.
   (let ((rspace (g1-barrier-space barrier)))
     (g1-rebuild-rsets-for-space rspace)))
@@ -62,6 +86,38 @@
       (error 'clamsara-error :message "G1 SATB buffer remains full after drain"))
     (setf (aref words count) address
           (g1-barrier-satb-count barrier) (1+ count))))
+
+(defmethod barrier-pre-admit ((barrier g1-satb-pre-barrier) (model object-model) location)
+  (declare (ignore model location))
+  ;; Pre-chi reservation: ensure SATB space and snapshot count for lossless CAS rollback.
+  (when (g1-barrier-marking-active-p barrier)
+    (let ((words (slot-value barrier 'satb-words)))
+      (when (= (g1-barrier-satb-count barrier) (length words))
+        (let ((owner (g1-barrier-owner barrier)))
+          (when owner (g1-drain-satb-into-mark-work owner))))))
+  (g1-barrier-satb-count barrier))
+
+(defmethod barrier-rollback-store ((barrier g1-satb-pre-barrier) (model object-model) location token)
+  (declare (ignore model location))
+  (when (and (integerp token) (< token (g1-barrier-satb-count barrier)))
+    (setf (g1-barrier-satb-count barrier) token))
+  (values))
+
+(defmethod record-reference-pre-store ((barrier g1-satb-pre-barrier) (model object-model)
+                                       location old-value new-value)
+  "True pre-write SATB snapshot: log overwritten pointer below its region's TAMS before commit."
+  (declare (ignore location new-value))
+  (when (g1-barrier-marking-active-p barrier)
+    (let ((rspace (g1-barrier-space barrier)))
+      (multiple-value-bind (old-addr old-ptr) (reference-address model old-value)
+        (when (and old-ptr
+                   (<= (allocator-base rspace) old-addr)
+                   (< old-addr (allocator-limit rspace)))
+          (let ((old-region (region-of rspace old-addr)))
+            (when (and (< old-addr (region-tams old-region))
+                       (not (next-mark-bit-p rspace old-addr)))
+              (g1-satb-push barrier old-addr)))))))
+  (values))
 
 (defun g1-record-cross-region-edge (rspace src-addr dst-addr)
   (declare (type (unsigned-byte 64) src-addr dst-addr))
@@ -95,24 +151,84 @@
           (region-rset-add-card rspace (the heap-region target-region)
                                 (card-index-of rspace src-addr)))))))
 
-(defmethod record-reference-post-store ((barrier g1-barrier) (model object-model)
+(defun g1-enqueue-dirty-card (barrier card-index)
+  "Mark CARD-INDEX dirty in the card Stratum and enqueue it for concurrent refinement."
+  (declare (type fixnum card-index))
+  (let ((cards (g1-barrier-dirty-cards barrier)))
+    (when (zerop (stratum-atomic-or cards card-index 1))
+      (let ((q (slot-value barrier 'dirty-queue))
+            (c (g1-barrier-dirty-queue-count barrier)))
+        (declare (type (simple-array (unsigned-byte 32) (*)) q) (type fixnum c))
+        (when (= c (length q))
+          (let ((owner (g1-barrier-owner barrier)))
+            (if owner
+                (g1-refine-cards owner)
+                ;; Unbound barrier overflow: refine directly into space RSets!
+                (g1-refine-barrier-cards barrier nil)))
+          (setf c (g1-barrier-dirty-queue-count barrier)))
+        (when (< c (length q))
+          (setf (aref q c) card-index
+                (g1-barrier-dirty-queue-count barrier) (1+ c)))))))
+
+(defun g1-refine-barrier-cards (barrier builder &optional (budget most-positive-fixnum))
+  "Drain up to BUDGET dirty cards from BARRIER's refinement queue into target region RSets."
+  (declare (type fixnum budget))
+  (let* ((rspace (g1-barrier-space barrier))
+         (cards (g1-barrier-dirty-cards barrier))
+         (q (slot-value barrier 'dirty-queue))
+         (c (g1-barrier-dirty-queue-count barrier))
+         (b (or builder (make-instance 'g1-rset-builder :rspace rspace :model (allocator-model rspace))))
+         (base (allocator-base rspace))
+         (cshift (region-space-card-shift rspace))
+         (csize (region-space-card-size rspace))
+         (refined 0))
+    (declare (type (simple-array (unsigned-byte 32) (*)) q) (type fixnum c refined))
+    (loop while (and (plusp c) (< refined budget)) do
+      (decf c)
+      (let* ((card-idx (aref q c))
+             (card-start (+ base (ash card-idx cshift)))
+             (src-region (region-of rspace card-start))
+             (src-role (region-role src-region)))
+        (setf (g1-barrier-dirty-queue-count barrier) c
+              (stratum-ref cards card-idx) 0)
+        (unless (member src-role '(:free :eden :survivor :humongous-cont))
+          (map-region-card-objects rspace src-region card-start (+ card-start csize) b))
+        (incf refined)
+        (incf (g1-barrier-cards-refined barrier))))
+    refined))
+
+(defun g1-refine-cards (family &key (budget most-positive-fixnum))
+  "Concurrently refine dirty cards from FAMILY's card buffer into target 2-tier RSets."
+  (g1-refine-barrier-cards (g1-barrier-of family) (slot-value family 'rset-builder) budget))
+
+(defmethod record-reference-post-store ((barrier g1-card-refinement-barrier) (model object-model)
                                         location old-value new-value)
+  "Post-write cross-region XOR filter -> dirty-card Stratum + refinement queue."
+  (declare (ignore old-value))
   (let ((rspace (g1-barrier-space barrier)))
-    ;; SATB snapshot: log overwritten pointer below its region's TAMS while marking is active.
-    (when (g1-barrier-marking-active-p barrier)
-      (multiple-value-bind (old-addr old-ptr) (reference-address model old-value)
-        (when (and old-ptr
-                   (<= (allocator-base rspace) old-addr)
-                   (< old-addr (allocator-limit rspace)))
-          (let ((old-region (region-of rspace old-addr)))
-            (when (and (< old-addr (region-tams old-region))
-                       (not (next-mark-bit-p rspace old-addr)))
-              (g1-satb-push barrier old-addr))))))
-    ;; Cross-region RSet filter.
     (multiple-value-bind (dst-addr dst-ptr) (reference-address model new-value)
-      (when dst-ptr
+      (when (and dst-ptr
+                 (<= (allocator-base rspace) dst-addr)
+                 (< dst-addr (allocator-limit rspace)))
         (let ((src-addr (reference-location-address model location)))
-          (g1-record-cross-region-edge rspace src-addr dst-addr))))))
+          (when (and (<= (allocator-base rspace) src-addr)
+                     (< src-addr (allocator-limit rspace))
+                     (not (same-region-p rspace src-addr dst-addr)))
+            (let* ((src-region (region-of rspace src-addr))
+                   (dst-region (region-of rspace dst-addr))
+                   (src-role (region-role src-region))
+                   (dst-role (region-role dst-region)))
+              (unless (or (eq src-role :eden)
+                          (eq src-role :survivor)
+                          (eq src-role :free)
+                          (eq dst-role :free)
+                          (and (eq src-role :local)
+                               (not (region-local-old-p src-region))
+                               (eq dst-role :local)
+                               (not (region-local-old-p dst-region))
+                               (zerop (region-public-count dst-region))))
+                (g1-enqueue-dirty-card barrier (card-index-of rspace src-addr)))))))))
+  (values))
 
 ;;; 2. Helper visitors (zero closures on hot paths!)
 (defclass g1-rset-builder ()
@@ -184,9 +300,9 @@
    (marking-state :type (member :idle :marking) :initform :idle :accessor g1-marking-state)
    (initial-mark-requested :type boolean :initform nil)
    (mixed-pending :type boolean :initform nil :accessor g1-mixed-pending-p)
-   ;; Raw u64 work stack for marking + overflow flag (rescan next-marks if exceeded)
-   (mark-work :type (simple-array (unsigned-byte 64) (*)) :initarg :mark-work)
-   (mark-work-count :type fixnum :initform 0)
+   ;; Lock-free ABA-safe work-packet pool & termination coordinator for concurrent marking
+   (mark-pool :type work-packet-pool :initarg :mark-pool :reader g1-mark-pool)
+   (mark-termination :type termination-coordinator :initarg :mark-termination :reader g1-mark-termination)
    (mark-work-overflow :type boolean :initform nil)
    ;; Raw u64 evacuation scan queue (copied destinations awaiting field scan)
    (evac-work :type (simple-array (unsigned-byte 64) (*)) :initarg :evac-work)
@@ -224,6 +340,10 @@
                                               (class 'g1-collector))
   (let* ((model (allocator-model rspace))
          (domain (allocator-domain rspace))
+         (pkt-cap (max 64 (min 512 work-capacity)))
+         (pkt-count (max 4 (ceiling work-capacity pkt-cap)))
+         (mark-pool (make-work-packet-pool :packet-count pkt-count :packet-capacity pkt-cap))
+         (mark-term (make-termination-coordinator mark-pool))
          (family (make-instance class
                                 :model model :domain domain
                                 :space rspace :barrier barrier
@@ -234,8 +354,8 @@
                                 :mixed-cset-max mixed-cset-max
                                 :mixed-live-percent mixed-live-percent
                                 :pause-budget-bytes pause-budget-bytes
-                                :mark-work (make-array work-capacity :element-type '(unsigned-byte 64)
-                                                       :initial-element 0)
+                                :mark-pool mark-pool
+                                :mark-termination mark-term
                                 :evac-work (make-array work-capacity :element-type '(unsigned-byte 64)
                                                        :initial-element 0)
                                 :evac-failed-bits (make-array (allocation-capacity rspace)
@@ -343,25 +463,51 @@ regions directly; smaller objects bump-allocate in Eden. Returns (VALUES addr T)
 (defun g1-reserve-old (family bytes &optional owner)
   (%g1-reserve-old family bytes owner))
 
-;;; 5. Work Stack Helpers (Mark & Evacuation)
+;;; 5. Work Packet & Evacuation Stack Helpers
 (defun g1-mark-push (family address)
   (declare (type (unsigned-byte 64) address))
-  (let ((work (slot-value family 'mark-work))
-        (count (slot-value family 'mark-work-count)))
-    (declare (type (simple-array (unsigned-byte 64) (*)) work) (type fixnum count))
-    (if (< count (length work))
-        (setf (aref work count) address
-              (slot-value family 'mark-work-count) (1+ count))
-        (setf (slot-value family 'mark-work-overflow) t))))
+  (let* ((pool (g1-mark-pool family))
+         (local (slot-value pool 'clamsara.concurrency::local-packet)))
+    (unless local
+      (setf local (claim-empty-packet pool)
+            (slot-value pool 'clamsara.concurrency::local-packet) local))
+    (unless (and local (work-packet-push local address))
+      (when (and local (plusp (work-packet-count local)))
+        (publish-full-packet pool local))
+      (let ((fresh (claim-empty-packet pool)))
+        (if fresh
+            (progn
+              (setf (slot-value pool 'clamsara.concurrency::local-packet) fresh)
+              (work-packet-push fresh address))
+            (setf (slot-value pool 'clamsara.concurrency::local-packet) nil
+                  (slot-value family 'mark-work-overflow) t))))))
 
 (defun g1-mark-pop (family)
-  (let ((count (slot-value family 'mark-work-count)))
-    (declare (type fixnum count))
-    (if (plusp count)
-        (let ((idx (1- count)))
-          (setf (slot-value family 'mark-work-count) idx)
-          (values (aref (slot-value family 'mark-work) idx) t))
-        (values 0 nil))))
+  (multiple-value-bind (word ok) (pop-pending (g1-mark-pool family))
+    (if ok (values word t) (values 0 nil))))
+
+(defun g1-mark-remaining (family)
+  (let* ((pool (g1-mark-pool family))
+         (local (slot-value pool 'clamsara.concurrency::local-packet))
+         (local-n (if local (work-packet-count local) 0))
+         (full-n (work-packet-pool-full-count pool)))
+    (+ local-n (* full-n (slot-value pool 'clamsara.concurrency::packet-capacity)))))
+
+(defun g1-mark-terminated-p (family)
+  "Lock-free producer-aware concurrent mark termination check."
+  (and (not (slot-value family 'mark-work-overflow))
+       (zerop (g1-barrier-satb-count (g1-barrier-of family)))
+       (work-terminated-p (g1-mark-termination family))))
+
+(defun g1-concurrent-mark-worker-step (family &key (budget 256))
+  "Execute one concurrent marker worker quantum under the lock-free termination protocol."
+  (unless (eq (g1-marking-state family) :marking)
+    (return-from g1-concurrent-mark-worker-step 0))
+  (let ((term (g1-mark-termination family)))
+    (worker-enter term)
+    (unwind-protect
+         (g1-mark-step family :budget budget)
+      (worker-leave term))))
 
 (defun g1-evac-push (family address)
   (declare (type (unsigned-byte 64) address))
@@ -437,8 +583,8 @@ regions directly; smaller objects bump-allocate in Eden. Returns (VALUES addr T)
          (barrier (g1-barrier-of family))
          (mvis (slot-value family 'mark-visitor)))
     (clear-next-marks rspace)
-    (setf (slot-value family 'mark-work-count) 0
-          (slot-value family 'mark-work-overflow) nil
+    (reset-pending (g1-mark-pool family))
+    (setf (slot-value family 'mark-work-overflow) nil
           (g1-barrier-satb-count barrier) 0)
     (dotimes (i (length regions))
       (let* ((r (region-at regions i))
@@ -505,10 +651,11 @@ Safe to interleave with mutator execution and Young pauses. Returns remaining wo
             (scan-object mvis (reference-at model addr)))
           (incf steps))))
     (if (slot-value family 'mark-work-overflow)
-        (max 1 (slot-value family 'mark-work-count))
-        (slot-value family 'mark-work-count))))
+        (max 1 (g1-mark-remaining family))
+        (g1-mark-remaining family))))
 
 (defun g1-remark-body (family roots)
+  (g1-refine-cards family)
   (let* ((rspace (g1-space family))
          (regions (region-space-regions rspace))
          (model (collector-model family))
@@ -698,15 +845,25 @@ reclaim dead old/humongous regions, and arm Mixed evacuation if garbage exists."
            (setf (svref scratch cand-count) r)
            (incf cand-count)))))
     (when allow-mixed
-      ;; Zero-consing in-place insertion sort by lowest live-bytes (Garbage-First)!
-      (loop for i from 1 below cand-count do
-        (let* ((key (region-at scratch i))
-               (key-live (region-live-bytes key))
-               (j (1- i)))
-          (loop while (and (>= j 0) (> (region-live-bytes (region-at scratch j)) key-live)) do
-            (setf (svref scratch (1+ j)) (svref scratch j))
-            (decf j))
-          (setf (svref scratch (1+ j)) key)))
+      ;; Zero-consing in-place insertion sort maximizing reclaimable/effort (exact integer cross-mul)!
+      (let ((rsize (region-space-size rspace)))
+        (flet ((region-better-p (a b)
+                 (let* ((recl-a (max 0 (- rsize (region-live-bytes a))))
+                        (recl-b (max 0 (- rsize (region-live-bytes b))))
+                        (rset-a (if (region-rset-coarse-p a) (region-space-count rspace)
+                                    (slot-value a 'clamsara.regions::rset-sparse-count)))
+                        (rset-b (if (region-rset-coarse-p b) (region-space-count rspace)
+                                    (slot-value b 'clamsara.regions::rset-sparse-count)))
+                        (eff-a (max 1 (+ (region-live-bytes a) (ash rset-a 6))))
+                        (eff-b (max 1 (+ (region-live-bytes b) (ash rset-b 6)))))
+                   (> (* recl-a eff-b) (* recl-b eff-a)))))
+          (loop for i from 1 below cand-count do
+            (let* ((key (region-at scratch i))
+                   (j (1- i)))
+              (loop while (and (>= j 0) (region-better-p key (region-at scratch j))) do
+                (setf (svref scratch (1+ j)) (svref scratch j))
+                (decf j))
+              (setf (svref scratch (1+ j)) key)))))
       (let ((max-old (slot-value family 'mixed-cset-max)))
         (dotimes (i cand-count)
           (when (>= mixed-count max-old) (return))
@@ -999,6 +1156,8 @@ or pinned in EVAC-FAILED-BITS)."
     reclaimed))
 
 (defun %g1-evacuate-pause (family roots initial-mark)
+  ;; Drain any deferred dirty cards into target RSets before selecting/scanning CSet!
+  (g1-refine-cards family)
   (let* ((rspace (g1-space family))
          (regions (region-space-regions rspace))
          (allow-mixed (and (not initial-mark)
@@ -1155,16 +1314,20 @@ compact live objects into fresh :OLD regions when space permits, and rebuild all
          (mvis (slot-value family 'mark-visitor))
          (scratch (slot-value family 'cset-scratch)))
     (declare (type simple-vector regions scratch))
-    ;; Abort any in-progress concurrent mark cleanly.
+    ;; Abort any in-progress concurrent mark cleanly and discard stale dirty cards (Full GC rebuilds RSets).
     (setf (g1-barrier-marking-active-p barrier) nil
           (g1-barrier-satb-count barrier) 0
+          (g1-barrier-dirty-queue-count barrier) 0
           (g1-marking-state family) :idle
           (g1-mixed-pending-p family) nil
           (g1-current-eden family) nil
           (g1-current-survivor family) nil
           (g1-current-old family) nil
-          (slot-value family 'mark-work-count) 0
           (slot-value family 'mark-work-overflow) nil)
+    (let ((dc (g1-barrier-dirty-cards barrier)))
+      (when (eq (stratum-phase dc) :open) (seal-stratum dc))
+      (stratum-clear dc))
+    (reset-pending (g1-mark-pool family))
     (clear-next-marks rspace)
     (dotimes (i (length regions))
       (setf (region-marked-bytes (svref regions i)) 0

@@ -23,6 +23,54 @@
              (declare (ignore op system))
              (uiop:symbol-call '#:clamsara.memory-sim-tests '#:run)))
 
+(asdf:defsystem #:clamsara/strata-protocol
+  :description "Pure zero-dependency SICL-shaped 1D/2D Stratum and Granule-Indexer algebra"
+  :version "20.0.0"
+  :license "MIT"
+  :serial t
+  :components ((:file "strata/protocol-package")
+               (:file "strata/protocol")))
+
+(asdf:defsystem #:clamsara/strata
+  :description "Mezzano-safe Stratum backings, indexers, coarsened summary towers, and 2-tier RSets"
+  :version "20.0.0"
+  :license "MIT"
+  :depends-on (#:clamsara/strata-protocol #:clamsara/memory-protocol)
+  :serial t
+  :components ((:file "strata/package")
+               (:file "strata/indexers")
+               (:file "strata/backings")
+               (:file "strata/summaries"))
+  :in-order-to ((asdf:test-op (asdf:test-op #:clamsara/strata/tests))))
+
+(asdf:defsystem #:clamsara/strata/tests
+  :depends-on (#:clamsara/strata #:clamsara/memory-sim #:clamsara/test-harness)
+  :serial t
+  :components ((:file "test/strata"))
+  :perform (asdf:test-op (op system)
+             (declare (ignore op system))
+             (uiop:symbol-call '#:clamsara.strata-tests '#:run)))
+
+(asdf:defsystem #:clamsara/lowering
+  :description "Effect-annotated IR, Stratum evaporation, GVN barrier fusion, and Level-1/Level-0 differential validator"
+  :version "20.0.0"
+  :license "MIT"
+  :depends-on (#:clamsara/strata-protocol)
+  :serial t
+  :components ((:file "lowering/package")
+               (:file "lowering/ir")
+               (:file "lowering/passes")
+               (:file "lowering/emit"))
+  :in-order-to ((asdf:test-op (asdf:test-op #:clamsara/lowering/tests))))
+
+(asdf:defsystem #:clamsara/lowering/tests
+  :depends-on (#:clamsara/lowering #:clamsara/strata #:clamsara/memory-sim #:clamsara/test-harness)
+  :serial t
+  :components ((:file "test/lowering"))
+  :perform (asdf:test-op (op system)
+             (declare (ignore op system))
+             (uiop:symbol-call '#:clamsara.lowering-tests '#:run)))
+
 (asdf:defsystem #:clamsara
   :description "Composable garbage collector engines for Common Lisp"
   :version "18.0.0"

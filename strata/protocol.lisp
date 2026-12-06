@@ -1,0 +1,503 @@
+(in-package #:clamsara.strata-protocol)
+
+;;; ---------------------------------------------------------------------------
+;;; SICL-Shaped Pure Stratum & Granule-Indexer Protocol (Zero Dependencies)
+;;;
+;;; A Stratum is a finite map Domain -> Value with default bottom (0/NIL):
+;;;   - 1D spatial map:    Index -> Value
+;;;   - 2D relational map: Row x Column -> Value (curried via STRATUM-SLICE)
+;;;
+;;; Orthogonal CLOS mixins declare precision (exact vs conservative),
+;;; destructiveness (nondestructive vs destructive in-header), concurrency
+;;; (private, monotone-shared, atomic, double-buffered, versioned), and value
+;;; algebra (bit, byte, word, 2-bit saturating RC, address, record).
+;;; ---------------------------------------------------------------------------
+
+(deftype stratum-phase-type ()
+  '(member :open :sealed :in-use :retired :failed))
+
+;;; Conditions
+(define-condition stratum-error (error)
+  ((message :initarg :message :initform "Stratum contract error"
+            :reader stratum-error-message))
+  (:report (lambda (c stream) (write-string (stratum-error-message c) stream))))
+
+(define-condition stratum-phase-error (stratum-error)
+  ((stratum :initarg :stratum :reader stratum-error-stratum)
+   (phase :initarg :phase :reader stratum-error-phase)))
+
+(define-condition stratum-contract-error (stratum-error)
+  ((stratum :initarg :stratum :initform nil :reader stratum-error-stratum)))
+
+(define-condition stratum-bounds-error (stratum-error)
+  ((stratum :initarg :stratum :reader stratum-error-stratum)
+   (index :initarg :index :reader stratum-error-index)))
+
+;;; Base Stratum & Orthogonal Law Mixins
+(defclass stratum ()
+  ((phase :type stratum-phase-type :initarg :phase :initform :open
+          :accessor stratum-phase)))
+
+(defclass relational-stratum (stratum) ())
+
+;; Precision mixins
+(defclass exact-stratum () ())
+(defclass conservative-stratum () ())
+
+;; Destructiveness mixins
+(defclass nondestructive-stratum () ())
+(defclass destructive-stratum () ())
+
+;; Concurrency & generation mixins
+(defclass private-stratum () ())
+(defclass monotone-shared-stratum () ())
+(defclass atomic-stratum () ())
+(defclass double-buffered-stratum () ())
+(defclass versioned-stratum () ())
+
+;; Value-algebra mixins
+(defclass bit-stratum () ())
+(defclass byte-stratum () ())
+(defclass word-stratum () ())
+(defclass saturating-rc-stratum () ())
+(defclass address-stratum () ())
+(defclass record-stratum () ())
+
+;;; Introspection & Law Queries
+(defgeneric stratum-cell-count (stratum)
+  (:documentation "Total logical cell count in STRATUM."))
+
+(defgeneric stratum-default (stratum)
+  (:documentation "Default/bottom value of cleared cells in STRATUM."))
+(defmethod stratum-default ((stratum stratum)) 0)
+
+(defgeneric stratum-charge (stratum)
+  (:documentation "Exact physical memory footprint in bytes (backing + summaries/indices)."))
+
+(defgeneric stratum-exact-p (stratum)
+  (:documentation "True iff STRATUM is an exact witness; NIL if conservative/over-approximating."))
+(defmethod stratum-exact-p ((stratum exact-stratum)) t)
+(defmethod stratum-exact-p ((stratum conservative-stratum)) nil)
+(defmethod stratum-exact-p (stratum) (declare (ignore stratum)) t)
+
+(defgeneric stratum-destructive-p (stratum)
+  (:documentation "True iff writing STRATUM destroys source object metadata (e.g. in-header forwarding)."))
+(defmethod stratum-destructive-p ((stratum destructive-stratum)) t)
+(defmethod stratum-destructive-p ((stratum nondestructive-stratum)) nil)
+(defmethod stratum-destructive-p (stratum) (declare (ignore stratum)) nil)
+
+(defgeneric stratum-shared-p (stratum)
+  (:documentation "True iff STRATUM admits concurrent/shared mutator writers."))
+(defmethod stratum-shared-p ((stratum private-stratum)) nil)
+(defmethod stratum-shared-p ((stratum monotone-shared-stratum)) t)
+(defmethod stratum-shared-p ((stratum atomic-stratum)) t)
+(defmethod stratum-shared-p (stratum) (declare (ignore stratum)) nil)
+
+(defgeneric stratum-backing-descriptor (stratum)
+  (:documentation "Reflective Level-1 backing descriptor plist for Level-0 lowering."))
+(defmethod stratum-backing-descriptor ((stratum stratum))
+  (list :kind :opaque :stratum stratum))
+
+;;; Phase Guards & Lifecycle Transitions
+(defun require-stratum-writable (stratum)
+  (let ((ph (stratum-phase stratum)))
+    (unless (eq ph :open)
+      (error 'stratum-phase-error
+             :stratum stratum :phase ph
+             :message "Stratum writes require :OPEN phase"))))
+
+(defun require-stratum-readable (stratum)
+  (let ((ph (stratum-phase stratum)))
+    (when (eq ph :failed)
+      (error 'stratum-phase-error
+             :stratum stratum :phase ph
+             :message "Failed stratum is not readable"))))
+
+(defun require-stratum-iterable (stratum)
+  (let ((ph (stratum-phase stratum)))
+    (when (eq ph :failed)
+      (error 'stratum-phase-error
+             :stratum stratum :phase ph
+             :message "Failed stratum is not iterable"))
+    (when (and (stratum-shared-p stratum)
+               (not (or (eq ph :sealed) (eq ph :in-use))))
+      (error 'stratum-phase-error
+             :stratum stratum :phase ph
+             :message "Shared stratum iteration requires :SEALED or :IN-USE phase"))))
+
+(defun require-stratum-clearable (stratum)
+  (let ((ph (stratum-phase stratum)))
+    (when (and (stratum-shared-p stratum)
+               (not (or (eq ph :sealed) (eq ph :retired))))
+      (error 'stratum-phase-error
+             :stratum stratum :phase ph
+             :message "Shared stratum clear requires :SEALED or :RETIRED phase"))))
+
+(defgeneric seal-stratum (stratum)
+  (:documentation "Transition STRATUM from :OPEN to :SEALED."))
+(defmethod seal-stratum ((stratum stratum))
+  (let ((ph (stratum-phase stratum)))
+    (unless (eq ph :open)
+      (error 'stratum-phase-error :stratum stratum :phase ph
+             :message "Only an :OPEN stratum can be sealed"))
+    (setf (stratum-phase stratum) :sealed)))
+
+(defgeneric begin-stratum-use (stratum)
+  (:documentation "Transition STRATUM from :SEALED (or :IN-USE) to :IN-USE."))
+(defmethod begin-stratum-use ((stratum stratum))
+  (let ((ph (stratum-phase stratum)))
+    (unless (or (eq ph :sealed) (eq ph :in-use))
+      (error 'stratum-phase-error :stratum stratum :phase ph
+             :message "Stratum must be :SEALED before :IN-USE"))
+    (setf (stratum-phase stratum) :in-use)))
+
+(defgeneric retire-stratum (stratum)
+  (:documentation "Transition STRATUM from :SEALED or :IN-USE to :RETIRED."))
+(defmethod retire-stratum ((stratum stratum))
+  (let ((ph (stratum-phase stratum)))
+    (unless (or (eq ph :sealed) (eq ph :in-use))
+      (error 'stratum-phase-error :stratum stratum :phase ph
+             :message "Only a :SEALED or :IN-USE stratum can be retired"))
+    (setf (stratum-phase stratum) :retired)))
+
+(defgeneric fail-stratum (stratum)
+  (:documentation "Poison STRATUM to :FAILED (retention only; no implicit reuse)."))
+(defmethod fail-stratum ((stratum stratum))
+  (setf (stratum-phase stratum) :failed))
+
+(defgeneric flip-stratum (stratum)
+  (:documentation "Swap active/incoming (or prev/next) generations on a DOUBLE-BUFFERED-STRATUM."))
+
+;;; Per-Granule Versioned Seal Protocol (e.g. Claimore Fine Certificates)
+(defgeneric stratum-dirty-version (stratum index))
+(defgeneric stratum-seal-version (stratum index))
+(defgeneric stratum-mark-dirty (stratum index)
+  (:documentation "Increment dirty version of granule INDEX, demoting any active Fine seal."))
+(defgeneric stratum-seal-version! (stratum index)
+  (:documentation "Record current dirty version as sealed (Fine) for granule INDEX."))
+(defgeneric stratum-fine-p (stratum index)
+  (:documentation "True iff granule INDEX has a valid seal (seal-version == dirty-version > 0)."))
+(defmethod stratum-fine-p ((stratum versioned-stratum) index)
+  (let ((sv (stratum-seal-version stratum index)))
+    (and (plusp sv) (= sv (stratum-dirty-version stratum index)))))
+
+;;; Core Cell Operations
+(defgeneric stratum-ref (stratum index)
+  (:documentation "Read logical cell value at INDEX."))
+(defgeneric (setf stratum-ref) (value stratum index)
+  (:documentation "Write logical cell VALUE at INDEX."))
+
+(defgeneric stratum-cas (stratum index expected new)
+  (:documentation "Atomic compare-and-swap cell INDEX from EXPECTED to NEW.
+Returns (VALUES observed-value won-p). Requires ATOMIC-STRATUM."))
+(defmethod stratum-cas ((stratum stratum) index expected new)
+  (declare (ignore index expected new))
+  (error 'stratum-contract-error :stratum stratum
+         :message "STRATUM-CAS requires an ATOMIC-STRATUM backing"))
+
+(defgeneric stratum-atomic-or (stratum index mask)
+  (:documentation "Atomic bitwise OR of cell INDEX with MASK. Returns previous cell value."))
+(defmethod stratum-atomic-or ((stratum stratum) index mask)
+  (declare (ignore index mask))
+  (error 'stratum-contract-error :stratum stratum
+         :message "STRATUM-ATOMIC-OR requires a shared/atomic stratum backing"))
+
+(defgeneric stratum-atomic-add (stratum index delta)
+  (:documentation "Atomic add DELTA to cell INDEX (saturating on SATURATING-RC-STRATUM).
+Returns previous cell value."))
+(defmethod stratum-atomic-add ((stratum stratum) index delta)
+  (declare (ignore index delta))
+  (error 'stratum-contract-error :stratum stratum
+         :message "STRATUM-ATOMIC-ADD requires an ATOMIC-STRATUM backing"))
+
+(defgeneric stratum-clear (stratum)
+  (:documentation "Reset all cells to STRATUM-DEFAULT and reopen STRATUM to :OPEN."))
+
+(defgeneric stratum-clear-range (stratum start-index end-index)
+  (:documentation "Reset cells in [START-INDEX, END-INDEX) to STRATUM-DEFAULT."))
+(defmethod stratum-clear-range ((stratum stratum) start-index end-index)
+  (declare (type fixnum start-index end-index))
+  (require-stratum-writable stratum)
+  (let ((default (stratum-default stratum)))
+    (loop for i of-type fixnum from start-index below end-index do
+      (setf (stratum-ref stratum i) default)))
+  stratum)
+
+;;; Packed Word Leaf Interface (64-bit words for bit-strata & matrices)
+(defgeneric stratum-word-count (stratum)
+  (:documentation "Number of 64-bit packed backing words (for BIT-STRATUM / BITMATRIX)."))
+(defgeneric stratum-word (stratum word-index)
+  (:documentation "Read 64-bit packed backing word WORD-INDEX."))
+(defgeneric (setf stratum-word) (value stratum word-index)
+  (:documentation "Write 64-bit packed backing word WORD-INDEX."))
+
+;;; Algebraic Bulk Combine & Coarsened Projection
+(defgeneric stratum-combine! (destination source op)
+  (:documentation "Pointwise in-place combine: DESTINATION[i] := OP(DESTINATION[i], SOURCE[i]).
+OP is one of :IOR, :AND, :ANDC2, :XOR, :ADD, :SAT-ADD."))
+
+(defmethod stratum-combine! ((destination bit-stratum) (source bit-stratum) op)
+  (require-stratum-writable destination)
+  (require-stratum-readable source)
+  (let ((n (stratum-word-count destination)))
+    (declare (type fixnum n))
+    (unless (= (stratum-cell-count destination) (stratum-cell-count source))
+      (error 'stratum-contract-error :stratum destination
+             :message "STRATUM-COMBINE! requires matching cell counts"))
+    (case op
+      (:ior
+       (dotimes (w n)
+         (setf (stratum-word destination w)
+               (logior (the (unsigned-byte 64) (stratum-word destination w))
+                       (the (unsigned-byte 64) (stratum-word source w))))))
+      (:and
+       (dotimes (w n)
+         (setf (stratum-word destination w)
+               (logand (the (unsigned-byte 64) (stratum-word destination w))
+                       (the (unsigned-byte 64) (stratum-word source w))))))
+      (:andc2
+       (dotimes (w n)
+         (setf (stratum-word destination w)
+               (logandc2 (the (unsigned-byte 64) (stratum-word destination w))
+                         (the (unsigned-byte 64) (stratum-word source w))))))
+      (:xor
+       (dotimes (w n)
+         (setf (stratum-word destination w)
+               (logxor (the (unsigned-byte 64) (stratum-word destination w))
+                       (the (unsigned-byte 64) (stratum-word source w))))))
+      (otherwise
+       (error 'stratum-contract-error :stratum destination
+              :message "Unsupported bit-stratum combine op"))))
+  destination)
+
+(defmethod stratum-combine! ((destination stratum) (source stratum) op)
+  (require-stratum-writable destination)
+  (require-stratum-readable source)
+  (let ((n (stratum-cell-count destination)))
+    (declare (type fixnum n))
+    (unless (= n (stratum-cell-count source))
+      (error 'stratum-contract-error :stratum destination
+             :message "STRATUM-COMBINE! requires matching cell counts"))
+    (dotimes (i n destination)
+      (let ((a (stratum-ref destination i))
+            (b (stratum-ref source i)))
+        (setf (stratum-ref destination i)
+              (ecase op
+                (:ior (logior a b))
+                (:and (logand a b))
+                (:andc2 (logandc2 a b))
+                (:xor (logxor a b))
+                (:add (+ a b))
+                (:sat-add (min 3 (+ a b)))))))))
+
+(defgeneric stratum-project! (source destination ratio op)
+  (:documentation "Coarsen SOURCE into DESTINATION by integer RATIO (> 0) using monoid OP (:IOR or :SUM)."))
+
+(defmethod stratum-project! ((source stratum) (destination stratum) ratio op)
+  (declare (type fixnum ratio))
+  (unless (plusp ratio)
+    (error 'stratum-contract-error :stratum destination
+           :message "Projection ratio must be positive"))
+  (require-stratum-iterable source)
+  (require-stratum-writable destination)
+  (let ((dest-n (stratum-cell-count destination))
+        (src-n (stratum-cell-count source)))
+    (declare (type fixnum dest-n src-n))
+    (stratum-clear-range destination 0 dest-n)
+    (ecase op
+      (:ior
+       (let ((cursor 0))
+         (declare (type fixnum cursor))
+         (loop
+           (multiple-value-bind (found present) (stratum-next-set-cell source cursor)
+             (unless present (return))
+             (setf cursor (1+ (the fixnum found)))
+             (let ((target (floor found ratio)))
+               (when (< target dest-n)
+                 (setf (stratum-ref destination target) 1)))))))
+      (:sum
+       (dotimes (i src-n)
+         (let ((v (stratum-ref source i)))
+           (unless (zerop v)
+             (let ((target (floor i ratio)))
+               (when (< target dest-n)
+                 (setf (stratum-ref destination target)
+                       (+ (stratum-ref destination target) v))))))))))
+  destination)
+
+;;; 2D Relational Stratum & Zero-Allocation Row Slicing
+(defgeneric stratum-rows (matrix))
+(defgeneric stratum-columns (matrix))
+(defgeneric stratum-edge-ref (matrix row column))
+(defgeneric (setf stratum-edge-ref) (value matrix row column))
+(defgeneric stratum-clear-row (matrix row))
+
+(defclass stratum-slice-view (stratum bit-stratum exact-stratum nondestructive-stratum)
+  ((source :type relational-stratum :initarg :source :reader stratum-slice-source)
+   (row :type fixnum :initarg :row :accessor stratum-slice-row)
+   (word-offset :type fixnum :initarg :word-offset :accessor stratum-slice-word-offset)
+   (columns :type fixnum :initarg :columns :reader stratum-cell-count)))
+
+(defun make-stratum-slice-view (matrix &optional (row 0))
+  "Create a reusable 1D slice view over one row of MATRIX (zero allocation on subsequent slices)."
+  (let* ((cols (stratum-columns matrix))
+         (row-words (ash (+ cols 63) -6)))
+    (make-instance 'stratum-slice-view
+                   :source matrix
+                   :row row
+                   :word-offset (* row row-words)
+                   :columns cols)))
+
+(defgeneric stratum-slice (matrix row &optional target-view)
+  (:documentation "Return a 1D Stratum viewing ROW of MATRIX. Supply TARGET-VIEW for zero allocation."))
+
+(defmethod stratum-slice ((matrix relational-stratum) row &optional target-view)
+  (declare (type fixnum row))
+  (unless (and (<= 0 row) (< row (stratum-rows matrix)))
+    (error 'stratum-bounds-error :stratum matrix :index row
+           :message "Matrix row out of bounds"))
+  (let* ((cols (stratum-columns matrix))
+         (row-words (ash (+ cols 63) -6))
+         (view (or target-view (make-stratum-slice-view matrix row))))
+    (setf (stratum-slice-row view) row
+          (stratum-slice-word-offset view) (* row row-words)
+          (stratum-phase view) (stratum-phase matrix))
+    view))
+
+(defmethod stratum-phase ((view stratum-slice-view))
+  (stratum-phase (stratum-slice-source view)))
+(defmethod stratum-shared-p ((view stratum-slice-view))
+  (stratum-shared-p (stratum-slice-source view)))
+(defmethod stratum-charge ((view stratum-slice-view)) 0)
+(defmethod stratum-word-count ((view stratum-slice-view))
+  (ash (+ (stratum-cell-count view) 63) -6))
+(defmethod stratum-word ((view stratum-slice-view) word-index)
+  (stratum-word (stratum-slice-source view)
+                (+ (stratum-slice-word-offset view) word-index)))
+(defmethod (setf stratum-word) (value (view stratum-slice-view) word-index)
+  (setf (stratum-word (stratum-slice-source view)
+                      (+ (stratum-slice-word-offset view) word-index))
+        value))
+(defmethod stratum-ref ((view stratum-slice-view) index)
+  (stratum-edge-ref (stratum-slice-source view) (stratum-slice-row view) index))
+(defmethod (setf stratum-ref) (value (view stratum-slice-view) index)
+  (setf (stratum-edge-ref (stratum-slice-source view) (stratum-slice-row view) index) value))
+(defmethod stratum-clear ((view stratum-slice-view))
+  (stratum-clear-row (stratum-slice-source view) (stratum-slice-row view))
+  view)
+
+;;; Sparse Discovery (Zero-Closure Pull Cursor + Higher-Level Map)
+(defgeneric stratum-next-set-cell (stratum start-index)
+  (:documentation "Return (VALUES index T) for lowest non-default cell >= START-INDEX, or (VALUES NIL NIL)."))
+
+(defmethod stratum-next-set-cell ((stratum stratum) start-index)
+  (declare (type fixnum start-index))
+  (require-stratum-iterable stratum)
+  (let ((n (stratum-cell-count stratum))
+        (default (stratum-default stratum)))
+    (declare (type fixnum n))
+    (loop for i of-type fixnum from (max 0 start-index) below n do
+      (unless (eql (stratum-ref stratum i) default)
+        (return (values i t)))
+      finally (return (values nil nil)))))
+
+(defgeneric stratum-map-set-cells (stratum function)
+  (:documentation "Invoke FUNCTION on each logical non-default cell index in STRATUM."))
+
+(defmethod stratum-map-set-cells ((stratum stratum) function)
+  (require-stratum-iterable stratum)
+  (let ((cursor 0))
+    (declare (type fixnum cursor))
+    (loop
+      (multiple-value-bind (index present) (stratum-next-set-cell stratum cursor)
+        (unless present (return))
+        (funcall function index)
+        (setf cursor (1+ (the fixnum index))))))
+  (values))
+
+;;; ---------------------------------------------------------------------------
+;;; Open Granule-Indexer Protocol & Spatial Stratum Composition (Concept 3)
+;;; ---------------------------------------------------------------------------
+(defclass granule-indexer () ())
+
+(defgeneric indexer-address->index (indexer address)
+  (:documentation "Map virtual ADDRESS to (VALUES granule-index T) or (VALUES 0 NIL) if uncovered."))
+(defgeneric indexer-index->address (indexer index)
+  (:documentation "Map granule INDEX back to its base virtual address."))
+(defgeneric indexer-contains-p (indexer address)
+  (:documentation "True iff ADDRESS lies in a granule covered by INDEXER."))
+(defgeneric indexer-granule-count (indexer)
+  (:documentation "Total number of granules addressed by INDEXER."))
+(defgeneric indexer-granule-size (indexer)
+  (:documentation "Uniform granule byte size if constant, or NIL for heterogeneous segmented spaces."))
+(defgeneric same-granule-p (indexer address-a address-b)
+  (:documentation "True iff ADDRESS-A and ADDRESS-B fall in the same granule of INDEXER."))
+(defgeneric indexer-descriptor (indexer)
+  (:documentation "Reflective descriptor plist for Level-0 lowering."))
+
+(defmethod same-granule-p ((indexer granule-indexer) a b)
+  (multiple-value-bind (ia ok-a) (indexer-address->index indexer a)
+    (when ok-a
+      (multiple-value-bind (ib ok-b) (indexer-address->index indexer b)
+        (and ok-b (= ia ib))))))
+
+(defmethod indexer-descriptor ((indexer granule-indexer))
+  (list :kind :opaque :indexer indexer))
+
+(defclass spatial-stratum ()
+  ((indexer :type granule-indexer :initarg :indexer :reader spatial-stratum-indexer)
+   (storage :type stratum :initarg :storage :reader spatial-stratum-storage)))
+
+(defun spatial-ref (spatial address)
+  (multiple-value-bind (idx ok) (indexer-address->index (spatial-stratum-indexer spatial) address)
+    (unless ok
+      (error 'stratum-bounds-error :stratum (spatial-stratum-storage spatial) :index address
+             :message "Address outside spatial stratum coverage"))
+    (stratum-ref (spatial-stratum-storage spatial) idx)))
+
+(defun (setf spatial-ref) (value spatial address)
+  (multiple-value-bind (idx ok) (indexer-address->index (spatial-stratum-indexer spatial) address)
+    (unless ok
+      (error 'stratum-bounds-error :stratum (spatial-stratum-storage spatial) :index address
+             :message "Address outside spatial stratum coverage"))
+    (setf (stratum-ref (spatial-stratum-storage spatial) idx) value)))
+
+(defun spatial-cas (spatial address expected new)
+  (multiple-value-bind (idx ok) (indexer-address->index (spatial-stratum-indexer spatial) address)
+    (unless ok
+      (error 'stratum-bounds-error :stratum (spatial-stratum-storage spatial) :index address
+             :message "Address outside spatial stratum coverage"))
+    (stratum-cas (spatial-stratum-storage spatial) idx expected new)))
+
+(defun spatial-atomic-or (spatial address mask)
+  (multiple-value-bind (idx ok) (indexer-address->index (spatial-stratum-indexer spatial) address)
+    (unless ok
+      (error 'stratum-bounds-error :stratum (spatial-stratum-storage spatial) :index address
+             :message "Address outside spatial stratum coverage"))
+    (stratum-atomic-or (spatial-stratum-storage spatial) idx mask)))
+
+(defun spatial-atomic-add (spatial address delta)
+  (multiple-value-bind (idx ok) (indexer-address->index (spatial-stratum-indexer spatial) address)
+    (unless ok
+      (error 'stratum-bounds-error :stratum (spatial-stratum-storage spatial) :index address
+             :message "Address outside spatial stratum coverage"))
+    (stratum-atomic-add (spatial-stratum-storage spatial) idx delta)))
+
+(defmethod stratum-charge ((spatial spatial-stratum))
+  (stratum-charge (spatial-stratum-storage spatial)))
+(defmethod stratum-phase ((spatial spatial-stratum))
+  (stratum-phase (spatial-stratum-storage spatial)))
+(defmethod seal-stratum ((spatial spatial-stratum))
+  (seal-stratum (spatial-stratum-storage spatial)))
+(defmethod begin-stratum-use ((spatial spatial-stratum))
+  (begin-stratum-use (spatial-stratum-storage spatial)))
+(defmethod retire-stratum ((spatial spatial-stratum))
+  (retire-stratum (spatial-stratum-storage spatial)))
+(defmethod fail-stratum ((spatial spatial-stratum))
+  (fail-stratum (spatial-stratum-storage spatial)))
+(defmethod stratum-clear ((spatial spatial-stratum))
+  (stratum-clear (spatial-stratum-storage spatial)))
+(defmethod stratum-backing-descriptor ((spatial spatial-stratum))
+  (list :kind :spatial
+        :indexer (indexer-descriptor (spatial-stratum-indexer spatial))
+        :storage (stratum-backing-descriptor (spatial-stratum-storage spatial))))

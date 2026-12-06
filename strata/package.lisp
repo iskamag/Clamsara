@@ -1,0 +1,38 @@
+(defpackage #:clamsara.strata
+  (:use #:cl #:clamsara.strata-protocol #:clamsara.memory-protocol)
+  (:export
+   ;; Indexers
+   #:shift-indexer #:make-shift-indexer
+   #:shift-indexer-base #:shift-indexer-limit #:shift-indexer-granule-size
+   #:shift-indexer-shift #:shift-indexer-mask #:shift-indexer-invert-mask
+   #:stride-indexer #:make-stride-indexer
+   #:stride-indexer-base #:stride-indexer-limit #:stride-indexer-stride
+   #:segmented-indexer #:make-segmented-indexer
+   #:segmented-indexer-count #:segmented-indexer-bases #:segmented-indexer-limits
+   #:make-spatial-stratum
+   ;; Concrete 1D & 2D Backings
+   #:host-bit-stratum #:shared-host-bit-stratum #:make-host-bit-stratum
+   #:host-byte-stratum #:shared-host-byte-stratum #:make-host-byte-stratum
+   #:host-word-stratum #:shared-host-word-stratum #:make-host-word-stratum
+   #:host-saturating-rc-stratum #:make-host-saturating-rc-stratum
+   #:+rc-stuck+
+   #:va-bit-stratum #:shared-va-bit-stratum #:make-va-bit-stratum #:va-bit-stratum-required-bytes
+   #:va-byte-stratum #:shared-va-byte-stratum #:make-va-byte-stratum #:va-byte-stratum-required-bytes
+   #:va-word-stratum #:shared-va-word-stratum #:make-va-word-stratum #:va-word-stratum-required-bytes
+   #:va-sparse-word-stratum #:make-va-sparse-word-stratum #:va-sparse-word-committed-pages
+   #:pte-dirty-stratum #:make-pte-dirty-stratum
+   #:bitmatrix-stratum #:make-bitmatrix-stratum
+   #:bitmatrix-diagonal-bit #:bitmatrix-set-diagonal-bit #:bitmatrix-clear-edges-preserving-diagonal
+   #:bitmatrix-peel-live-set!
+   #:double-buffered-stratum-pair #:make-double-buffered-stratum-pair
+   #:pair-front #:pair-back
+   #:versioned-seal-stratum #:make-versioned-seal-stratum
+   ;; Coarsened Summary & Adaptive Views
+   #:radix-summary-stratum #:make-radix-summary-stratum #:summary-backing
+   #:count-summary-stratum #:make-count-summary-stratum
+   #:count-summary-total #:count-summary-subtree-count
+   #:bounded-active-stratum #:make-bounded-active-stratum
+   #:bounded-active-count #:bounded-active-capacity
+   #:two-tier-rset-stratum #:make-two-tier-rset-stratum
+   #:rset-coarse-p #:rset-sparse-count #:rset-add-card #:rset-contains-card-p
+   #:rset-map-cards #:rset-coarse-regions))

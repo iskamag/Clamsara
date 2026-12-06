@@ -1,5 +1,5 @@
 (defpackage #:clamsara.regions
-  (:use #:cl #:clamsara)
+  (:use #:cl #:clamsara #:clamsara.memory-protocol)
   (:export
    #:heap-region #:region-index #:region-base #:region-limit #:region-cursor
    #:region-tams #:region-prev-tams #:region-role #:region-owner-actor

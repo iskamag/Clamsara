@@ -35,10 +35,25 @@
    (starts :type simple-bit-vector :initarg :starts :reader region-starts)
    (public-bits :type simple-bit-vector :initarg :public-bits :reader region-public-bits)
    ;; Two-tier incoming remembered set: sparse card indices -> coarse source-region bitmap.
+   (rset-lock :type (simple-array (unsigned-byte 64) (1)) :initarg :rset-lock)
    (rset-sparse :type (simple-array (unsigned-byte 32) (*)) :initarg :rset-sparse)
    (rset-sparse-count :type fixnum :initform 0)
    (rset-coarse :type simple-bit-vector :initarg :rset-coarse)
    (rset-coarse-p :type boolean :initform nil :reader region-rset-coarse-p)))
+
+(defun %rspace-lock (words)
+  (declare (type (simple-array (unsigned-byte 64) (1)) words))
+  (loop
+    (when (and (zerop (aref words 0))
+               (= 0 (cas-u64-vector words 0 0 1)))
+      (memory-fence-primitive :acquire)
+      (return))))
+
+(defun %rspace-unlock (words)
+  (declare (type (simple-array (unsigned-byte 64) (1)) words))
+  (memory-fence-primitive :release)
+  (cas-u64-vector words 0 1 0)
+  (values))
 
 (defclass region-space (allocator)
   ((region-size :type (and fixnum (integer 1 *)) :initarg :region-size :reader region-space-size)
@@ -54,6 +69,8 @@
    (regions :type simple-vector :initarg :regions :reader region-space-regions)
    (region-count :type (and fixnum (integer 1 *)) :initarg :region-count :reader region-space-count)
    (free-count :type (and fixnum (integer 0 *)) :initarg :free-count :accessor region-space-free-count)
+   (space-lock :type (simple-array (unsigned-byte 64) (1)) :initarg :space-lock)
+   (allocated-word :type (simple-array (unsigned-byte 64) (1)) :initarg :allocated-word)
    ;; O(1) preallocated free-region stack (with bitvector dedup for humongous runs).
    (free-stack :type (simple-array (unsigned-byte 32) (*)) :initarg :free-stack)
    (free-sp :type fixnum :initarg :free-sp :accessor region-space-free-sp)
@@ -104,6 +121,7 @@
                              :prev-tams rbase
                              :starts (make-array grains-per-region :element-type 'bit :initial-element 0)
                              :public-bits (make-array grains-per-region :element-type 'bit :initial-element 0)
+                             :rset-lock (make-array 1 :element-type '(unsigned-byte 64) :initial-element 0)
                              :rset-sparse (make-array +rset-sparse-capacity+ :element-type '(unsigned-byte 32)
                                                       :initial-element 0)
                              :rset-coarse (make-array rcount :element-type 'bit :initial-element 0)))))
@@ -120,10 +138,28 @@
                       :card-size card-size :card-shift cshift
                       :cards-per-region (ash region-size (- cshift))
                       :regions regions :region-count rcount :free-count rcount
+                      :space-lock (make-array 1 :element-type '(unsigned-byte 64) :initial-element 0)
+                      :allocated-word (make-array 1 :element-type '(unsigned-byte 64) :initial-element 0)
                       :free-stack free-stack :free-sp rcount :in-free-stack in-free
                       :humongous-threshold hthresh
                       :prev-marks (make-array total-grains :element-type 'bit :initial-element 0)
                       :next-marks (make-array total-grains :element-type 'bit :initial-element 0))))))
+
+(defmethod allocated-count ((rspace region-space))
+  (memory-fence-primitive :acquire)
+  (aref (the (simple-array (unsigned-byte 64) (1)) (slot-value rspace 'allocated-word)) 0))
+
+(defmethod adjust-allocated-count ((rspace region-space) delta)
+  (declare (type fixnum delta))
+  (let ((w (slot-value rspace 'allocated-word)))
+    (declare (type (simple-array (unsigned-byte 64) (1)) w))
+    (loop
+      (let* ((old (aref w 0))
+             (next (+ old delta)))
+        (when (< next 0)
+          (error "Region-space allocated count underflow"))
+        (when (= old (cas-u64-vector w 0 old next))
+          (return next))))))
 
 (defmethod allocator-start-stride ((rspace region-space)) (region-space-grain rspace))
 (defmethod allocation-capacity ((rspace region-space))
@@ -334,9 +370,14 @@
       (zerop (slot-value region 'rset-sparse-count))))
 
 (defun region-rset-clear (region)
-  (setf (slot-value region 'rset-sparse-count) 0
-        (slot-value region 'rset-coarse-p) nil)
-  (fill (the simple-bit-vector (slot-value region 'rset-coarse)) 0)
+  (let ((lock (slot-value region 'rset-lock)))
+    (%rspace-lock lock)
+    (unwind-protect
+         (progn
+           (setf (slot-value region 'rset-sparse-count) 0
+                 (slot-value region 'rset-coarse-p) nil)
+           (fill (the simple-bit-vector (slot-value region 'rset-coarse)) 0))
+      (%rspace-unlock lock)))
   (values))
 
 (defun region-rset-coarsen (rspace region)
@@ -353,30 +394,38 @@
           (slot-value region 'rset-coarse-p) t)))
 
 (defun region-rset-add-card (rspace target-region source-card-index)
-  "Record SOURCE-CARD-INDEX as containing a pointer into TARGET-REGION."
+  "Thread-safe recording of SOURCE-CARD-INDEX as containing a pointer into TARGET-REGION."
   (declare (type fixnum source-card-index))
-  (let ((cpr-shift (- (region-space-shift rspace) (region-space-card-shift rspace))))
+  (let ((lock (slot-value target-region 'rset-lock))
+        (cpr-shift (- (region-space-shift rspace) (region-space-card-shift rspace))))
     (declare (type fixnum cpr-shift))
-    (if (region-rset-coarse-p target-region)
-        (setf (sbit (the simple-bit-vector (slot-value target-region 'rset-coarse))
-                    (ash source-card-index (- cpr-shift)))
-              1)
-        (let ((sparse (slot-value target-region 'rset-sparse))
-              (count (slot-value target-region 'rset-sparse-count)))
-          (declare (type (simple-array (unsigned-byte 32) (*)) sparse)
-                   (type fixnum count))
-          (dotimes (i count)
-            (when (= (aref sparse i) source-card-index)
-              (return-from region-rset-add-card nil)))
-          (if (< count (length sparse))
-              (setf (aref sparse count) source-card-index
-                    (slot-value target-region 'rset-sparse-count) (1+ count))
-              (progn
-                (region-rset-coarsen rspace target-region)
-                (setf (sbit (the simple-bit-vector (slot-value target-region 'rset-coarse))
-                            (ash source-card-index (- cpr-shift)))
-                      1))))))
-  t)
+    (%rspace-lock lock)
+    (unwind-protect
+         (if (region-rset-coarse-p target-region)
+             (progn
+               (setf (sbit (the simple-bit-vector (slot-value target-region 'rset-coarse))
+                           (ash source-card-index (- cpr-shift)))
+                     1)
+               t)
+             (let ((sparse (slot-value target-region 'rset-sparse))
+                   (count (slot-value target-region 'rset-sparse-count)))
+               (declare (type (simple-array (unsigned-byte 32) (*)) sparse)
+                        (type fixnum count))
+               (dotimes (i count)
+                 (when (= (aref sparse i) source-card-index)
+                   (return-from region-rset-add-card nil)))
+               (if (< count (length sparse))
+                   (progn
+                     (setf (aref sparse count) source-card-index
+                           (slot-value target-region 'rset-sparse-count) (1+ count))
+                     t)
+                   (progn
+                     (region-rset-coarsen rspace target-region)
+                     (setf (sbit (the simple-bit-vector (slot-value target-region 'rset-coarse))
+                                 (ash source-card-index (- cpr-shift)))
+                           1)
+                     t))))
+      (%rspace-unlock lock))))
 
 ;;; Mark bitmap helpers (swappable prev/next bitmaps)
 (defun next-mark-bit-p (rspace address)
@@ -469,57 +518,64 @@
               (return r))))))))
 
 (defun %acquire-free-region (rspace role owner-actor)
-  "Fixed-arity O(1) amortized claim of one :FREE region from RSPACE."
-  (when (zerop (region-space-free-count rspace))
-    (return-from %acquire-free-region nil))
-  (let ((r (region-pop-free rspace)))
-    (when r
-      (let ((r (the heap-region r)))
-        (reset-region-fields r role owner-actor)
-        (decf (region-space-free-count rspace))
-        r))))
+  "Thread-safe fixed-arity O(1) amortized claim of one :FREE region from RSPACE."
+  (let ((lock (slot-value rspace 'space-lock)))
+    (%rspace-lock lock)
+    (unwind-protect
+         (unless (zerop (region-space-free-count rspace))
+           (let ((r (region-pop-free rspace)))
+             (when r
+               (let ((r (the heap-region r)))
+                 (reset-region-fields r role owner-actor)
+                 (decf (region-space-free-count rspace))
+                 r))))
+      (%rspace-unlock lock))))
 
 (defun acquire-free-region (rspace role &key owner-actor)
   "Claim one :FREE region from RSPACE and assign it ROLE."
   (%acquire-free-region rspace role owner-actor))
 
 (defun %acquire-humongous-regions (rspace span-bytes owner-actor)
-  "Fixed-arity reserve of contiguous :FREE regions spanning SPAN-BYTES for a humongous object.
+  "Thread-safe fixed-arity reserve of contiguous :FREE regions spanning SPAN-BYTES for a humongous object.
 Returns (VALUES start-region address) or (VALUES NIL NIL)."
   (unless (and (typep span-bytes 'fixnum) (plusp span-bytes))
     (error "Humongous span-bytes must be a positive fixnum"))
-  (let* ((rsize (region-space-size rspace))
-         (rshift (region-space-shift rspace))
-         (rmask (region-space-mask rspace))
-         (needed (ash (+ span-bytes rmask) (- rshift)))
-         (regions (region-space-regions rspace))
-         (total (length regions)))
-    (declare (type fixnum rsize rshift rmask needed total) (type simple-vector regions))
-    (when (> needed (region-space-free-count rspace))
-      (return-from %acquire-humongous-regions (values nil nil)))
-    (let ((run-start nil) (run-len 0))
-      (declare (type fixnum run-len))
-      (dotimes (i total)
-        (if (eq (region-role (the heap-region (svref regions i))) :free)
-            (progn
-              (unless run-start (setf run-start i))
-              (incf run-len)
-              (when (= run-len needed) (return)))
-            (setf run-start nil run-len 0)))
-      (unless (= run-len needed)
-        (return-from %acquire-humongous-regions (values nil nil)))
-      (let ((head (the heap-region (svref regions run-start))))
-        (reset-region-fields head :humongous-start owner-actor)
-        (setf (region-humongous-span head) needed
-              (region-cursor head) (+ (region-base head) (min span-bytes rsize)))
-        (loop for k from 1 below needed do
-          (let* ((cont (the heap-region (svref regions (+ run-start k))))
-                 (rem (- span-bytes (ash k rshift))))
-            (reset-region-fields cont :humongous-cont owner-actor)
-            (setf (region-cursor cont) (+ (region-base cont) (min rem rsize)))))
-        (decf (region-space-free-count rspace) needed)
-        (region-set-start rspace head (region-base head))
-        (values head (region-base head))))))
+  (let ((lock (slot-value rspace 'space-lock)))
+    (%rspace-lock lock)
+    (unwind-protect
+         (let* ((rsize (region-space-size rspace))
+                (rshift (region-space-shift rspace))
+                (rmask (region-space-mask rspace))
+                (needed (ash (+ span-bytes rmask) (- rshift)))
+                (regions (region-space-regions rspace))
+                (total (length regions)))
+           (declare (type fixnum rsize rshift rmask needed total) (type simple-vector regions))
+           (when (> needed (region-space-free-count rspace))
+             (return-from %acquire-humongous-regions (values nil nil)))
+           (let ((run-start nil) (run-len 0))
+             (declare (type fixnum run-len))
+             (dotimes (i total)
+               (if (eq (region-role (the heap-region (svref regions i))) :free)
+                   (progn
+                     (unless run-start (setf run-start i))
+                     (incf run-len)
+                     (when (= run-len needed) (return)))
+                   (setf run-start nil run-len 0)))
+             (unless (= run-len needed)
+               (return-from %acquire-humongous-regions (values nil nil)))
+             (let ((head (the heap-region (svref regions run-start))))
+               (reset-region-fields head :humongous-start owner-actor)
+               (setf (region-humongous-span head) needed
+                     (region-cursor head) (+ (region-base head) (min span-bytes rsize)))
+               (loop for k from 1 below needed do
+                 (let* ((cont (the heap-region (svref regions (+ run-start k))))
+                        (rem (- span-bytes (ash k rshift))))
+                   (reset-region-fields cont :humongous-cont owner-actor)
+                   (setf (region-cursor cont) (+ (region-base cont) (min rem rsize)))))
+               (decf (region-space-free-count rspace) needed)
+               (region-set-start rspace head (region-base head))
+               (values head (region-base head)))))
+      (%rspace-unlock lock))))
 
 (defun acquire-humongous-regions (rspace span-bytes &key owner-actor)
   "Reserve contiguous :FREE regions spanning SPAN-BYTES for a humongous object.
@@ -527,17 +583,22 @@ Returns (VALUES start-region address) or (VALUES NIL NIL)."
   (%acquire-humongous-regions rspace span-bytes owner-actor))
 
 (defun release-single-region (rspace region)
-  (when (eq (region-space-tlab-region rspace) region)
-    (setf (region-space-tlab-region rspace) nil))
-  (let ((count (region-allocated-objects region)))
-    (when (plusp count)
-      (adjust-allocated-count rspace (- count))))
-  (when (> (region-cursor region) (region-base region))
-    (retire-region (allocator-model rspace) (region-base region) (region-cursor region)))
-  (clear-region-marks rspace region)
-  (reset-region-fields region :free nil)
-  (region-push-free-index rspace (region-index region))
-  (incf (region-space-free-count rspace))
+  (let ((lock (slot-value rspace 'space-lock)))
+    (%rspace-lock lock)
+    (unwind-protect
+         (progn
+           (when (eq (region-space-tlab-region rspace) region)
+             (setf (region-space-tlab-region rspace) nil))
+           (let ((count (region-allocated-objects region)))
+             (when (plusp count)
+               (adjust-allocated-count rspace (- count))))
+           (when (> (region-cursor region) (region-base region))
+             (retire-region (allocator-model rspace) (region-base region) (region-cursor region)))
+           (clear-region-marks rspace region)
+           (reset-region-fields region :free nil)
+           (region-push-free-index rspace (region-index region))
+           (incf (region-space-free-count rspace)))
+      (%rspace-unlock lock)))
   (values))
 
 (defun release-region (rspace region)

@@ -1,6 +1,6 @@
 (defpackage #:clamsara.g1
   (:use #:cl #:clamsara #:clamsara.strata-protocol #:clamsara.strata
-        #:clamsara.regions #:clamsara.concurrency)
+        #:clamsara.memory-protocol #:clamsara.regions #:clamsara.concurrency)
   (:export
    #:g1-satb-pre-barrier #:g1-card-refinement-barrier
    #:g1-barrier #:make-g1-barrier #:g1-barrier-space #:g1-barrier-marking-active-p

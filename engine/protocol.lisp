@@ -301,8 +301,9 @@ providers may repeat a location, including after its value has been repaired."))
    (count :type (and fixnum (integer 0 *)) :initform 0 :reader allocated-count)))
 
 (defun allocator-domain (allocator) (model-domain (allocator-model allocator)))
-(defun adjust-allocated-count (allocator delta)
-  "Adjust ALLOCATOR's allocated object count by DELTA (for custom allocator subclasses)."
+(defgeneric adjust-allocated-count (allocator delta)
+  (:documentation "Adjust ALLOCATOR's allocated object count by DELTA (for custom allocator subclasses)."))
+(defmethod adjust-allocated-count ((allocator allocator) delta)
   (declare (type fixnum delta))
   (incf (slot-value allocator 'count) delta))
 (defun in-allocator-p (allocator address)

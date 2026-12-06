@@ -823,11 +823,22 @@ and Finalizer resurrection + compaction forwarding repair!"
           (check (= #xaa11 (raw-payload-word model loaded 0)))
           (check (= 1 (dlg-r-lazy-promotions rb)))
           (check (region-object-public-p rspace moved-addr))
-          ;; Child remained private (lazy — NOT eagerly promoted on write!)
+          ;; Child remained private (lazy — NOT eagerly promoted on write!),
+          ;; AND parent's child slot was lazily guarded (color=1) & registered so foreign readers
+          ;; can NEVER observe unguarded private children!
           (check (not (region-object-public-p rspace (reference-address model priv-child))))
-          ;; Public slot is now healed (color=0) and removed from published-roots!
+          (check (= 1 (reference-color model (load-reference model (+ moved-addr 8)))))
+          ;; Public slot is now healed (color=0); published-roots now holds ONLY the newly guarded child slot!
           (check (= 0 (reference-color model (load-reference model pub-slot))))
-          (check (= 0 (dlg-r-published-count pub-roots))))))))
+          (check (= 1 (dlg-r-published-count pub-roots)))
+          ;; Second foreign read traversing parent -> child lazily promotes priv-child and heals child slot!
+          (let ((loaded-child (mutator-load-reference model (+ moved-addr 8))))
+            (check (= 0 (reference-color model loaded-child)))
+            (check (= #xbb22 (raw-payload-word model loaded-child 0)))
+            (check (= 2 (dlg-r-lazy-promotions rb)))
+            (check (region-object-public-p rspace (reference-address model priv-child)))
+            (check (= 0 (reference-color model (load-reference model (+ moved-addr 8)))))
+            (check (= 0 (dlg-r-published-count pub-roots)))))))))
 
 (defun run ()
   (let ((*checks* 0))

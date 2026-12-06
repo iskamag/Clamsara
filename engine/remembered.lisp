@@ -3,14 +3,6 @@
 ;;; Exact-object epochs and coarse dirty-object remembered storage implementations.
 (defclass remembered-storage (write-barrier)
   ((allocator :type allocator :reader remembered-allocator)))
-(defclass dirty-object-barrier (write-barrier) ())
-(defgeneric map-dirty-objects (barrier visitor)
-  (:documentation "Scan current objects covering every store recorded since clear.
-May conservatively scan additional objects or repeat scans, but never decode a
-stale start. Keep evidence until CLEAR-DIRTY-OBJECTS after successful repair."))
-(defgeneric clear-dirty-objects (barrier)
-  (:documentation "Discard evidence after all nursery references have been repaired.
-The caller holds protection and has retired the entire nursery population."))
 (defmethod barrier-covers-p ((barrier remembered-storage) (allocator allocator))
   (remembered-covers-p barrier allocator))
 (defmethod initialize-write-barrier ((barrier remembered-storage))

@@ -151,6 +151,7 @@ with zero dynamic allocation. Returns number of newly published objects."
   "Enforce Strong DLG and cross-actor isolation BEFORE committing the store or CAS,
 then chain into G1-SATB-PRE-BARRIER via CALL-NEXT-METHOD.
 Fast O(1) path for purely-private :LOCAL source regions (public-count = 0 skips start scan)."
+  (declare (ignorable old-value))
   (let ((rspace (g1-barrier-space barrier)))
     (multiple-value-bind (dst-addr dst-ptr) (reference-address model new-value)
       (when (and dst-ptr
@@ -747,11 +748,13 @@ long-lived private survivors into actor-local :LOCAL-OLD regions to eliminate co
                            (svref cset cset-count) r)
                      (incf cset-count)))))
              (when (plusp cset-count)
+               ;; Refine THIS actor's non-CSet dirty cards BEFORE any CSet evacuation installs
+               ;; forwarding tombstones, without touching shared or foreign-actor cards!
+               (g1-refine-actor-cards family actor-id)
                ;; Under Strong DLG, only ACTOR-ROOTS and non-CSet LOCAL-OLD RSets of THIS actor
                ;; can reach private objects in CSet!
                (map-root-references actor-roots visitor)
                (when (and (not do-major) (plusp oc))
-                 (g1-refine-cards family)
                  (dotimes (i cset-count)
                    (map-region-rset-local-objects rspace (region-at cset i) actor-id visitor)))
                ;; Drain evacuated/pinned private objects transitively until both

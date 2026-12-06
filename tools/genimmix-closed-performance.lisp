@@ -127,12 +127,19 @@
 (defun main ()
   (let* ((entries '(clamsara.performance-entry:make-case clamsara.performance-entry:run-major
                     clamsara.performance-entry:run-minor clamsara.performance-entry:verify-case))
-         (files (append (source-files (asdf:find-system :clamsara))
+         (files (append (list (asdf:system-relative-pathname :clamsara "memory/package.lisp")
+                              (asdf:system-relative-pathname :clamsara "memory/protocol.lisp"))
+                        (source-files (asdf:find-system :clamsara/strata-protocol))
+                        (source-files (asdf:find-system :clamsara/strata))
+                        (source-files (asdf:find-system :clamsara))
                         (source-files (asdf:find-system :clamsara/word-memory))
                         (list (asdf:system-relative-pathname :clamsara "test/stream-roots.lisp")
                               (asdf:system-relative-pathname :clamsara "tools/genimmix-performance-entry.lisp"))))
          (unit (snowgrave:close-source-unit (list :forms (read-forms files))
                 :unit-name :clamsara-performance :entries entries
+                :universe '(null)
+                :external-operations '(clamsara.memory-protocol:cas-u64-vector
+                                       clamsara.memory-protocol:memory-fence-primitive)
                 :external-domains
                 '((clamsara.performance-entry:make-case (fixnum fixnum boolean))
                   (clamsara.performance-entry:run-major (clamsara:genimmix clamsara.stream-roots-test:mapped-roots))

@@ -23,7 +23,11 @@
             (otherwise (push form forms))))))
     (nreverse forms)))
 
-(let* ((files (append (source-files (asdf:find-system :clamsara))
+(let* ((files (append (list (asdf:system-relative-pathname :clamsara "memory/package.lisp")
+                            (asdf:system-relative-pathname :clamsara "memory/protocol.lisp"))
+                      (source-files (asdf:find-system :clamsara/strata-protocol))
+                      (source-files (asdf:find-system :clamsara/strata))
+                      (source-files (asdf:find-system :clamsara))
                       (source-files (asdf:find-system :clamsara/word-memory))))
        (driver (read-forms (list (asdf:system-relative-pathname :clamsara "test/stream-roots.lisp")
                                  (asdf:system-relative-pathname :clamsara "test/closed-entry.lisp"))))
@@ -34,7 +38,11 @@
   (let* ((expected (funcall entry))
          (unit (snowgrave:close-source-unit
                 (list :forms forms) :unit-name :clamsara-current
-                :entries (list entry) :external-domains (list (list entry nil))))
+                :entries (list entry)
+                :universe '(null)
+                :external-operations '(clamsara.memory-protocol:cas-u64-vector
+                                       clamsara.memory-protocol:memory-fence-primitive)
+                :external-domains (list (list entry nil))))
          (closed (snowgrave:unit-function unit entry))
          (metadata (snowgrave:unit-metadata unit))
          (key (getf (first (getf metadata :entries)) :code-key)))

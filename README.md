@@ -1,24 +1,48 @@
-Clamsara is a composable garbage collection framework for Common Lisp.
+Clamsara is a composable, SICL-shaped garbage collection framework for Common Lisp.
 
-`master` hosts the v18 composable engine: direct Cheney copying and nonmoving
-mark/sweep, region-age nursery minors with full collection when promotion
-capacity requires it, sticky generations that retain survivors in place, and
-GenImmix composing a copying nursery with block/line mature allocation, exact
-promotion planning, and opportunistic mature evacuation — all authored as CLOS
-components designed for Snowgrave closed-unit specialization.
+`master` hosts the v20 architecture ([`docs/architecture.md`](docs/architecture.md)),
+organized around six independent, zero-allocation CLOS protocols designed for
+Snowgrave closed-unit specialization and Mezzano supervisor execution:
+
+1. **Memory & VM Capabilities (`clamsara/memory-protocol`, `clamsara/memory-sim`)**:
+   Raw 64-bit address spaces, hardware atomics, page protection, wiring, PTE
+   dirty/accessed bits, virtual-address aliasing/remapping, and TLB shootdowns.
+2. **Metadata Strata & Indexers (`clamsara/strata-protocol`, `clamsara/strata`)**:
+   Composable exact and relational bit/byte/word/card strata over shift,
+   hierarchical-tree, and segmented-table indexers, plus lock-free bit/byte
+   summaries and atomic word rows.
+3. **Reflective Lowering (`clamsara/lowering`)**:
+   Cold compile-time IR, specialization/fusion passes, and differential
+   validation for inline fast-path barriers and stratum operations (kept out of
+   runtime/supervisor cohorts).
+4. **Unified Barrier, Geometry, Forwarding & Conditional Transactions (`clamsara`)**:
+   Transactional pre/post-write and read/load-value barriers, forwarding storage
+   (in-object and off-heap), work-packet pools and lock-free termination
+   coordinators, reader epochs, scoped protection domains, and weak/ephemeron/
+   finalizer registries (`L`/`S` semantics).
+5. **Collector Families**:
+   - **Core & Generational (`clamsara`)**: Cheney copying, mark/sweep,
+     region-age nursery minors/majors, sticky generations, and GenImmix.
+   - **Region & Actor-Isolated (`clamsara/regions`, `clamsara/g1`, `clamsara/iso`)**:
+     G1 (split SATB + card-refinement barriers, concurrent marking via ABA-safe
+     work-packet pools, reclaimable/effort CSet selection, eager humongous
+     reclamation, evacuation failure recovery), Iso+G1 actor-local isolated
+     collections with public-visibility tracking, and DLG-r epoch-based
+     lock-free concurrent collector.
+   - **Reference-Counting & Hybrid (`clamsara/claimore`, `clamsara/lxr`)**:
+     Claimore v2 (3-level nursery/block/mature hierarchy, MGC peeling + OVC
+     compaction, VM recycling) and LXR (2-bit saturating coalescing reference
+     counting + Immix lines/blocks + SATB backup trace).
+   - **Concurrent Relocating (`clamsara/c4`)**:
+     C4 loaded-value barrier (LVB), incremental update (IU) concurrent mark,
+     off-heap forwarding tables, concurrent relocation, and epoch/TLB grace
+     periods.
 
 A collection that fails before its first irreversible change restores the
 collector's previous phase; the error is ordinary and the collector may be
 retried or released. A failure after that point leaves the collector `:failed`
 and the domain held; the host must discard the heap and call
 `abandon-protection`, not resume it.
-
-Required target capabilities still to be built on this engine include Claimore,
-Iso, G1, weak references / ephemerons, concurrent collection, and Mezzano
-supervisor integration. These are core requirements of Clamsara (not out of
-scope); any place the current engine or protocols cannot yet host them is a gap
-to be fixed. The two-percent memory-overhead requirement is also not yet met by
-every profile.
 
 Register this checkout with ASDF, then load or test normally:
 
@@ -27,46 +51,36 @@ Register this checkout with ASDF, then load or test normally:
 (asdf:test-system :clamsara)
 ```
 
-The separate `clamsara/word-memory` system supplies two hosted object formats.
-The engine does not depend on that example system.
+Modular collector and substrate suites can be tested independently (and all 9
+portable suites run cleanly on both SBCL and Clozure CL):
 
-The optional [`clamsara/maclina` client](docs/maclina.md) runs eight unchanged
-Gabriel programs with guest payloads in a Clamsara word arena, using GenImmix
-minor and major collection. Compiler, interpreter and root bookkeeping remain
-host infrastructure. It uses shared Common Lisp macros and public client
-protocols, requires the documented Maclina patch, and implements a limited
-runtime library with immediate integer arithmetic.
+```lisp
+(dolist (sys '(:clamsara/memory-sim :clamsara/strata :clamsara/lowering
+               :clamsara :clamsara/raw-word-model :clamsara/iso
+               :clamsara/claimore :clamsara/c4 :clamsara/lxr))
+  (asdf:test-system sys))
+```
 
-The optional `clamsara/threst-hosted` system runs collection under an actual
-Threst hosted-model stop and repairs its mutable root cells. It requires one
-exclusive event-driving caller across the whole invocation, including release
-qualifiers, and 16-bit model root values; it does not supply
-native safepoints or refill-driven allocation. Register Threst with ASDF, then
-run `(asdf:test-system :clamsara/threst-hosted)`.
+SBCL-hosted stress and client suites: `:clamsara/mt-stress`,
+`:clamsara/guest-memory`, `:clamsara/storage-audit`, `:clamsara/threst-hosted`,
+`:clamsara/threst-hosted-allocation`, and `:clamsara/maclina` (runs unchanged
+Gabriel benchmarks across GenImmix, G1, Iso+G1, and Claimore v2; see
+[`docs/maclina.md`](docs/maclina.md) and [`docs/hosted-allocation.md`](docs/hosted-allocation.md)).
 
-The optional `clamsara/threst-hosted-allocation` system adds serialized hosted
-refill with repaired input vectors and explicit publication into caller root
-cells. See [its contract and example](docs/hosted-allocation.md), then run
-`(asdf:test-system :clamsara/threst-hosted-allocation)`.
+### Snowgrave Closed-Unit & `BIND-ENTRY` Verification
 
-Pool, Immix, generation, and GenImmix marking work default to compact gray storage
-covering every possible start, so ordinary traces never overflow. An explicitly
-smaller provider falls back to inventory rescans. GenImmix promotion and packed
-marks enumerate set start bits rather than every dead allocation. The optional
-`clamsara/storage-audit` system (`tools/storage-audit.lisp`) measures retained
-data on SBCL; `tools/engine-storage.lisp` reports auxiliary storage and reserve
-separately.
-`tools/genimmix-bench.lisp` measures GenImmix storage and warmed hosted majors.
-A heap-backed pending stack is not machine-stack allocation.
-
-For the broader timing matrix, run `tools/genimmix-performance.lisp` after
-registering this checkout. With Snowgrave registered,
-`tools/genimmix-closed-performance.lisp` compares hosted CLOS with configured
-`bind-entry` execution and rejects fallback to intermediate selectors.
-Set `CLAMSARA_PERF_PROFILE=1` for statistical profiles of the configured entries,
-separate from their latency and allocation samples.
-`tools/shared-storage-performance.lisp` measures shared pending/remembered storage
-and pool collectors; `tools/shared-storage-closed-performance.lisp` checks the
-configured mark/sweep and sticky paths with selectors disabled.
-`tools/genimmix-promotion-performance.lisp` measures live nursery promotion into
-occupied mature space, including mixed-size objects and configured execution.
+With [Snowgrave](../Snowgrave) registered:
+- `tools/engine-close.lisp` closes the full engine cohort and writes a
+  standalone replay artifact (`/tmp/clamsara-current-replay.lisp`).
+- `tools/closed-collectors-bench.lisp` closes minimal Mezzano-style cohorts for
+  G1, Iso+G1, and Claimore v2 (MGC + OVC), binds pauses via `snowgrave:bind-entry`,
+  poisons all intermediate generic/slot selectors, and verifies 0 selectors
+  reached and 0 host bytes consed.
+- `tools/genimmix-closed-performance.lisp` and
+  `tools/shared-storage-closed-performance.lisp` benchmark configured GenImmix,
+  mark/sweep, and sticky paths against native CLOS with selectors disabled.
+- `tools/storage-audit.lisp`, `tools/engine-storage.lisp`,
+  `tools/genimmix-bench.lisp`, `tools/genimmix-performance.lisp`,
+  `tools/shared-storage-performance.lisp`, and
+  `tools/genimmix-promotion-performance.lisp` measure physical storage overhead
+  and hosted latency.

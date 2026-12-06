@@ -475,3 +475,360 @@ such as Claimore or C4 that maintain edge/RC/color metadata when healing."))
           (when (or shootdown-base shootdown-bytes)
             (shootdown-tlb space shootdown-base shootdown-bytes :scope :all))
           (return target))))))
+
+;;; ---------------------------------------------------------------------------
+;;; SATB / Pre-Write Mutator Barrier Buffer (raw 64-bit words, zero consing)
+;;; ---------------------------------------------------------------------------
+(defclass satb-buffer ()
+  ((words :type (simple-array (unsigned-byte 64) (*)) :initarg :words)
+   (count :type (and fixnum (integer 0 *)) :initform 0 :reader satb-buffer-count)
+   (flushing :type (and fixnum (integer 0 *)) :initform 0)))
+
+(defun make-satb-buffer (&optional (capacity 256))
+  (unless (and (typep capacity 'fixnum) (plusp capacity))
+    (error 'clamsara-error :message "SATB buffer capacity must be a positive fixnum"))
+  (make-instance 'satb-buffer
+                 :words (make-array capacity :element-type '(unsigned-byte 64)
+                                    :initial-element 0)))
+
+(defun satb-buffer-capacity (buffer)
+  (length (the (simple-array (unsigned-byte 64) (*)) (slot-value buffer 'words))))
+
+(defun satb-buffer-empty-p (buffer)
+  (let ((empty (and (zerop (slot-value buffer 'count))
+                    (zerop (slot-value buffer 'flushing)))))
+    (memory-fence-primitive :acquire)
+    empty))
+
+(defun satb-ensure-space (buffer &optional on-full)
+  "Guarantee at least one free slot in BUFFER before a mutator commits a CAS/store."
+  (let ((words (slot-value buffer 'words))
+        (count (slot-value buffer 'count)))
+    (declare (type (simple-array (unsigned-byte 64) (*)) words) (type fixnum count))
+    (when (= count (length words))
+      (unless on-full
+        (error 'clamsara-error :message "SATB buffer full with no flush callback"))
+      (funcall on-full buffer)
+      (when (= (slot-value buffer 'count) (length words))
+        (error 'clamsara-error :message "SATB flush callback did not drain buffer")))))
+
+(defun satb-record (buffer word &optional on-full)
+  "Record overwritten 64-bit WORD into BUFFER. When full, invokes ON-FULL
+(which must drain BUFFER) before storing."
+  (declare (type (unsigned-byte 64) word))
+  (satb-ensure-space buffer on-full)
+  (let ((words (slot-value buffer 'words))
+        (count (slot-value buffer 'count)))
+    (declare (type (simple-array (unsigned-byte 64) (*)) words) (type fixnum count))
+    (setf (aref words count) word
+          (slot-value buffer 'count) (1+ count))
+    (memory-fence-primitive :release)
+    word))
+
+(defun flush-satb-buffer (buffer visitor)
+  "Drain all recorded 64-bit words from BUFFER into VISITOR (a function of one u64 word).
+Keeps SATB-BUFFER-EMPTY-P false while flushing is in progress and preserves unvisited
+entries if VISITOR signals an error."
+  (let ((words (slot-value buffer 'words))
+        (count (slot-value buffer 'count))
+        (done 0))
+    (declare (type (simple-array (unsigned-byte 64) (*)) words) (type fixnum count done))
+    (incf (slot-value buffer 'flushing))
+    (unwind-protect
+         (progn
+           (dotimes (i count)
+             (funcall visitor (aref words i))
+             (incf done))
+           done)
+      (let ((current (slot-value buffer 'count)))
+        (declare (type fixnum current))
+        (when (plusp done)
+          (let ((remaining (- current done)))
+            (declare (type fixnum remaining))
+            (when (plusp remaining)
+              (replace words words :start1 0 :end1 remaining :start2 done :end2 current))
+            (setf (slot-value buffer 'count) (max 0 remaining)))))
+      (decf (slot-value buffer 'flushing)))))
+
+;;; ---------------------------------------------------------------------------
+;;; Raw (unsigned-byte 64) Lock-Free ABA-Safe Work-Packet Pool & Termination
+;;; ---------------------------------------------------------------------------
+(defconstant +treiber-empty+ #xffffffff)
+
+(defclass work-packet ()
+  ((index :type fixnum :initarg :index :initform -1 :reader work-packet-index)
+   (words :type (simple-array (unsigned-byte 64) (*)) :initarg :words :reader work-packet-words)
+   (count :type fixnum :initform 0 :accessor work-packet-count)))
+
+(defun make-work-packet (&optional (capacity 512) (index -1))
+  (unless (and (typep capacity 'fixnum) (plusp capacity))
+    (error 'clamsara-error :message "Work packet capacity must be positive"))
+  (make-instance 'work-packet
+                 :index index
+                 :words (make-array capacity :element-type '(unsigned-byte 64) :initial-element 0)))
+
+(defun work-packet-capacity (packet)
+  (length (work-packet-words packet)))
+
+(defun work-packet-push (packet word)
+  (declare (type work-packet packet) (type (unsigned-byte 64) word))
+  (let ((count (work-packet-count packet))
+        (words (work-packet-words packet)))
+    (declare (type fixnum count) (type (simple-array (unsigned-byte 64) (*)) words))
+    (if (< count (length words))
+        (progn (setf (aref words count) word
+                     (work-packet-count packet) (1+ count))
+               t)
+        nil)))
+
+(defun work-packet-pop (packet)
+  (declare (type work-packet packet))
+  (let ((count (work-packet-count packet)))
+    (declare (type fixnum count))
+    (if (plusp count)
+        (let ((idx (1- count)))
+          (declare (type fixnum idx))
+          (setf (work-packet-count packet) idx)
+          (values (aref (work-packet-words packet) idx) t))
+        (values 0 nil))))
+
+(defun %treiber-push (heads head-idx next-links pkt-idx)
+  "Lock-free ABA-safe 32-bit-version-tagged Treiber stack push."
+  (declare (type (simple-array (unsigned-byte 64) (5)) heads)
+           (type (simple-array (unsigned-byte 32) (*)) next-links)
+           (type fixnum head-idx pkt-idx))
+  (loop
+    (let* ((old (aref heads head-idx))
+           (old-idx (ldb (byte 32 0) old))
+           (next-ver (ldb (byte 32 0) (1+ (ldb (byte 32 32) old))))
+           (new (the (unsigned-byte 64) (logior (ash next-ver 32) pkt-idx))))
+      (setf (aref next-links pkt-idx) old-idx)
+      (memory-fence-primitive :release)
+      (when (= (cas-u64-vector heads head-idx old new) old)
+        (return pkt-idx)))))
+
+(defun %treiber-pop (heads head-idx next-links)
+  "Lock-free ABA-safe 32-bit-version-tagged Treiber stack pop."
+  (declare (type (simple-array (unsigned-byte 64) (5)) heads)
+           (type (simple-array (unsigned-byte 32) (*)) next-links)
+           (type fixnum head-idx))
+  (loop
+    (let* ((old (aref heads head-idx))
+           (old-idx (ldb (byte 32 0) old)))
+      (when (= old-idx +treiber-empty+)
+        (return nil))
+      (memory-fence-primitive :acquire)
+      (let* ((next-idx (aref next-links old-idx))
+             (next-ver (ldb (byte 32 0) (1+ (ldb (byte 32 32) old))))
+             (new (the (unsigned-byte 64) (logior (ash next-ver 32) next-idx))))
+        (when (= (cas-u64-vector heads head-idx old new) old)
+          (return old-idx))))))
+
+(defclass work-packet-pool (pending-storage)
+  ((packet-capacity :type (and fixnum (integer 1 *)) :initarg :packet-capacity)
+   (total-packets :type (and fixnum (integer 1 *)) :initarg :total-packets)
+   (packets :type simple-vector :initarg :packets)
+   (next-links :type (simple-array (unsigned-byte 32) (*)) :initarg :next-links)
+   (heads :type (simple-array (unsigned-byte 64) (5)) :initarg :heads)
+   (local-packet :type (or null work-packet) :initarg :local-packet)
+   (total-capacity :type (and fixnum (integer 1 *)) :initarg :total-capacity)))
+
+(defun work-packet-pool-full-count (pool)
+  (let ((n (aref (the (simple-array (unsigned-byte 64) (5)) (slot-value pool 'heads)) 2)))
+    (memory-fence-primitive :acquire)
+    n))
+
+(defun make-work-packet-pool (&key (packet-count 16) (packet-capacity 512))
+  (unless (and (typep packet-count 'fixnum) (plusp packet-count)
+               (typep packet-capacity 'fixnum) (plusp packet-capacity))
+    (error 'clamsara-error :message "Work packet pool requires positive packet count and capacity"))
+  (let ((packets (make-array packet-count :initial-element nil))
+        (next-links (make-array packet-count :element-type '(unsigned-byte 32)
+                                :initial-element +treiber-empty+))
+        (heads (make-array 5 :element-type '(unsigned-byte 64) :initial-element 0)))
+    (setf (aref heads 0) +treiber-empty+
+          (aref heads 1) +treiber-empty+
+          (aref heads 2) 0
+          (aref heads 3) 0
+          (aref heads 4) 0)
+    (dotimes (i packet-count)
+      (setf (svref packets i) (make-work-packet packet-capacity i)))
+    (dotimes (i (1- packet-count))
+      (%treiber-push heads 0 next-links i)
+      (%atomic-inc-u64 heads 3))
+    (make-instance 'work-packet-pool
+                   :packet-capacity packet-capacity
+                   :total-packets packet-count
+                   :packets packets
+                   :next-links next-links
+                   :heads heads
+                   :local-packet (svref packets (1- packet-count))
+                   :total-capacity (* packet-count packet-capacity))))
+
+(defun %work-packet-pool-index (pool packet)
+  (let ((idx (work-packet-index packet))
+        (packets (slot-value pool 'packets)))
+    (declare (type fixnum idx) (type simple-vector packets))
+    (unless (and (>= idx 0) (< idx (length packets)) (eq (svref packets idx) packet))
+      (error 'clamsara-error :message "Work packet does not belong to this WORK-PACKET-POOL"))
+    idx))
+
+(defun claim-empty-packet (pool)
+  "Lock-free ABA-safe claim of an empty WORK-PACKET from POOL."
+  (let* ((heads (slot-value pool 'heads))
+         (idx (%treiber-pop heads 0 (slot-value pool 'next-links))))
+    (when idx
+      (%atomic-dec-u64 heads 3)
+      (let ((pkt (the work-packet (svref (the simple-vector (slot-value pool 'packets)) idx))))
+        (setf (work-packet-count pkt) 0)
+        pkt))))
+
+(defun return-empty-packet (pool packet)
+  "Lock-free ABA-safe return of an empty WORK-PACKET to POOL."
+  (unless (typep packet 'work-packet)
+    (error 'clamsara-error :message "Expected a WORK-PACKET"))
+  (let ((idx (%work-packet-pool-index pool packet))
+        (heads (slot-value pool 'heads)))
+    (setf (work-packet-count packet) 0)
+    (%atomic-inc-u64 heads 3)
+    (%treiber-push heads 0 (slot-value pool 'next-links) idx))
+  (values))
+
+(defun publish-full-packet (pool packet)
+  "Lock-free ABA-safe publication of a non-empty WORK-PACKET to POOL."
+  (unless (and (typep packet 'work-packet) (plusp (work-packet-count packet)))
+    (error 'clamsara-error :message "Cannot publish an empty or non-packet entry"))
+  (let ((idx (%work-packet-pool-index pool packet))
+        (heads (slot-value pool 'heads)))
+    (%atomic-inc-u64 heads 4)
+    (%atomic-inc-u64 heads 2)
+    (%treiber-push heads 1 (slot-value pool 'next-links) idx))
+  (values))
+
+(defun steal-full-packet (pool)
+  "Lock-free ABA-safe steal of a full WORK-PACKET from POOL."
+  (let* ((heads (slot-value pool 'heads))
+         (idx (%treiber-pop heads 1 (slot-value pool 'next-links))))
+    (when idx
+      (%atomic-dec-u64 heads 2)
+      (the work-packet (svref (the simple-vector (slot-value pool 'packets)) idx)))))
+
+;;; PENDING-STORAGE protocol implementation for WORK-PACKET-POOL (raw u64 words only).
+(defmethod pending-capacity ((pool work-packet-pool))
+  (slot-value pool 'total-capacity))
+(defmethod pending-covers-p ((pool work-packet-pool) (allocator allocator))
+  (not (null (model-memory-space (allocator-model allocator)))))
+(defmethod reset-pending ((pool work-packet-pool))
+  (loop for pkt = (steal-full-packet pool) while pkt do (return-empty-packet pool pkt))
+  (let ((local (slot-value pool 'local-packet)))
+    (if local
+        (setf (work-packet-count local) 0)
+        (setf (slot-value pool 'local-packet) (claim-empty-packet pool))))
+  (values))
+(defmethod push-pending ((pool work-packet-pool) reference address)
+  (declare (ignore address) (type (unsigned-byte 64) reference))
+  (let ((local (or (slot-value pool 'local-packet)
+                   (let ((claimed (claim-empty-packet pool)))
+                     (when claimed
+                       (setf (slot-value pool 'local-packet) claimed))
+                     claimed))))
+    (unless (and local (work-packet-push (the work-packet local) reference))
+      (when local
+        (let ((lp (the work-packet local)))
+          (when (plusp (work-packet-count lp))
+            (publish-full-packet pool lp))))
+      (let ((fresh (claim-empty-packet pool)))
+        (unless fresh
+          (setf (slot-value pool 'local-packet) nil)
+          (error 'clamsara-error :message "Work packet pool capacity exhausted"))
+        (let ((fp (the work-packet fresh)))
+          (setf (slot-value pool 'local-packet) fp)
+          (work-packet-push fp reference))))))
+(defmethod pop-pending ((pool work-packet-pool))
+  (let ((local (slot-value pool 'local-packet)))
+    (when local
+      (multiple-value-bind (word ok) (work-packet-pop (the work-packet local))
+        (when ok (return-from pop-pending (values word t))))))
+  (loop
+    (let ((stolen (steal-full-packet pool)))
+      (unless stolen (return (values nil nil)))
+      (let ((sp (the work-packet stolen)))
+        (multiple-value-bind (word ok) (work-packet-pop sp)
+          (if ok
+              (let ((old (slot-value pool 'local-packet)))
+                (when old (return-empty-packet pool (the work-packet old)))
+                (setf (slot-value pool 'local-packet) sp)
+                (return (values word t)))
+              (return-empty-packet pool sp)))))))
+
+(defclass termination-coordinator ()
+  ((pool :type work-packet-pool :initarg :pool :reader termination-pool)
+   (active-word :type (simple-array (unsigned-byte 64) (1)) :initarg :active-word)
+   (satb-buffers :type simple-vector :initarg :satb-buffers)
+   (satb-count :type (and fixnum (integer 0 *)) :initform 0)))
+
+(defun termination-active-workers (coordinator)
+  (memory-fence-primitive :acquire)
+  (aref (the (simple-array (unsigned-byte 64) (1)) (slot-value coordinator 'active-word)) 0))
+
+(defun make-termination-coordinator (pool &key (max-satb-buffers 64))
+  (unless (and (typep max-satb-buffers 'fixnum) (plusp max-satb-buffers))
+    (error 'clamsara-error :message "Termination coordinator SATB capacity must be positive"))
+  (make-instance 'termination-coordinator
+                 :pool pool
+                 :active-word (make-array 1 :element-type '(unsigned-byte 64) :initial-element 0)
+                 :satb-buffers (make-array max-satb-buffers :initial-element nil)))
+
+(defun termination-satb-buffers (coordinator)
+  (let ((bufs (slot-value coordinator 'satb-buffers))
+        (n (slot-value coordinator 'satb-count))
+        (result nil))
+    (dotimes (i n (nreverse result))
+      (push (svref bufs i) result))))
+
+(defun register-satb-buffer (coordinator buffer)
+  (let ((bufs (slot-value coordinator 'satb-buffers))
+        (n (slot-value coordinator 'satb-count)))
+    (declare (type simple-vector bufs) (type fixnum n))
+    (dotimes (i n)
+      (when (eq (svref bufs i) buffer) (return-from register-satb-buffer buffer)))
+    (when (= n (length bufs))
+      (error 'clamsara-error :message "Termination coordinator SATB registry full"))
+    (setf (svref bufs n) buffer
+          (slot-value coordinator 'satb-count) (1+ n)))
+  buffer)
+
+(defun worker-enter (coordinator)
+  "Lock-free atomic worker enter via hardware CAS (bumps activity-epoch for race-free termination)."
+  (%atomic-inc-u64 (slot-value (termination-pool coordinator) 'heads) 4)
+  (%atomic-inc-u64 (slot-value coordinator 'active-word) 0))
+
+(defun worker-leave (coordinator)
+  "Lock-free atomic worker leave via hardware CAS."
+  (let ((next (%atomic-dec-u64 (slot-value coordinator 'active-word) 0)))
+    (unless next
+      (error 'clamsara-error :message "Active worker count underflow"))
+    next))
+
+(defun work-terminated-p (coordinator)
+  "Producer-aware lock-free linearizable termination: validates activity-epoch unchanged across
+checking active-workers==0, full-count==0, empty full-stack, empty local-packet, and empty SATBs."
+  (let* ((pool (termination-pool coordinator))
+         (heads (slot-value pool 'heads))
+         (v1 (aref (the (simple-array (unsigned-byte 64) (5)) heads) 4)))
+    (declare (type (simple-array (unsigned-byte 64) (5)) heads))
+    (memory-fence-primitive :seq-cst)
+    (and (zerop (termination-active-workers coordinator))
+         (zerop (work-packet-pool-full-count pool))
+         (= +treiber-empty+ (ldb (byte 32 0) (aref heads 1)))
+         (let ((local (slot-value pool 'local-packet)))
+           (or (null local) (zerop (work-packet-count local))))
+         (let ((bufs (slot-value coordinator 'satb-buffers))
+               (n (slot-value coordinator 'satb-count)))
+           (declare (type simple-vector bufs) (type fixnum n))
+           (dotimes (i n t)
+             (unless (satb-buffer-empty-p (svref bufs i))
+               (return nil))))
+         (progn
+           (memory-fence-primitive :seq-cst)
+           (= v1 (aref heads 4))))))

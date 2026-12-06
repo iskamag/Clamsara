@@ -38,11 +38,19 @@
   '("memory/package.lisp"
     "memory/protocol.lisp"
     "memory/flat-memory.lisp"
+    "strata/protocol-package.lisp"
+    "strata/protocol.lisp"
+    "strata/package.lisp"
+    "strata/indexers.lisp"
+    "strata/backings.lisp"
+    "strata/summaries.lisp"
     "engine/package.lisp"
     "engine/admission.lisp"
     "engine/requests.lisp"
     "engine/protocol.lisp"
     "engine/barrier-protocol.lisp"
+    "engine/pending.lisp"
+    "engine/forwarding.lisp"
     "engine/concurrency-core.lisp"
     "engine/conditionals.lisp"
     "examples/raw-word-model.lisp"))
@@ -52,15 +60,17 @@
     (clamsara:precise-collector clamsara::model)
     (clamsara:allocator clamsara::model clamsara::requests)
     (clamsara:object-model clamsara::domain)
-    (clamsara:remembering-model clamsara::cards)
+    (clamsara:remembering-model clamsara::cards clamsara::read-barrier)
     (clamsara:write-barrier clamsara::allocator)
     (clamsara.raw-word-model:raw-word-model clamsara.raw-word-model::space)))
 
 (defparameter *g1-roles*
   (append *core-roles*
-          '((clamsara.g1:g1-barrier clamsara.g1::space clamsara.g1::owner-collector)
+          '((clamsara.g1:g1-barrier clamsara.g1::space clamsara.g1::dirty-cards
+                                    clamsara.g1::owner-collector)
             (clamsara.g1:g1-collector clamsara.g1::space clamsara.g1::barrier
-                                      clamsara.g1::rset-builder clamsara.g1::mark-visitor)
+                                      clamsara.g1::rset-builder clamsara.g1::mark-visitor
+                                      clamsara.g1::mark-pool clamsara.g1::mark-termination)
             (clamsara.g1::g1-rset-builder clamsara.g1::rspace clamsara.g1::model)
             (clamsara.g1::g1-mark-visitor clamsara.g1::family))))
 
@@ -142,6 +152,7 @@ BIND-ENTRY closures execute with 0 dynamic dispatch and 0 selector calls."
                   (list :forms forms)
                   :unit-name unit-name
                   :entries entries
+                  :universe '(null)
                   :external-operations *external-ops*
                   :external-domains external-domains))))
     (format t "~&Closed ~A (~D classes, ~D forms) in ~,2Fs.~%"

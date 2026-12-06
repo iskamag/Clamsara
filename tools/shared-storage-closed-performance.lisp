@@ -6,10 +6,17 @@
 (load (asdf:system-relative-pathname :clamsara "tools/shared-storage-performance-entry.lisp"))
 (in-package :clamsara.closed-performance)
 (let* ((entries '(clamsara.shared-entry::make-case clamsara.shared-entry::run-case clamsara.shared-entry::verify-case))
-       (files (append (source-files (asdf:find-system :clamsara))
+       (files (append (list (asdf:system-relative-pathname :clamsara "memory/package.lisp")
+                            (asdf:system-relative-pathname :clamsara "memory/protocol.lisp"))
+                      (source-files (asdf:find-system :clamsara/strata-protocol))
+                      (source-files (asdf:find-system :clamsara/strata))
+                      (source-files (asdf:find-system :clamsara))
                       (source-files (asdf:find-system :clamsara/word-memory)) (list (asdf:system-relative-pathname :clamsara "tools/shared-storage-performance-entry.lisp"))))
        (unit (snowgrave:close-source-unit (list :forms (read-forms files))
                :unit-name :shared-storage :entries entries
+               :universe '(null)
+               :external-operations '(clamsara.memory-protocol:cas-u64-vector
+                                      clamsara.memory-protocol:memory-fence-primitive)
                :external-domains '((clamsara.shared-entry::make-case (boolean))
                                    (clamsara.shared-entry::run-case (clamsara:mark-sweep clamsara:vector-roots boolean))
                                    (clamsara.shared-entry::verify-case (clamsara:mark-sweep clamsara:vector-roots)))))

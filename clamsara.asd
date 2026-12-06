@@ -76,7 +76,7 @@
   :version "20.0.0"
   :license "MIT"
   :depends-on (#:closer-mop #:clamsara/memory-protocol #:clamsara/strata-protocol
-               #:clamsara/strata #:clamsara/lowering)
+               #:clamsara/strata)
   :serial t
   :components ((:file "engine/package")
                (:file "engine/admission")

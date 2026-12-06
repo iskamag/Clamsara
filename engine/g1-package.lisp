@@ -6,7 +6,7 @@
    #:g1-barrier #:make-g1-barrier #:g1-barrier-space #:g1-barrier-marking-active-p
    #:g1-barrier-owner #:g1-barrier-satb-count
    #:g1-barrier-dirty-cards #:g1-barrier-dirty-queue-count #:g1-barrier-cards-refined
-   #:g1-refine-cards #:g1-collector #:make-g1-collector
+   #:g1-refine-cards #:g1-refine-actor-cards #:g1-collector #:make-g1-collector
    #:g1-space #:g1-barrier-of #:g1-conditionals #:g1-marking-state #:g1-mixed-pending-p
    #:g1-mark-pool #:g1-mark-termination #:g1-mark-terminated-p
    #:g1-concurrent-mark-worker-step

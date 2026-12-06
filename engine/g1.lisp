@@ -191,7 +191,8 @@
              (src-role (region-role src-region)))
         (setf (g1-barrier-dirty-queue-count barrier) c
               (stratum-ref cards card-idx) 0)
-        (unless (member src-role '(:free :eden :survivor :humongous-cont))
+        (unless (or (region-in-cset-p src-region)
+                    (member src-role '(:free :eden :survivor :humongous-cont)))
           (map-region-card-objects rspace src-region card-start (+ card-start csize) b))
         (incf refined)
         (incf (g1-barrier-cards-refined barrier))))
@@ -200,6 +201,42 @@
 (defun g1-refine-cards (family &key (budget most-positive-fixnum))
   "Concurrently refine dirty cards from FAMILY's card buffer into target 2-tier RSets."
   (g1-refine-barrier-cards (g1-barrier-of family) (slot-value family 'rset-builder) budget))
+
+(defun g1-refine-actor-cards (family actor-id)
+  "Refine dirty cards belonging strictly to ACTOR-ID's non-CSet :LOCAL regions (and discard
+stale dirty cards in ACTOR-ID's CSet regions) while leaving shared and foreign-actor cards
+untouched in the refinement queue. Zero allocation."
+  (let* ((barrier (g1-barrier-of family))
+         (rspace (g1-barrier-space barrier))
+         (cards (g1-barrier-dirty-cards barrier))
+         (q (slot-value barrier 'dirty-queue))
+         (c (g1-barrier-dirty-queue-count barrier))
+         (b (slot-value family 'rset-builder))
+         (base (allocator-base rspace))
+         (cshift (region-space-card-shift rspace))
+         (csize (region-space-card-size rspace))
+         (write-idx 0)
+         (refined 0))
+    (declare (type (simple-array (unsigned-byte 32) (*)) q)
+             (type fixnum c write-idx refined cshift csize))
+    (dotimes (i c)
+      (let* ((card-idx (aref q i))
+             (card-start (+ base (ash card-idx cshift)))
+             (src-region (region-of rspace card-start))
+             (src-role (region-role src-region)))
+        (if (and (eq src-role :local) (eql (region-owner-actor src-region) actor-id))
+            (progn
+              (setf (stratum-ref cards card-idx) 0)
+              (unless (region-in-cset-p src-region)
+                (map-region-card-objects rspace src-region card-start (+ card-start csize) b)
+                (incf refined)
+                (incf (g1-barrier-cards-refined barrier))))
+            (progn
+              (unless (= write-idx i)
+                (setf (aref q write-idx) card-idx))
+              (incf write-idx)))))
+    (setf (g1-barrier-dirty-queue-count barrier) write-idx)
+    refined))
 
 (defmethod record-reference-post-store ((barrier g1-card-refinement-barrier) (model object-model)
                                         location old-value new-value)
@@ -386,7 +423,6 @@
 
 (defmethod mutator-route-allocator ((family g1-collector))
   (g1-space family))
-(defmethod distinct-major-collection-p ((family g1-collector)) t)
 
 (defmethod collector-contains-start-p ((family g1-collector) address)
   (region-start-p (g1-space family) address))

@@ -31,6 +31,15 @@
   ((allocator :type (or null allocator) :initform nil :initarg :allocator :reader barrier-allocator)
    (collector :type (or null collector) :initform nil :accessor barrier-collector)))
 
+(defclass dirty-object-barrier (write-barrier) ())
+(defgeneric map-dirty-objects (barrier visitor)
+  (:documentation "Scan current objects covering every store recorded since clear.
+May conservatively scan additional objects or repeat scans, but never decode a
+stale start. Keep evidence until CLEAR-DIRTY-OBJECTS after successful repair."))
+(defgeneric clear-dirty-objects (barrier)
+  (:documentation "Discard evidence after all nursery references have been repaired.
+The caller holds protection and has retired the entire nursery population."))
+
 (defclass remembering-model (object-model)
   ((cards :type (or null write-barrier) :initform nil :reader model-write-barrier)
    (read-barrier :type (or null read-barrier) :initform nil :reader model-read-barrier)))

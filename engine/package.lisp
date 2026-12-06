@@ -66,48 +66,7 @@
    #:barrier-covers-model-p #:barrier-needs-old-value-p
    #:record-reference-pre-store #:record-reference-post-store #:record-reference-store
    #:initialize-write-barrier #:bind-write-barrier
-   #:load-barrier #:load-barrier-allocator #:model-load-barrier
-   #:barrier-load #:load-barrier-covers-model-p #:bind-load-barrier
-   #:composed-write-barrier #:barrier-components #:make-barrier-bundle #:bind-barrier-bundle
    #:dirty-object-barrier #:map-dirty-objects #:clear-dirty-objects
-   ;; Declared side metadata and collector-family composition.
-   #:stratum #:make-stratum #:stratum-granularity #:stratum-cell-type
-   #:stratum-default #:stratum-backing-kind #:stratum-index-kind
-   #:stratum-shared-p #:stratum-phase #:stratum-atomicity #:stratum-cell-index
-   #:stratum-base #:stratum-extent #:stratum-cell-count #:stratum-ref
-   #:stratum-cas #:stratum-get #:stratum-bit-p #:stratum-set-bit
-   #:stratum-clear-bit #:stratum-clear #:stratum-fold #:stratum-map-set-cells
-   #:stratum-charge #:stratum-project #:seal-stratum #:begin-stratum-use
-   #:retire-stratum #:fail-stratum
-   #:matrix-stratum #:make-matrix-stratum #:matrix-rows
-   #:matrix-columns #:matrix-set-edge #:matrix-edge-p #:matrix-clear-row
-   #:matrix-closure
-    #:host-capabilities #:make-host-capabilities
-    #:family-plan #:family-class #:family-class-singleton
-    #:structure-axis #:metadata-axis #:reclamation-axis #:moving-axis
-    #:barrier-axis #:scope-axis #:concurrency-axis
-    #:structure-contiguous #:structure-free-list #:structure-mark-region
-    #:structure-sliding #:structure-superblock #:structure-regions
-    #:metadata-side #:metadata-in-header #:metadata-in-pointer
-    #:metadata-off-heap-table
-    #:reclamation-trace #:reclamation-rc #:reclamation-search
-    #:moving-none #:moving-stw-copy #:moving-stw-evacuate #:moving-sliding
-    #:moving-concurrent-relocate
-    #:barriers-card #:barriers-satb-pre #:barriers-incremental-update
-    #:barriers-publication #:barriers-field-log #:barriers-lvb
-    #:scope-global #:scope-private
-    #:concurrency-stop-the-world #:concurrency-concurrent-mark
-    #:concurrency-concurrent-relocate
-    #:family-requirements #:family-constraint-p #:family-declaration-valid-p
-    #:defaxis-choice #:deffamily #:defbuilder #:build-family
-    #:find-family-declaration
-    #:admit-family
-    #:family-components #:make-family-components #:construct-family
-    #:component-table #:components-options #:component
-    #:optional-component #:component-option #:install-declared-write-barrier
-   #:cheney-family #:mark-sweep-family #:copying-generation-family
-   #:sticky-mark-sweep-family #:genimmix-family #:c4-family
-   #:g1-family #:iso-g1-family #:claimore-family
    ;; Block/line storage and direct-promotion GenImmix.
    #:immix-allocator #:make-immix-allocator #:immix-grain #:immix-line-size #:immix-block-size
    #:moving-marks-cover-p #:immix-current-start-p #:immix-promotion-fits-p #:reclaim-unmarked

@@ -436,13 +436,7 @@
             (mature (make-immix-allocator memory nursery-bytes end :block-size 32768 :line-size 128))
             (barrier (make-immix-line-barrier mature))
             (family (progn (bind-write-barrier memory barrier)
-                           (change-class
-                            (construct-family
-                             'genimmix-family
-                             (make-family-components
-                              :nursery nursery :mature mature :barrier barrier
-                              :host (make-host-capabilities :write-barrier t)))
-                            'guest-family)))
+                           (change-class (make-genimmix nursery mature barrier) 'guest-family)))
             (client (adapter:make-client family memory :class client-class
                                          :stack-size stack-size)))
        (install-arrays-and-symbols client)
@@ -454,12 +448,7 @@
             (rspace (make-region-space memory 0 end :region-size region-size :grain 16 :card-size 256))
             (barrier (make-g1-barrier rspace))
             (family (progn (bind-write-barrier memory barrier)
-                           (construct-family
-                            'g1-family
-                            (make-family-components
-                             :space rspace :barrier barrier
-                             :max-eden-regions 2 :tenuring-threshold 2
-                             :host (make-host-capabilities :write-barrier t)))))
+                           (make-g1-collector rspace barrier :max-eden-regions 2 :tenuring-threshold 2)))
             (client (adapter:make-client family memory :class client-class
                                          :stack-size stack-size)))
        (install-arrays-and-symbols client)
@@ -471,13 +460,7 @@
             (rspace (make-region-space memory 0 end :region-size region-size :grain 16 :card-size 256))
             (barrier (make-iso-g1-barrier rspace))
             (family (progn (bind-write-barrier memory barrier)
-                           (construct-family
-                            'iso-g1-family
-                            (make-family-components
-                             :space rspace :barrier barrier
-                             :max-eden-regions 2 :tenuring-threshold 2
-                             :host (make-host-capabilities
-                                    :write-barrier t :atomic-side-metadata t :scoped-stop t)))))
+                           (make-iso-g1-collector rspace barrier :max-eden-regions 2 :tenuring-threshold 2)))
             (actor (iso-register-actor family (make-iso-actor :main :max-local-regions 2)))
             (client (adapter:make-client family memory :class client-class
                                          :stack-size stack-size
@@ -491,12 +474,7 @@
             (cspace (make-claimore-space memory 0 end :block-size region-size :grain 16 :blocks-per-mb 8))
             (barrier (make-claimore-barrier cspace))
             (family (progn (bind-write-barrier memory barrier)
-                           (construct-family
-                            'claimore-family
-                            (make-family-components
-                             :space cspace :barrier barrier
-                             :host (make-host-capabilities
-                                    :write-barrier t :atomic-side-metadata t :scoped-stop t)))))
+                           (make-claimore-collector cspace barrier)))
             (nursery (claimore-register-nursery family (make-claimore-nursery :main :max-nursery-blocks 4)))
             (client (adapter:make-client family memory :class client-class
                                          :stack-size stack-size
@@ -522,13 +500,7 @@
          (rspace (make-region-space memory 0 end :region-size region-size :grain 16 :card-size 256))
          (barrier (make-iso-g1-barrier rspace))
          (family (progn (bind-write-barrier memory barrier)
-                       (construct-family
-                        'iso-g1-family
-                        (make-family-components
-                         :space rspace :barrier barrier
-                         :max-eden-regions 2 :tenuring-threshold 2
-                         :host (make-host-capabilities
-                                :write-barrier t :atomic-side-metadata t :scoped-stop t)))))
+                        (make-iso-g1-collector rspace barrier :max-eden-regions 2 :tenuring-threshold 2)))
          (clients nil))
     (setf (memory-shared-tables memory) tables)
     (dolist (id actor-ids)

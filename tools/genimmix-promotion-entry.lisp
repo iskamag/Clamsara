@@ -17,12 +17,7 @@
     (dotimes (i (/ resident-bytes 32768))
       (setf (aref input 1) (- (1+ i))
             (aref input 0) (allocate-node mature input block-payload)))
-    (values (construct-family
-             'genimmix-family
-             (make-family-components
-              :nursery nursery :mature mature :barrier barrier
-              :defragment nil
-              :host (make-host-capabilities :write-barrier t)))
+    (values (make-genimmix nursery mature barrier :defragment nil)
             (make-vector-roots domain (vector (aref input 0) nil nil))
             input (make-array 12 :initial-element -73))))
 

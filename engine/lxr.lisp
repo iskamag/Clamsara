@@ -83,9 +83,15 @@
 
 (defmethod barrier-tier ((b lxr-coalescing-barrier)) :inline)
 (defmethod barrier-fast-spec ((b lxr-coalescing-barrier))
-  (list :kind :lxr-object-coalescing
-        :space (lxr-barrier-space b)
-        :logged-stratum (stratum-backing-descriptor (lxr-barrier-logged-bits b))))
+  (let* ((immix (lxr-barrier-space b))
+         (idx-desc (indexer-descriptor (allocator-indexer immix)))
+         (backing-desc (stratum-backing-descriptor (lxr-barrier-logged-bits b))))
+    (list :kind :lxr-object-coalescing
+          :space immix
+          :needs-old-value-p (barrier-needs-old-value-p b)
+          :needs-source-object-p (barrier-needs-source-object-p b)
+          :logged-stratum backing-desc
+          :logged-spatial-desc (list :kind :spatial :indexer idx-desc :backing backing-desc))))
 (defmethod barrier-covers-p ((b lxr-coalescing-barrier) (a immix-allocator))
   (eq (lxr-barrier-space b) a))
 (defmethod barrier-covers-model-p ((b lxr-coalescing-barrier) (m object-model))

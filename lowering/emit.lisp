@@ -374,6 +374,53 @@ to their runtime objects (arrays, memory spaces, hooks)."
           (apply factory vals))
         (compile nil form))))
 
+(defun lower-barrier-fast-spec (spec &key (passes (default-lowering-passes)))
+  "Compile a declarative collector BARRIER-FAST-SPEC plist into an effect-annotated IR graph
+and run PASSES (Stratum evaporation, GVN/CSE fusion, dead-op & unused old-load elision).
+Returns (VALUES optimized-graph pass-log)."
+  (let ((kind (getf spec :kind)))
+    (ecase kind
+      ((:g1-satb-pre-plus-card-refinement :iso-strong-dlg-g1)
+       (let* ((g (make-ir-graph kind '(model loc src-addr dst-addr)))
+              (p-model (ir-param g 'model))
+              (p-loc (ir-param g 'loc))
+              (p-src (ir-param g 'src-addr))
+              (p-dst (ir-param g 'dst-addr))
+              (satb-p (not (null (getf spec :satb-active-p))))
+              (old-id (ir-old-load g p-model p-loc))
+              (c-satb (ir-const g satb-p))
+              (reg-desc (getf spec :region-indexer-desc))
+              (card-desc (getf spec :card-indexer-desc))
+              (same-reg (ir-same-granule-p g reg-desc p-src p-dst))
+              (cross-reg (ir-op g :not (list same-reg)))
+              (card-idx (ir-indexer-index g card-desc p-src)))
+         ;; Speculative old-load is consumed ONLY under SATB-P; when SATB is inactive,
+         ;; DEAD-OP-ELISION-PASS evaporates BOTH the guard AND the :OLD-LOAD!
+         (ir-guard-effect g c-satb :satb-enqueue (list old-id))
+         ;; Cross-region filter -> card dirty hook (GVN merges shared (- src base) with card-idx!)
+         (ir-guard-effect g cross-reg :card-dirty (list card-idx))
+         (run-lowering-pipeline g passes)))
+      (:lxr-object-coalescing
+       (let* ((g (make-ir-graph kind '(model loc obj-start)))
+              (p-model (ir-param g 'model))
+              (p-loc (ir-param g 'loc))
+              (p-obj (ir-param g 'obj-start))
+              (old-id (ir-old-load g p-model p-loc))
+              (c-one (ir-const g 1))
+              (logged-spatial (getf spec :logged-spatial-desc))
+              (prev (ir-stratum-atomic-or g logged-spatial p-obj c-one))
+              (first-p (ir-op g :zerop (list prev))))
+         (declare (ignore old-id))
+         ;; LXR does not consume old-value -> :OLD-LOAD elided automatically!
+         (ir-guard-effect g first-p :lxr-snapshot (list p-obj))
+         (run-lowering-pipeline g passes)))
+      ((:card-write :va-card-write)
+       (let* ((g (make-ir-graph kind '(src-addr)))
+              (p-src (ir-param g 'src-addr))
+              (c-one (ir-const g 1)))
+         (ir-stratum-set g (getf spec :card-spatial-desc) p-src c-one)
+         (run-lowering-pipeline g passes))))))
+
 (defun verify-lowering-equivalence (level1-fn level0-fn test-cases
                                     &key snapshot-fn reset-fn (equal-fn #'equal))
   "Differential validator: runs LEVEL1-FN and LEVEL0-FN over identical TEST-CASES

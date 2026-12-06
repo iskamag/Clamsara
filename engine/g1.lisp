@@ -70,11 +70,25 @@
 
 (defmethod barrier-tier ((barrier g1-barrier)) :inline)
 (defmethod barrier-fast-spec ((barrier g1-barrier))
-  (let ((rspace (g1-barrier-space barrier)))
+  (let* ((rspace (g1-barrier-space barrier))
+         (base (allocator-base rspace))
+         (limit (allocator-limit rspace))
+         (rsize (region-space-size rspace))
+         (csize (region-space-card-size rspace)))
     (list :kind :g1-satb-pre-plus-card-refinement
           :space rspace
           :region-invert-mask (region-space-invert-mask rspace)
           :card-shift (region-space-card-shift rspace)
+          :region-indexer-desc (list :kind :shift :base base :limit limit
+                                     :granule-size rsize
+                                     :shift (region-space-shift rspace)
+                                     :invert-mask (region-space-invert-mask rspace))
+          :card-indexer-desc (list :kind :shift :base base :limit limit
+                                   :granule-size csize
+                                   :shift (region-space-card-shift rspace)
+                                   :invert-mask (lognot (1- csize)))
+          :satb-active-p (g1-barrier-marking-active-p barrier)
+          :needs-old-value-p (barrier-needs-old-value-p barrier)
           :card-stratum (stratum-backing-descriptor (g1-barrier-dirty-cards barrier)))))
 (defmethod barrier-covers-p ((barrier g1-satb-pre-barrier) (allocator region-space))
   (eq (g1-barrier-space barrier) allocator))
@@ -195,15 +209,28 @@ atomic CAS win); enqueueing it on commit guarantees failed CAS never logs or clo
                 (return))
               (progn
                 (%g1-unlock lock)
-                (let ((owner (g1-barrier-owner barrier)))
+                (let* ((owner (g1-barrier-owner barrier))
+                       (rspace (g1-barrier-space barrier))
+                       (card-addr (+ (allocator-base rspace)
+                                     (ash card-index (region-space-card-shift rspace))))
+                       (src-reg (region-of rspace card-addr)))
                   (if owner
-                      (g1-refine-cards owner)
+                      ;; If overflowing inside an actor's :LOCAL region, refine only that actor's
+                      ;; cards first so concurrent actors under scoped stops are never touched!
+                      (let ((did (if (eq (region-role src-reg) :local)
+                                     (g1-refine-actor-cards owner (region-owner-actor src-reg))
+                                     0)))
+                        (when (zerop did)
+                          (g1-refine-cards owner)))
                       (g1-refine-barrier-cards barrier nil))))))))))
 
 (defun g1-refine-barrier-cards (barrier builder &optional (budget most-positive-fixnum))
-  "Thread-safe drain of up to BUDGET dirty cards from BARRIER's refinement queue into target region RSets."
+  "Thread-safe drain of up to BUDGET dirty cards from BARRIER's refinement queue into target region RSets.
+Never scans a :LOCAL region whose owning actor currently holds a scoped stop!"
   (declare (type fixnum budget))
   (let* ((rspace (g1-barrier-space barrier))
+         (domain (allocator-domain rspace))
+         (scoped-p (typep domain 'scoped-protection-domain))
          (cards (g1-barrier-dirty-cards barrier))
          (q (slot-value barrier 'dirty-queue))
          (lock (slot-value barrier 'queue-lock))
@@ -219,11 +246,21 @@ atomic CAS win); enqueueing it on commit guarantees failed CAS never logs or clo
         (%g1-lock lock)
         (let ((c (g1-barrier-dirty-queue-count barrier)))
           (declare (type fixnum c))
-          (when (plusp c)
-            (let ((next-c (1- c)))
-              (setf card-idx (aref q next-c)
-                    (g1-barrier-dirty-queue-count barrier) next-c
-                    have t))))
+          ;; Pop the top card that does NOT belong to a currently stopped actor's :LOCAL region.
+          (loop for pos of-type fixnum from (1- c) downto 0 do
+            (let* ((cand (aref q pos))
+                   (cstart (+ base (ash cand cshift)))
+                   (sreg (region-of rspace cstart)))
+              (unless (and scoped-p
+                           (eq (region-role sreg) :local)
+                           (entity-stopped-p domain (region-owner-actor sreg)))
+                (let ((last (1- c)))
+                  (unless (= pos last)
+                    (setf (aref q pos) (aref q last)))
+                  (setf (g1-barrier-dirty-queue-count barrier) last
+                        card-idx cand
+                        have t)
+                  (return))))))
         (%g1-unlock lock)
         (unless have (return refined))
         (let* ((card-start (+ base (ash card-idx cshift)))

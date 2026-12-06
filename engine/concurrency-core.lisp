@@ -587,22 +587,22 @@ such as Claimore or C4 that maintain edge/RC/color metadata when healing."))
 
 (defun satb-record (buffer word &optional on-full)
   "Atomically record overwritten 64-bit WORD into BUFFER. When full, invokes ON-FULL
-(which must drain BUFFER) before storing."
+(which must drain BUFFER or await space) before storing."
   (declare (type (unsigned-byte 64) word))
   (let* ((words (slot-value buffer 'words))
          (st (slot-value buffer 'state))
-         (cap (length words))
-         (flushed nil))
+         (cap (length words)))
     (declare (type (simple-array (unsigned-byte 64) (*)) words)
              (type (simple-array (unsigned-byte 64) (6)) st)
              (type fixnum cap))
     (loop
       (%u64-spin-lock st 0)
-      (let ((count (aref st 1)))
+      (let ((count (aref st 1))
+            (seq-before (aref st 3)))
         (if (< count cap)
             (let* ((tail (aref st 5))
                    (next-tail (if (= (1+ tail) cap) 0 (1+ tail))))
-              (setf (aref st 3) (ldb (byte 64 0) (1+ (aref st 3)))
+              (setf (aref st 3) (ldb (byte 64 0) (1+ seq-before))
                     (aref words tail) word
                     (aref st 5) next-tail
                     (aref st 1) (1+ count))
@@ -611,12 +611,13 @@ such as Claimore or C4 that maintain edge/RC/color metadata when healing."))
               (return word))
             (progn
               (%u64-spin-unlock st 0)
-              (when flushed
-                (error 'clamsara-error :message "SATB flush callback did not drain buffer"))
               (unless on-full
                 (error 'clamsara-error :message "SATB buffer full with no flush callback"))
               (funcall on-full buffer)
-              (setf flushed t)))))))
+              (memory-fence-primitive :acquire)
+              (when (and (>= (aref st 1) cap)
+                         (= (aref st 3) seq-before))
+                (error 'clamsara-error :message "SATB flush callback did not drain buffer"))))))))
 
 (defun flush-satb-buffer (buffer visitor)
   "Drain all recorded 64-bit words from BUFFER into VISITOR (a function of one u64 word).

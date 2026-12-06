@@ -167,6 +167,30 @@
       (%iso-unlock lock)))
   (values))
 
+(defmethod participant-retire-dead ((table dlg-r-published-roots) live-p-fn)
+  "Remove any published-root directory entries whose referent word is no longer live."
+  (let ((lock (slot-value table 'table-lock)))
+    (%iso-lock lock)
+    (unwind-protect
+         (let ((locs (slot-value table 'locations))
+               (refs (slot-value table 'referents))
+               (owners (slot-value table 'owners))
+               (active (slot-value table 'active))
+               (cap (slot-value table 'capacity))
+               (removed 0))
+           (dotimes (i cap)
+             (when (and (= 1 (sbit active i))
+                        (not (funcall live-p-fn (aref refs i))))
+               (setf (sbit active i) 0
+                     (aref locs i) 0
+                     (aref refs i) 0
+                     (svref owners i) nil)
+               (incf removed)))
+           (when (plusp removed)
+             (decf (slot-value table 'count) removed)))
+      (%iso-unlock lock)))
+  (values))
+
 ;;; ---------------------------------------------------------------------------
 ;;; DLG-r Transactional Write Barrier (Stand-In Transform + Epoch Handshake)
 ;;; ---------------------------------------------------------------------------

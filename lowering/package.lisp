@@ -16,6 +16,7 @@
    #:lowering-pass #:run-lowering-pass
    #:stratum-evaporation-pass #:gvn-cse-pass #:dead-op-elision-pass
    #:default-lowering-passes #:run-lowering-pipeline
-   ;; Lisp emission & differential validation
+   ;; Lisp emission, collector barrier-spec lowering & differential validation
+   #:lower-barrier-fast-spec
    #:emit-ir-lisp #:compile-ir-function
    #:verify-lowering-equivalence #:lowering-equivalence-error))

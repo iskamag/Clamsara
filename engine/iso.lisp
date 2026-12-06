@@ -163,11 +163,26 @@
 
 (defmethod barrier-tier ((barrier iso-g1-barrier)) :inline)
 (defmethod barrier-fast-spec ((barrier iso-g1-barrier))
-  (let ((rspace (g1-barrier-space barrier)))
+  (let* ((rspace (g1-barrier-space barrier))
+         (base (allocator-base rspace))
+         (limit (allocator-limit rspace))
+         (rsize (region-space-size rspace))
+         (csize (region-space-card-size rspace)))
     (list :kind :iso-strong-dlg-g1
           :space rspace
           :region-invert-mask (region-space-invert-mask rspace)
-          :card-shift (region-space-card-shift rspace))))
+          :card-shift (region-space-card-shift rspace)
+          :region-indexer-desc (list :kind :shift :base base :limit limit
+                                     :granule-size rsize
+                                     :shift (region-space-shift rspace)
+                                     :invert-mask (region-space-invert-mask rspace))
+          :card-indexer-desc (list :kind :shift :base base :limit limit
+                                   :granule-size csize
+                                   :shift (region-space-card-shift rspace)
+                                   :invert-mask (lognot (1- csize)))
+          :satb-active-p (g1-barrier-marking-active-p barrier)
+          :needs-old-value-p (barrier-needs-old-value-p barrier)
+          :card-stratum (stratum-backing-descriptor (g1-barrier-dirty-cards barrier)))))
 
 (defmethod record-reference-pre-store ((barrier iso-g1-barrier) (model object-model)
                                        location old-value new-value)

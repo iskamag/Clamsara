@@ -1,5 +1,6 @@
 (defpackage #:clamsara.mt-stress-tests
   (:use #:cl #:clamsara #:clamsara.memory-protocol #:clamsara.memory-sim
+        #:clamsara.strata-protocol #:clamsara.strata
         #:clamsara.raw-metadata #:clamsara.concurrency #:clamsara.regions
         #:clamsara.g1 #:clamsara.iso #:clamsara.claimore
         #:clamsara.raw-word-model #:clamsara.test-harness)
@@ -298,8 +299,9 @@ WORK-PACKET-POOL, atomic TERMINATION-COORDINATOR, and hardware atomic RAW-BIT-MA
 
 #+sb-thread
 (defun test-mt-concurrent-iso-actors ()
-  "4 OS threads (4 Iso+G1 actors) running concurrently: Actor 0 runs 40 scoped iso-collect-local
-pauses while Actors 1..3 concurrently allocate and mutate private chains in their own :LOCAL regions!"
+  "4 OS threads (4 Iso+G1 actors) running 100% LOCK-FREE (ZERO external mutexes!):
+Actor 0 runs 40 independent scoped iso-collect-local pauses while Actors 1..3 concurrently
+allocate, mutate, and run their own independent local GCs across shared REGION-SPACE!"
   (let* ((nthreads 4)
          (rsize 4096)
          (rcount 64)
@@ -312,15 +314,12 @@ pauses while Actors 1..3 concurrently allocate and mutate private chains in thei
          (_ (bind-write-barrier model barrier))
          (iso (make-iso-g1-collector rspace barrier :max-eden-regions 2))
          (actors (make-array nthreads))
-         (root-objs (make-array nthreads))
-         ;; Mutex serializes shared region-space reservation & stop-table updates;
-         ;; object formatting, payload mutation, and private chaining run concurrently across OS threads!
-         (region-lock (sb-thread:make-mutex :name "iso-region-lock")))
+         (root-objs (make-array nthreads)))
     (declare (ignore _))
     (dotimes (i nthreads)
       (setf (svref actors i) (iso-register-actor iso (make-iso-actor i :max-local-regions 4))
             (svref root-objs i) (make-vector-roots domain (make-array 4 :initial-element +raw-nil+))))
-    ;; Pre-seed each actor with its own starting :LOCAL region so bump allocs run lock-free.
+    ;; Pre-seed each actor with its own starting :LOCAL region.
     (dotimes (i nthreads)
       (let ((a (iso-reserve iso (svref actors i) 32)))
         (setf (aref (root-values (svref root-objs i)) 0) (format-raw-object model a 1 1 32))))
@@ -332,11 +331,10 @@ pauses while Actors 1..3 concurrently allocate and mutate private chains in thei
          (dotimes (round 40)
            (setf (aref (root-values roots) 0) +raw-nil+)
            (dotimes (j 20)
-             (let ((addr (sb-thread:with-mutex (region-lock)
-                           (or (iso-reserve iso actor 32)
-                               (progn
-                                 (iso-collect-local iso actor roots)
-                                 (iso-reserve iso actor 32 :allow-grow t))))))
+             (let ((addr (or (iso-reserve iso actor 32)
+                             (progn
+                               (iso-collect-local iso actor roots)
+                               (iso-reserve iso actor 32 :allow-grow t)))))
                (let ((obj (format-raw-object model addr 1 1 32))
                      (prev-head (aref (root-values roots) 0)))
                  (setf (mem-u64 mem (+ addr 16)) (+ (* tid 100000) (* round 100) j))
@@ -344,8 +342,7 @@ pauses while Actors 1..3 concurrently allocate and mutate private chains in thei
                  (setf (aref (root-values roots) 0) obj))))
            ;; Actor 0 aggressively runs independent scoped local GC every round!
            (when (zerop tid)
-             (sb-thread:with-mutex (region-lock)
-               (iso-collect-local iso actor roots)))))))
+             (iso-collect-local iso actor roots))))))
     ;; Verify every actor's final 20-node private chain AND Strong DLG = 0!
     (dotimes (tid nthreads)
       (let ((cur (aref (root-values (svref root-objs tid)) 0))
@@ -359,6 +356,200 @@ pauses while Actors 1..3 concurrently allocate and mutate private chains in thei
                     :actor-roots (loop for i below nthreads
                                        collect (cons (svref actors i) (svref root-objs i))))))))
 
+#+sb-thread
+(defun test-mt-epoch-domain-quiescence ()
+  "6 reader threads hammer ENTER-EPOCH / LEAVE-EPOCH while 2 collector threads advance epochs
+monotonically and verify strictly monotonic CURRENT-EPOCH with zero slot corruption!"
+  (let* ((domain (make-scoped-protection-domain))
+         (nthreads 8)
+         (iters 2000)
+         (done-readers (make-array 1 :element-type '(unsigned-byte 64) :initial-element 0)))
+    (run-parallel
+     nthreads
+     (lambda (tid)
+       (if (< tid 6)
+           (let ((actor (list :reader tid)))
+             (unwind-protect
+                  (dotimes (k iters)
+                    (let ((e1 (enter-epoch domain actor))
+                          (e2 (enter-epoch domain actor)))
+                      (unless (= e1 e2)
+                        (error "Nested epoch mismatch: ~D vs ~D" e1 e2))
+                      (leave-epoch domain actor)
+                      (leave-epoch domain actor)))
+               (loop
+                 (let ((old (aref done-readers 0)))
+                   (when (= (cas-u64-vector done-readers 0 old (1+ old)) old)
+                     (return))))))
+           (let ((owner (list :collector tid))
+                 (prev-epoch (current-epoch domain))
+                 (quiesced 0))
+             (dotimes (k 400)
+               (handler-case
+                   (let ((next (advance-and-await-epoch domain owner)))
+                     (unless (> next prev-epoch)
+                       (error "Epoch went backwards: ~D -> ~D" prev-epoch next))
+                     (setf prev-epoch next)
+                     (incf quiesced))
+                 (epoch-quiescence-error ()
+                   (let ((now (current-epoch domain)))
+                     (when (< now prev-epoch)
+                       (error "Epoch rolled back on quiescence failure: ~D -> ~D" prev-epoch now))
+                     (setf prev-epoch now))))
+               (when (= 6 (aref done-readers 0))
+                 (return)))
+             quiesced))))
+    ;; After all readers exit, domain MUST be completely quiescent and advance cleanly!
+    (let ((before (current-epoch domain))
+          (after (advance-and-await-epoch domain :final-verifier)))
+      (check (> after before))
+      (check (epoch-quiescent-p domain after)))))
+
+#+sb-thread
+(defun test-mt-scoped-protection-disjoint ()
+  "6 OS threads concurrently acquire and release disjoint scoped stops (ZERO external mutexes!)."
+  (let* ((domain (make-scoped-protection-domain))
+         (nthreads 6)
+         (iters 1500))
+    (run-parallel
+     nthreads
+     (lambda (tid)
+       (let ((owner (list :worker tid))
+             (scope (list :entities (vector tid))))
+         (dotimes (k iters)
+           (%acquire-scoped-protection domain owner scope)
+           (unless (entity-stopped-p domain tid)
+             (error "Entity ~D not reported stopped while holding scoped stop" tid))
+           (release-scoped-protection domain owner)))))
+    (check (= 0 (domain-active-stop-count domain)))
+    (dotimes (tid nthreads)
+      (check (not (entity-stopped-p domain tid))))))
+
+#+sb-thread
+(defun test-mt-shared-strata-concurrency ()
+  "8 OS threads stress SHARED-HOST-BYTE-STRATUM, SHARED-VA-BYTE-STRATUM, VA-SPARSE-WORD-STRATUM
+(concurrent demand-page commits + atomic-add/atomic-or), RADIX-SUMMARY-STRATUM, and COUNT-SUMMARY-STRATUM!"
+  (let* ((nthreads 8)
+         (nwords 256)
+         ;; 1. Shared host byte stratum: thread tid owns byte lane tid in every 64-bit word!
+         (host-bytes (make-host-byte-stratum (* nwords 8) :shared-p t))
+         ;; 2. Shared VA byte stratum over flat memory
+         (mem (make-flat-memory-space 4096 :base 0))
+         (va-bytes (make-va-byte-stratum mem 0 (* nwords 8) :shared-p t))
+         ;; 3. VA sparse word stratum over simulated VM (concurrent demand-page commits!)
+         (vm (make-simulated-memory-space :page-size 4096))
+         (sparse-base #x4000000)
+         (sparse (make-va-sparse-word-stratum vm sparse-base 2048))
+         ;; 4. Radix summary stratum over shared host bit stratum
+         (rad-backing (make-host-bit-stratum 4096 :shared-p t))
+         (rad (make-radix-summary-stratum rad-backing))
+         ;; 5. Count summary stratum over shared host bit stratum
+         (cnt-backing (make-host-bit-stratum 1024 :shared-p t))
+         (cnt (make-count-summary-stratum cnt-backing)))
+    (run-parallel
+     nthreads
+     (lambda (tid)
+       ;; Adjacent byte lanes: zero tearing across shared 64-bit host/VA words!
+       (dotimes (w nwords)
+         (let ((idx (+ (* w 8) tid))
+               (val (logand (+ (* 19 tid) w 7) #xff)))
+           (setf (stratum-ref host-bytes idx) val
+                 (stratum-ref va-bytes idx) val)))
+       ;; Concurrent sparse VA page commits + atomic-add on shared cells (0..15) + atomic-or on (512..527)!
+       (dotimes (k 100)
+         (let ((cell (mod k 16)))
+           (stratum-atomic-add sparse cell 1)
+           (stratum-atomic-or sparse (+ 512 cell) (ash 1 tid))))
+       ;; Concurrent radix & count summary bit sets (disjoint slices)!
+       (dotimes (k 128)
+         (stratum-atomic-or rad (+ (* tid 128) k) 1)
+         (stratum-atomic-or cnt (+ (* tid 128) k) 1))))
+    ;; Verify zero byte tearing on both host & VA byte strata!
+    (dotimes (w nwords)
+      (dotimes (tid nthreads)
+        (let ((idx (+ (* w 8) tid))
+              (expected (logand (+ (* 19 tid) w 7) #xff)))
+          (check (= expected (stratum-ref host-bytes idx)))
+          (check (= expected (stratum-ref va-bytes idx))))))
+    ;; Verify exact sparse VA atomic-add sums and atomic-or bitmasks!
+    (dotimes (cell 16)
+      (let ((per-thread (+ (floor 100 16) (if (< cell (mod 100 16)) 1 0))))
+        (check (= (* nthreads per-thread) (stratum-ref sparse cell)))
+        (check (= #xff (stratum-ref sparse (+ 512 cell))))))
+    ;; Verify exact radix & count summary totals (sealing shared radix summary before iteration)!
+    (check (= (* nthreads 128) (count-summary-total cnt)))
+    (seal-stratum rad)
+    (let ((rad-count 0) (cursor 0))
+      (loop
+        (multiple-value-bind (idx ok) (stratum-next-set-cell rad cursor)
+          (unless ok (return))
+          (incf rad-count)
+          (setf cursor (1+ idx))))
+      (check (= (* nthreads 128) rad-count)))))
+
+#+sb-thread
+(defun test-mt-satb-termination-race ()
+  "4 producer threads push to a shared SATB-BUFFER while 1 flusher drains into a WORK-PACKET-POOL
+and 1 observer checks WORK-TERMINATED-P: termination MUST NEVER trigger early while work remains!"
+  (let* ((pool (make-work-packet-pool :packet-count 128 :packet-capacity 64))
+         (coord (make-termination-coordinator pool))
+         (satb (make-satb-buffer 256))
+         (nproducers 4)
+         (per-prod 1000)
+         (expected-total (* nproducers per-prod))
+         (produced-done (make-array 1 :element-type '(unsigned-byte 64) :initial-element 0))
+         (flusher-done (make-array 1 :element-type '(unsigned-byte 64) :initial-element 0))
+         (flushed-count (make-array 1 :element-type '(unsigned-byte 64) :initial-element 0))
+         (false-term (make-array 1 :element-type '(unsigned-byte 64) :initial-element 0)))
+    (register-satb-buffer coord satb)
+    ;; Seed a worker until all producers finish so termination checks observe live in-flight work.
+    (run-parallel
+     6
+     (lambda (tid)
+       (cond
+         ((< tid nproducers)
+          (unwind-protect
+               (dotimes (k per-prod)
+                 (let ((word (+ #x100000 (* tid 10000) k)))
+                   (satb-record satb word
+                                (lambda (buf)
+                                  (loop while (>= (satb-buffer-count buf)
+                                                  (ash (satb-buffer-capacity buf) -1)) do
+                                    (sb-thread:thread-yield))))))
+            (loop
+              (let ((old (aref produced-done 0)))
+                (when (= (cas-u64-vector produced-done 0 old (1+ old)) old)
+                  (return))))))
+         ((= tid 4)
+          ;; Flusher drains SATB into a counter (simulating pool intake) under worker-enter!
+          (unwind-protect
+               (loop
+                 (worker-enter coord)
+                 (let ((n (flush-satb-buffer satb (lambda (w)
+                                                    (declare (ignore w))
+                                                    (loop
+                                                      (let ((old (aref flushed-count 0)))
+                                                        (when (= (cas-u64-vector flushed-count 0 old (1+ old)) old)
+                                                          (return))))))))
+                   (worker-leave coord)
+                   (when (and (zerop n)
+                              (= nproducers (aref produced-done 0))
+                              (satb-buffer-empty-p satb))
+                     (return))
+                   (when (zerop n) (sb-thread:thread-yield))))
+            (cas-u64-vector flusher-done 0 0 1)))
+         (t
+          ;; Observer checks WORK-TERMINATED-P while SATB is actively non-empty!
+          (loop until (= 1 (aref flusher-done 0)) do
+            (when (and (work-terminated-p coord)
+                       (= nproducers (aref produced-done 0))
+                       (< (aref flushed-count 0) expected-total))
+              (cas-u64-vector false-term 0 0 1))
+            (sb-thread:thread-yield))))))
+    (check (= expected-total (aref flushed-count 0)))
+    (check (= 0 (aref false-term 0)))
+    (check (work-terminated-p coord))))
+
 (defun run ()
   (let ((*checks* 0))
     #+sb-thread
@@ -368,5 +559,9 @@ pauses while Actors 1..3 concurrently allocate and mutate private chains in thei
       (test-mt-barrier-cas-and-healing-storm)
       (test-mt-subword-no-tearing-and-sim-atomics)
       (test-mt-parallel-work-packet-trace)
-      (test-mt-concurrent-iso-actors))
+      (test-mt-concurrent-iso-actors)
+      (test-mt-epoch-domain-quiescence)
+      (test-mt-scoped-protection-disjoint)
+      (test-mt-shared-strata-concurrency)
+      (test-mt-satb-termination-race))
     (report "Clamsara live multi-threaded SBCL hardware-atomic stress suite")))

@@ -90,6 +90,8 @@ External roots, weak/ephemeron/finalizer registries, DLG-r published-root
 sets, and cross-heap directories implement one uniform protocol:
 - `participant-seed-roots (participant scope visitor)`
 - `participant-resolve-conditionals (participant collector live-p-fn mark-fn drain-fn)`
+  (and zero-allocation `resolve-conditionals-for-collector` dispatching directly on
+  `collector-word-live-p`, `collector-mark-word`, and `collector-drain-mark-work` with zero closures)
 - `participant-repair-forwarded (participant model forwarding)`
 - `participant-retire-dead (participant live-p-fn)`
 
@@ -198,6 +200,7 @@ protocol:
   3. `post-load-validate` (may request `:retry` if target sealed, e.g. Evha)
   4. `post-load-heal` (C4 LVB color check -> off-heap forwarding heal ->
      writable-slot CAS heal -> incremental-update mark; DLG-r foreign read trap)
+  5. `post-load-release` (in `unwind-protect`: leaves reader epoch cleanly on return or unwind)
 - **Object-Level Coalescing Trigger:** `barrier-needs-source-object-p` requests
   `containing-object-start` without requiring `old` or `new` (LXR coalescing
   object snapshot, Steele barrier, object-cards).
@@ -212,8 +215,9 @@ Barriers and Strata support two aligned execution levels:
   - **GVN / CSE fusion** (composed `Iso + SATB + Card` computes `src-addr`,
     `dst-addr`, `src-region`, `dst-region`, and immediate tests once),
   - **Stratum evaporation** (shifts, masks, direct raw-memory ops),
-  -> standard Common Lisp emission + **`verify-lowering-equivalence`**
-  differential checking against Level 1!
+  -> `lower-barrier-fast-spec` compiles real collector `barrier-fast-spec`
+  declarations directly through this pipeline into standard Common Lisp emission
+  + **`verify-lowering-equivalence`** differential checking against Level 1!
 
 ---
 

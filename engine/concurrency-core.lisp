@@ -753,7 +753,7 @@ in progress, and preserves unvisited entries if VISITOR signals an error."
    (packets :type simple-vector :initarg :packets)
    (next-links :type (simple-array (unsigned-byte 32) (*)) :initarg :next-links)
    (heads :type (simple-array (unsigned-byte 64) (5)) :initarg :heads)
-   (local-packet :type (or null work-packet) :initarg :local-packet)
+   (local-packet :type (or null work-packet) :initarg :local-packet :initform nil)
    (total-capacity :type (and fixnum (integer 1 *)) :initarg :total-capacity)))
 
 (defun work-packet-pool-full-count (pool)
@@ -948,7 +948,7 @@ in progress, and preserves unvisited entries if VISITOR signals an error."
   (let ((sum 0))
     (declare (type (unsigned-byte 64) sum))
     (dotimes (i count sum)
-      (setf sum (ldb (byte 64 0) (+ sum (satb-buffer-seq (svref bufs i))))))))
+      (setf sum (ldb (byte 64 0) (+ sum (satb-buffer-seq (the satb-buffer (svref bufs i)))))))))
 
 (defun work-terminated-p (coordinator)
   "Producer-aware lock-free linearizable termination: validates pool activity-epoch, SATB
@@ -971,7 +971,7 @@ active-workers==0, full-count==0, empty full-stack, empty local-packet, and empt
          (let ((local (slot-value pool 'local-packet)))
            (or (null local) (zerop (work-packet-count local))))
          (dotimes (i n1 t)
-           (unless (satb-buffer-empty-p (svref bufs i))
+           (unless (satb-buffer-empty-p (the satb-buffer (svref bufs i)))
              (return nil)))
          (progn
            (memory-fence-primitive :seq-cst)

@@ -261,6 +261,77 @@
     (check (rset-contains-card-p rset 31)) ; region 1 coarsened!
     (check (not (rset-contains-card-p rset 32))))) ; region 2 still clean!
 
+(defun test-strata-adversarial-regressions ()
+  "Regression tests for every Strata/Indexer soundness & atomicity counterexample."
+  ;; 1. shared-host-byte-stratum & shared-va-byte-stratum overwrite 1 -> 2 (NOT 1 | 2 = 3!) + CAS!
+  (let* ((mem (make-flat-memory-space 4096 :base 0))
+         (hb (make-host-byte-stratum 32 :shared-p t))
+         (vb (make-va-byte-stratum mem 0 32 :shared-p t))
+         (vw (make-va-word-stratum mem 512 16 :shared-p t)))
+    (dolist (s (list hb vb))
+      (setf (stratum-ref s 5) 1)
+      (check (= 1 (stratum-ref s 5)))
+      (setf (stratum-ref s 5) 2)
+      (check (= 2 (stratum-ref s 5)))
+      (check (= 2 (stratum-atomic-or s 5 4)))
+      (check (= 6 (stratum-ref s 5)))
+      (multiple-value-bind (obs won) (stratum-cas s 5 6 9)
+        (check (and won (= obs 6))))
+      (multiple-value-bind (obs won) (stratum-cas s 5 6 10)
+        (check (and (not won) (= obs 9))))
+      (check (= 9 (stratum-ref s 5))))
+    ;; 2. shared-va-word-stratum negative delta (-1) wraps cleanly in 64-bit two's complement!
+    (setf (stratum-ref vw 3) 5)
+    (check (= 5 (stratum-atomic-add vw 3 -1)))
+    (check (= 4 (stratum-ref vw 3)))
+    (setf (stratum-ref vw 4) 0)
+    (check (= 0 (stratum-atomic-add vw 4 -1)))
+    (check (= #xffffffffffffffff (stratum-ref vw 4))))
+  ;; 3. va-sparse-word-stratum supports stratum-atomic-or & stratum-atomic-add (including -1)!
+  (let* ((vm (make-simulated-memory-space :page-size 4096))
+         (sp (make-va-sparse-word-stratum vm #x800000 1024)))
+    (check (= 0 (stratum-atomic-or sp 77 #x12)))
+    (check (= #x12 (stratum-atomic-or sp 77 #x05)))
+    (check (= #x17 (stratum-ref sp 77)))
+    (check (= #x17 (stratum-atomic-add sp 77 -7)))
+    (check (= #x10 (stratum-ref sp 77))))
+  ;; 4. bounded-active-stratum overflow leaves backing UNTOUCHED!
+  (let* ((backing (make-host-bit-stratum 64))
+         (active (make-bounded-active-stratum backing :capacity 2)))
+    (setf (stratum-ref active 1) 1
+          (stratum-ref active 2) 1)
+    (rejects (setf (stratum-ref active 3) 1))
+    (check (= 0 (stratum-ref backing 3))))
+  ;; 5. stratum-slice rejects target-view belonging to a DIFFERENT bitmatrix-stratum!
+  (let* ((m1 (make-bitmatrix-stratum 8 8))
+         (m2 (make-bitmatrix-stratum 8 8))
+         (v1 (make-stratum-slice-view m1)))
+    (rejects (stratum-slice m2 0 v1)))
+  ;; 6. bitmatrix-peel-live-set! rejects shared out or shared scratch!
+  (let* ((m (make-bitmatrix-stratum 8 8))
+         (init (make-host-bit-stratum 8))
+         (roots (make-host-bit-stratum 8))
+         (priv (make-host-bit-stratum 8))
+         (sh (make-host-bit-stratum 8 :shared-p t)))
+    (rejects (bitmatrix-peel-live-set! m init roots sh priv))
+    (rejects (bitmatrix-peel-live-set! m init roots priv sh)))
+  ;; 7. segmented-indexer supports top-of-64-bit-address-space limit = #x10000000000000000!
+  (let ((seg (make-segmented-indexer '((#x10000 #x20000 4096)
+                                       (#xffffffffffff0000 #x10000000000000000 4096)))))
+    (check (= 32 (indexer-granule-count seg)))
+    (multiple-value-bind (idx ok) (indexer-address->index seg #xffffffffffffffff)
+      (check (and ok (= idx 31))))
+    (check (= #xfffffffffffff000 (indexer-index->address seg 31)))
+    (check (same-granule-p seg #xfffffffffffff000 #xffffffffffffffff)))
+  ;; 8. two-tier-rset-stratum write-0 validates bounds/phase & specializes stratum-next-set-cell!
+  (let ((rset (make-two-tier-rset-stratum 4 8 :sparse-capacity 2)))
+    (rejects (setf (stratum-ref rset 999) 0))
+    (rset-add-card rset 3)
+    (rset-add-card rset 12)
+    (check (equal '(3 12) (collect-set-cells rset)))
+    (seal-stratum rset)
+    (rejects (setf (stratum-ref rset 3) 0))))
+
 (defun run ()
   (let ((*checks* 0))
     (test-indexers)
@@ -269,4 +340,5 @@
     (test-saturating-rc)
     (test-va-sparse-and-pte)
     (test-bitmatrix-slicing-peeling-and-rset)
+    (test-strata-adversarial-regressions)
     (report "Clamsara SICL-shaped Strata & Indexers")))

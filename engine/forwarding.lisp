@@ -76,7 +76,7 @@ demand-paged VA-SPARSE-WORD-STRATUM."
       (let ((word (stratum-ref (forwarding-table-stratum s) idx)))
         (declare (type (unsigned-byte 64) word))
         (if (logbitp 0 word)
-            (values (logand word +forwarding-addr-mask+) t)
+            (values (logandc2 word +forwarding-present-bit+) t)
             (values nil nil))))))
 
 (defmethod forwarding-try-install ((s off-heap-forwarding-table) reference destination)
@@ -91,7 +91,7 @@ demand-paged VA-SPARSE-WORD-STRATUM."
         (multiple-value-bind (obs won) (stratum-cas (forwarding-table-stratum s) idx 0 encoded)
           (if won
               (values destination t)
-              (values (logand obs +forwarding-addr-mask+) nil)))))))
+              (values (logandc2 obs +forwarding-present-bit+) nil)))))))
 
 (defmethod forwarding-clear ((s off-heap-forwarding-table))
   (let ((st (forwarding-table-stratum s)))

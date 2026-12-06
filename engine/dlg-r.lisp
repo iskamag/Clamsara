@@ -203,23 +203,34 @@
   (make-instance 'dlg-r-write-barrier
                  :allocator rspace :space rspace :published-roots published-roots))
 
-;;; Composable Iso + DLG-r + G1 write barrier: DLG-r stand-in guard + G1 SATB + card refinement!
-(defclass iso-dlg-r-g1-barrier (g1-barrier dlg-r-write-barrier) ())
+;;; Composable Iso + DLG-r + G1 write barrier: DLG-r stand-in guard + G1 SATB + card refinement
+;;; + ISO-PUBLISH-SUPPORT (for mixed-region handoff & Full GC)!
+(defclass iso-dlg-r-g1-barrier (iso-publish-support g1-barrier dlg-r-write-barrier) ())
 
 (defun make-iso-dlg-r-g1-barrier (rspace published-roots &key (satb-capacity 1024)
+                                                              (publish-work-capacity 1024)
                                                               (card-buffer-capacity 64))
-  (let ((total-cards (* (region-space-count rspace) (region-space-cards-per-region rspace))))
-    (make-instance 'iso-dlg-r-g1-barrier
-                   :allocator rspace
-                   :space rspace
-                   :published-roots published-roots
-                   :satb-lock (make-array 1 :element-type '(unsigned-byte 64) :initial-element 0)
-                   :satb-words (make-array satb-capacity :element-type '(unsigned-byte 64)
-                                           :initial-element 0)
-                   :dirty-cards (make-host-byte-stratum total-cards :shared-p t)
-                   :queue-lock (make-array 1 :element-type '(unsigned-byte 64) :initial-element 0)
-                   :dirty-queue (make-array card-buffer-capacity :element-type '(unsigned-byte 32)
-                                            :initial-element 0))))
+  (let* ((total-cards (* (region-space-count rspace) (region-space-cards-per-region rspace)))
+         (barrier
+           (make-instance 'iso-dlg-r-g1-barrier
+                          :allocator rspace
+                          :space rspace
+                          :published-roots published-roots
+                          :satb-lock (make-array 1 :element-type '(unsigned-byte 64) :initial-element 0)
+                          :satb-words (make-array satb-capacity :element-type '(unsigned-byte 64)
+                                                  :initial-element 0)
+                          :dirty-cards (make-host-byte-stratum total-cards :shared-p t)
+                          :queue-lock (make-array 1 :element-type '(unsigned-byte 64) :initial-element 0)
+                          :dirty-queue (make-array card-buffer-capacity :element-type '(unsigned-byte 32)
+                                                   :initial-element 0))))
+    (setf (slot-value barrier 'publish-visitor)
+          (make-instance 'iso-publish-visitor
+                         :rspace rspace
+                         :model (allocator-model rspace)
+                         :barrier barrier
+                         :work (make-array publish-work-capacity :element-type '(unsigned-byte 64)
+                                           :initial-element 0)))
+    barrier))
 
 (defmethod iso-dlg-r-table-of ((b dlg-r-write-barrier))
   (%dlg-r-wb-table b))

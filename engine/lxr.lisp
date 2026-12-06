@@ -734,6 +734,14 @@ Yuasa's SATB invariant holds 100% even for objects whose LOGGED-BIT was already 
   (lxr-finish-backup-trace lxr roots))
 
 (defmethod collect-major-body ((lxr lxr-collector) roots)
-  (lxr-start-backup-trace lxr roots)
-  (lxr-trace-step lxr :budget 1024)
-  (%lxr-finish-backup-trace-body lxr roots))
+  "STW full cycle & stuck-RC trace: no mutators run concurrently, so trace strictly
+from ROOTS + conditionals without retaining dead pre-logged newborns/mod-buffer entries."
+  (let ((mb (slot-value lxr 'mark-bits))
+        (b (lxr-barrier lxr)))
+    (when (eq (stratum-phase mb) :open) (seal-stratum mb))
+    (stratum-clear mb)
+    (reset-pending (slot-value lxr 'trace-pool))
+    (setf (slot-value lxr 'trace-overflow) nil
+          (%lxr-satb-count b) 0
+          (%lxr-tracing-active-p b) t)
+    (%lxr-finish-backup-trace-body lxr roots)))

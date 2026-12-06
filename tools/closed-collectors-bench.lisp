@@ -8,6 +8,7 @@
 (dolist (sys '(:clamsara/memory-protocol :clamsara :clamsara/raw-metadata
                :clamsara/concurrency :clamsara/memory-sim :clamsara/raw-word-model
                :clamsara/regions :clamsara/g1 :clamsara/iso :clamsara/claimore
+               :clamsara/c4 :clamsara/lxr
                :snowgrave))
   (asdf:load-system sys))
 
@@ -62,6 +63,8 @@
     (clamsara:object-model clamsara::domain)
     (clamsara:remembering-model clamsara::cards clamsara::read-barrier)
     (clamsara:write-barrier clamsara::allocator)
+    (clamsara:in-header-forwarding clamsara::model)
+    (clamsara.concurrency:termination-coordinator clamsara.concurrency::pool)
     (clamsara.raw-word-model:raw-word-model clamsara.raw-word-model::space)))
 
 (defparameter *g1-roles*
@@ -76,12 +79,53 @@
 
 (defparameter *iso-roles*
   (append *g1-roles*
-          '((clamsara.iso:iso-g1-barrier clamsara.iso::publish-visitor)
+          '((clamsara.iso::iso-publish-support clamsara.iso::publish-visitor)
             (clamsara.iso::iso-publish-visitor clamsara.iso::rspace clamsara.iso::model
                                                clamsara.iso::barrier)
             (clamsara.iso::iso-local-gc-visitor clamsara.iso::family clamsara.iso::actor)
             (clamsara.iso:iso-actor clamsara.iso::local-visitor)
-            (clamsara.iso:iso-g1-collector clamsara.iso::dlg-verifier))))
+            (clamsara.iso:iso-g1-collector clamsara.iso::dlg-verifier clamsara.iso::dlg-r-roots
+                                           clamsara.iso::in-header-fwd))))
+
+(defparameter *dlgr-roles*
+  (append *iso-roles*
+          '((clamsara.iso:dlg-r-write-barrier clamsara.iso::space clamsara.iso::published-roots)
+            (clamsara.iso:dlg-r-read-barrier clamsara.iso::space clamsara.iso::published-roots
+                                             clamsara.iso::child-visitor)
+            (clamsara.iso::dlg-r-child-guard-visitor clamsara.iso::rspace clamsara.iso::model
+                                                     clamsara.iso::table))))
+
+(defparameter *c4-roles*
+  (append *core-roles*
+          '((clamsara:read-barrier clamsara::allocator)
+            (clamsara.c4:c4-lvb-barrier clamsara.c4::space clamsara.c4::owner-collector)
+            (clamsara.c4:c4-collector clamsara.c4::space clamsara.c4::barrier
+                                      clamsara.c4::forwarding clamsara.c4::conditionals
+                                      clamsara.c4::participants
+                                      clamsara.c4::mark-bits clamsara.c4::relocating-regions
+                                      clamsara.c4::dead-regions clamsara.c4::region-live-bytes
+                                      clamsara.c4::mark-pool clamsara.c4::mark-termination
+                                      clamsara.c4::mark-visitor clamsara.c4::remap-visitor)
+            (clamsara.c4::c4-mark-visitor clamsara.c4::collector)
+            (clamsara.c4::c4-remap-visitor clamsara.c4::collector)
+            (clamsara:off-heap-forwarding-table clamsara::model clamsara::indexer clamsara::stratum))))
+
+(defparameter *lxr-roles*
+  (append *core-roles*
+          '((clamsara.strata:double-buffered-stratum-pair (clamsara.strata::front clamsara.strata::back))
+            (clamsara.lxr:lxr-coalescing-barrier clamsara.lxr::space clamsara.lxr::logged-bits
+                                                 clamsara.lxr::snapshot-visitor)
+            (clamsara.lxr::lxr-snapshot-visitor clamsara.lxr::barrier clamsara.lxr::model)
+            (clamsara.lxr:lxr-collector clamsara.lxr::space clamsara.lxr::barrier
+                                        clamsara.lxr::conditionals clamsara.lxr::rc-stratum
+                                        clamsara.lxr::root-pins clamsara.lxr::mark-bits
+                                        clamsara.lxr::trace-pool clamsara.lxr::trace-term
+                                        clamsara.lxr::inc-visitor clamsara.lxr::dec-visitor
+                                        clamsara.lxr::pin-visitor clamsara.lxr::trace-visitor)
+            (clamsara.lxr::lxr-inc-visitor clamsara.lxr::collector)
+            (clamsara.lxr::lxr-dec-visitor clamsara.lxr::collector)
+            (clamsara.lxr::lxr-root-pin-visitor clamsara.lxr::collector)
+            (clamsara.lxr::lxr-trace-visitor clamsara.lxr::collector))))
 
 (defparameter *claimore-roles*
   (append *core-roles*
@@ -164,6 +208,7 @@ BIND-ENTRY closures execute with 0 dynamic dispatch and 0 selector calls."
     unit))
 
 (defun run-closed-suite-benchmark (&key (rounds 40) (live 256) (dead 512))
+  (setf *print-circle* t *print-level* 4 *print-length* 8)
   (format t "~&=== Native CLOS vs Snowgrave BIND-ENTRY Configured (0-selector, 0-byte verified!) ===~%")
   (format t "~&Workload: ~D live + ~D dead chain per pause, ~D pauses~%~%" live dead rounds)
 
@@ -207,7 +252,7 @@ BIND-ENTRY closures execute with 0 dynamic dispatch and 0 selector calls."
                      (setf cls-live (funcall pause))
                      (incf ticks (- (get-internal-real-time) t0))
                      (incf bytes (- #+sbcl (sb-ext:get-bytes-consed) #-sbcl 0 b0))))))
-              (assert (= nat-live cls-live))
+              (assert (= nat-live cls-live live))
               (assert (zerop bytes))
               (let ((cls-us (/ (* ticks 1d6) internal-time-units-per-second rounds)))
                 (format t "~&~22A  live=~3D  native=~6,2F us (~,1F B)  bind-entry=~6,2F us (~,1F B)  speedup=~,2Fx~%"
@@ -257,7 +302,7 @@ BIND-ENTRY closures execute with 0 dynamic dispatch and 0 selector calls."
                      (setf cls-live (funcall pause))
                      (incf ticks (- (get-internal-real-time) t0))
                      (incf bytes (- #+sbcl (sb-ext:get-bytes-consed) #-sbcl 0 b0))))))
-              (assert (= nat-live cls-live))
+              (assert (= nat-live cls-live live))
               (assert (zerop bytes))
               (let ((cls-us (/ (* ticks 1d6) internal-time-units-per-second rounds)))
                 (format t "~&~22A  live=~3D  native=~6,2F us (~,1F B)  bind-entry=~6,2F us (~,1F B)  speedup=~,2Fx~%"
@@ -310,7 +355,7 @@ BIND-ENTRY closures execute with 0 dynamic dispatch and 0 selector calls."
                          (setf cls-live (funcall pause))
                          (incf ticks (- (get-internal-real-time) t0))
                          (incf bytes (- #+sbcl (sb-ext:get-bytes-consed) #-sbcl 0 b0))))))
-                  (assert (= nat-live cls-live))
+                  (assert (= nat-live cls-live live))
                   (assert (zerop bytes))
                   (let ((cls-us (/ (* ticks 1d6) internal-time-units-per-second rounds)))
                     (format t "~&~22A  live=~3D  native=~6,2F us (~,1F B)  bind-entry=~6,2F us (~,1F B)  speedup=~,2Fx~%"
@@ -319,7 +364,163 @@ BIND-ENTRY closures execute with 0 dynamic dispatch and 0 selector calls."
                             (/ nat-us (max 0.001d0 cls-us)))
                     (finish-output))))))))))
 
-  (format t "~&~%ALL 4 BIND-ENTRY CONFIGURED PAUSES VERIFIED: 0 SELECTORS REACHED, 0 HOST BYTES CONSED!~%"))
+  ;; 5. Iso + DLG-r
+  (let ((unit (close-minimal-collector
+               :clamsara-dlgr-closed
+               '("engine/regions-package.lisp" "engine/regions.lisp"
+                 "engine/g1-package.lisp" "engine/g1.lisp"
+                 "engine/iso-package.lisp" "engine/iso.lisp"
+                 "engine/dlg-r.lisp")
+               '(clamsara.closed-suite:make-dlgr-case
+                 clamsara.closed-suite:refill-dlgr-case
+                 clamsara.closed-suite:run-dlgr-pause)
+               '((clamsara.closed-suite:make-dlgr-case ())
+                 (clamsara.closed-suite:refill-dlgr-case (clamsara.iso:iso-g1-collector clamsara.iso:iso-actor clamsara:vector-roots fixnum fixnum))
+                 (clamsara.closed-suite:run-dlgr-pause (clamsara.iso:iso-g1-collector clamsara.iso:iso-actor clamsara:vector-roots))))))
+    (multiple-value-bind (nat-iso nat-actor nat-roots) (clamsara.closed-suite:make-dlgr-case)
+      (multiple-value-bind (nat-live nat-us nat-b)
+          (measure-native-loop
+           (lambda () (clamsara.closed-suite:refill-dlgr-case nat-iso nat-actor nat-roots live dead))
+           (lambda () (clamsara.closed-suite:run-dlgr-pause nat-iso nat-actor nat-roots))
+           (lambda () (clamsara.closed-suite:verify-chain-closed
+                       (clamsara:collector-model nat-iso) (aref (clamsara:root-values nat-roots) 0) live #x1000))
+           rounds)
+        (multiple-value-bind (cls-iso cls-actor cls-roots)
+            (funcall (snowgrave:unit-function unit 'clamsara.closed-suite:make-dlgr-case))
+          (let ((refill (snowgrave:unit-function unit 'clamsara.closed-suite:refill-dlgr-case))
+                (pause (handler-bind ((style-warning #'muffle-warning))
+                         (snowgrave:bind-entry unit 'clamsara.closed-suite:run-dlgr-pause
+                                               (list cls-iso cls-actor cls-roots) :roles *dlgr-roles*))))
+            (let ((ticks 0) (bytes 0) (cls-live 0))
+              (dotimes (i 3)
+                (funcall refill cls-iso cls-actor cls-roots live dead)
+                (call-with-poisoned-selectors unit (lambda () (funcall pause))))
+              #+sbcl (sb-ext:gc :full t)
+              (dotimes (r rounds)
+                (funcall refill cls-iso cls-actor cls-roots live dead)
+                (call-with-poisoned-selectors
+                 unit
+                 (lambda ()
+                   (let ((t0 (get-internal-real-time))
+                         (b0 #+sbcl (sb-ext:get-bytes-consed) #-sbcl 0))
+                     (setf cls-live (funcall pause))
+                     (incf ticks (- (get-internal-real-time) t0))
+                     (incf bytes (- #+sbcl (sb-ext:get-bytes-consed) #-sbcl 0 b0))))))
+              (assert (= nat-live cls-live live))
+              (assert (zerop bytes))
+              (let ((cls-us (/ (* ticks 1d6) internal-time-units-per-second rounds)))
+                (format t "~&~22A  live=~3D  native=~6,2F us (~,1F B)  bind-entry=~6,2F us (~,1F B)  speedup=~,2Fx~%"
+                        "ISO-DLGR-LOCAL-PAUSE" cls-live nat-us nat-b cls-us
+                        (/ (float bytes 1d0) rounds)
+                        (/ nat-us (max 0.001d0 cls-us)))
+                (finish-output))))))))
+
+  ;; 6. C4 (Concurrent Marking + Concurrent Relocating + Epoch Grace)
+  (let ((unit (close-minimal-collector
+               :clamsara-c4-closed
+               '("engine/regions-package.lisp" "engine/regions.lisp"
+                 "engine/c4-package.lisp" "engine/c4.lisp")
+               '(clamsara.closed-suite:make-c4-case
+                 clamsara.closed-suite:refill-c4-case
+                 clamsara.closed-suite:run-c4-pause)
+               '((clamsara.closed-suite:make-c4-case ())
+                 (clamsara.closed-suite:refill-c4-case (clamsara.c4:c4-collector clamsara:vector-roots fixnum fixnum))
+                 (clamsara.closed-suite:run-c4-pause (clamsara.c4:c4-collector clamsara:vector-roots))))))
+    (multiple-value-bind (nat-c4 nat-roots) (clamsara.closed-suite:make-c4-case)
+      (multiple-value-bind (nat-live nat-us nat-b)
+          (measure-native-loop
+           (lambda () (clamsara.closed-suite:refill-c4-case nat-c4 nat-roots live dead))
+           (lambda () (clamsara.closed-suite:run-c4-pause nat-c4 nat-roots))
+           (lambda () (clamsara.closed-suite:verify-chain-closed
+                       (clamsara:collector-model nat-c4) (aref (clamsara:root-values nat-roots) 0) live #x1000))
+           rounds)
+        (multiple-value-bind (cls-c4 cls-roots)
+            (funcall (snowgrave:unit-function unit 'clamsara.closed-suite:make-c4-case))
+          (let ((refill (snowgrave:unit-function unit 'clamsara.closed-suite:refill-c4-case))
+                (pause (handler-bind ((style-warning #'muffle-warning))
+                         (snowgrave:bind-entry unit 'clamsara.closed-suite:run-c4-pause
+                                               (list cls-c4 cls-roots) :roles *c4-roles*))))
+            (let ((ticks 0) (bytes 0) (cls-live 0))
+              (dotimes (i 3)
+                (funcall refill cls-c4 cls-roots live dead)
+                (call-with-poisoned-selectors unit (lambda () (funcall pause))))
+              #+sbcl (sb-ext:gc :full t)
+              (dotimes (r rounds)
+                (funcall refill cls-c4 cls-roots live dead)
+                (call-with-poisoned-selectors
+                 unit
+                 (lambda ()
+                   (let ((t0 (get-internal-real-time))
+                         (b0 #+sbcl (sb-ext:get-bytes-consed) #-sbcl 0))
+                     (setf cls-live (funcall pause))
+                     (incf ticks (- (get-internal-real-time) t0))
+                     (incf bytes (- #+sbcl (sb-ext:get-bytes-consed) #-sbcl 0 b0))))))
+              (assert (= nat-live cls-live live))
+              (assert (zerop bytes))
+              (let ((cls-us (/ (* ticks 1d6) internal-time-units-per-second rounds)))
+                (format t "~&~22A  live=~3D  native=~6,2F us (~,1F B)  bind-entry=~6,2F us (~,1F B)  speedup=~,2Fx~%"
+                        "C4-FULL-CYCLE" cls-live nat-us nat-b cls-us
+                        (/ (float bytes 1d0) rounds)
+                        (/ nat-us (max 0.001d0 cls-us)))
+                (finish-output))))))))
+
+  ;; 7 & 8. LXR (Coalescing 2-Bit RC Pause + SATB Backup Cycle Trace)
+  (let ((unit (close-minimal-collector
+               :clamsara-lxr-closed
+               '("engine/index-set.lisp" "engine/allocators.lisp"
+                 "engine/tracing-work.lisp" "engine/region-pending.lisp"
+                 "engine/mark-sweep.lisp" "engine/immix.lisp" "engine/geometry.lisp"
+                 "engine/lxr-package.lisp" "engine/lxr.lisp")
+               '(clamsara.closed-suite:make-lxr-case
+                 clamsara.closed-suite:refill-lxr-case
+                 clamsara.closed-suite:run-lxr-rc-pause
+                 clamsara.closed-suite:run-lxr-trace-pause)
+               '((clamsara.closed-suite:make-lxr-case ())
+                 (clamsara.closed-suite:refill-lxr-case (clamsara.lxr:lxr-collector clamsara:vector-roots fixnum fixnum))
+                 (clamsara.closed-suite:run-lxr-rc-pause (clamsara.lxr:lxr-collector clamsara:vector-roots))
+                 (clamsara.closed-suite:run-lxr-trace-pause (clamsara.lxr:lxr-collector clamsara:vector-roots))))))
+    (dolist (spec '(("LXR-RC-PAUSE" clamsara.closed-suite:run-lxr-rc-pause)
+                    ("LXR-BACKUP-TRACE" clamsara.closed-suite:run-lxr-trace-pause)))
+      (destructuring-bind (label entry) spec
+        (multiple-value-bind (nat-lxr nat-roots) (clamsara.closed-suite:make-lxr-case)
+          (multiple-value-bind (nat-live nat-us nat-b)
+              (measure-native-loop
+               (lambda () (clamsara.closed-suite:refill-lxr-case nat-lxr nat-roots live dead))
+               (lambda () (funcall entry nat-lxr nat-roots))
+               (lambda () (clamsara.closed-suite:verify-chain-closed
+                           (clamsara:collector-model nat-lxr) (aref (clamsara:root-values nat-roots) 0) live #x1000))
+               rounds)
+            (multiple-value-bind (cls-lxr cls-roots)
+                (funcall (snowgrave:unit-function unit 'clamsara.closed-suite:make-lxr-case))
+              (let ((refill (snowgrave:unit-function unit 'clamsara.closed-suite:refill-lxr-case))
+                    (pause (handler-bind ((style-warning #'muffle-warning))
+                             (snowgrave:bind-entry unit entry
+                                                   (list cls-lxr cls-roots) :roles *lxr-roles*))))
+                (let ((ticks 0) (bytes 0) (cls-live 0))
+                  (dotimes (i 3)
+                    (funcall refill cls-lxr cls-roots live dead)
+                    (call-with-poisoned-selectors unit (lambda () (funcall pause))))
+                  #+sbcl (sb-ext:gc :full t)
+                  (dotimes (r rounds)
+                    (funcall refill cls-lxr cls-roots live dead)
+                    (call-with-poisoned-selectors
+                     unit
+                     (lambda ()
+                       (let ((t0 (get-internal-real-time))
+                             (b0 #+sbcl (sb-ext:get-bytes-consed) #-sbcl 0))
+                         (setf cls-live (funcall pause))
+                         (incf ticks (- (get-internal-real-time) t0))
+                         (incf bytes (- #+sbcl (sb-ext:get-bytes-consed) #-sbcl 0 b0))))))
+                  (assert (= nat-live cls-live live))
+                  (assert (zerop bytes))
+                  (let ((cls-us (/ (* ticks 1d6) internal-time-units-per-second rounds)))
+                    (format t "~&~22A  live=~3D  native=~6,2F us (~,1F B)  bind-entry=~6,2F us (~,1F B)  speedup=~,2Fx~%"
+                            label cls-live nat-us nat-b cls-us
+                            (/ (float bytes 1d0) rounds)
+                            (/ nat-us (max 0.001d0 cls-us)))
+                    (finish-output))))))))))
+
+  (format t "~&~%ALL 8 BIND-ENTRY CONFIGURED PAUSES VERIFIED: 0 SELECTORS REACHED, 0 HOST BYTES CONSED!~%"))
 
 (unless (uiop:getenv "CLAMSARA_BENCH_LIBRARY")
   (run-closed-suite-benchmark :rounds 200))

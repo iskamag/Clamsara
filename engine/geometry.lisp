@@ -1,18 +1,10 @@
 (in-package #:clamsara)
 
 ;;; ---------------------------------------------------------------------------
-;;; Geometry Bridge: CONTAINING-OBJECT-START & ALLOCATOR-INDEXER (Concept 3)
+;;; Geometry Bridge: CONTAINING-OBJECT-START (Concept 3)
 ;;; Unifies interior pointer resolution, BOT / start-bitmap backward scan,
 ;;; LXR object-coalescing source lookup, and Iso/G1 write-source resolution.
 ;;; ---------------------------------------------------------------------------
-
-(defmethod allocator-indexer ((allocator allocator))
-  (let ((stride (allocator-start-stride allocator))
-        (base (allocator-base allocator))
-        (limit (allocator-limit allocator)))
-    (if (power-of-two-p stride)
-        (make-shift-indexer base limit stride)
-        (make-stride-indexer base limit stride))))
 
 (defun %address-within-object-p (model start interior-address)
   (declare (type (unsigned-byte 64) start interior-address))

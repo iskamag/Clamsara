@@ -34,7 +34,7 @@
 (defclass iso-publish-visitor ()
   ((rspace :type region-space :initarg :rspace)
    (model :type object-model :initarg :model)
-   (barrier :type iso-g1-barrier :initarg :barrier)
+   (barrier :type g1-barrier :initarg :barrier)
    (publish-lock :type (simple-array (unsigned-byte 64) (1))
                  :initform (make-array 1 :element-type '(unsigned-byte 64) :initial-element 0))
    (work :type (simple-array (unsigned-byte 64) (*)) :initarg :work)
@@ -129,10 +129,12 @@
              (slot-value v 'published-count))
         (%iso-unlock lock)))))
 
-;;; 2. Iso + G1 Composed Write Barrier
-(defclass iso-g1-barrier (g1-barrier)
+;;; 2. Iso Publication Support Mixin + Iso + G1 Composed Write Barrier
+(defclass iso-publish-support ()
   ((publish-visitor :type t :initform nil)
    (total-publications :type (integer 0 *) :initform 0 :accessor iso-barrier-publications)))
+
+(defclass iso-g1-barrier (iso-publish-support g1-barrier) ())
 
 (defun make-iso-g1-barrier (rspace &key (satb-capacity 1024) (publish-work-capacity 1024)
                                         (card-buffer-capacity 64))

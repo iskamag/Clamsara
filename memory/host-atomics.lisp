@@ -4,7 +4,7 @@
 ;;; Declared as :EXTERNAL-OPERATIONS when closing Clamsara with Snowgrave, and
 ;;; swapped out on Mezzano for supervisor hardware CAS / memory fences.
 
-(declaim (inline memory-fence-primitive))
+(declaim (inline cas-u64-vector memory-fence-primitive))
 
 (defun cas-u64-vector (words index expected new)
   "Hardware atomic compare-and-swap on (SIMPLE-ARRAY (UNSIGNED-BYTE 64) (*)) WORDS at INDEX.

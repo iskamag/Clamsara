@@ -840,6 +840,180 @@ and Finalizer resurrection + compaction forwarding repair!"
             (check (= 0 (reference-color model (load-reference model (+ moved-addr 8)))))
             (check (= 0 (dlg-r-published-count pub-roots)))))))))
 
+(defun test-g1-iso-dlgr-soundness-regressions ()
+  "Regression tests for every G1, Iso+G1, and DLG-r soundness counterexample:
+  1. G1 :humongous-cont card refinement (tail ref slot -> eden object survives & repairs).
+  2. G1 Full GC compaction with eph-vals, fin-support, pending-support, :weak-after-finalizer,
+     and post-resurrection ephemerons.
+  3. G1 losing CAS during active SATB marking does NOT push or clobber sibling SATB entries.
+  4. Iso+G1 concurrent actor-local GC never clears/resurrects sibling actor conditionals.
+  5. DLG-r CAS-loss preserves live published root, overwrite unregisters stale root, and
+     end-to-end iso-dlg-r-g1-barrier + iso-collect-local keeps guarded private object live!"
+  ;; 1 & 2 & 3: G1 :humongous-cont refinement, Full GC conditionals, losing-CAS SATB safety
+  (let* ((domain (make-scoped-protection-domain))
+         (rsize 4096) (rcount 16) (total (* rsize rcount))
+         (mem (make-flat-memory-space total :base 0))
+         (model (make-raw-word-model domain mem 0 total))
+         (rspace (make-region-space model 0 total :region-size rsize :grain 16 :card-size 128))
+         (barrier (make-g1-barrier rspace))
+         (conds (make-conditional-registry :nil-word +raw-nil+ :weak-policy :weak-after-finalizer))
+         (g1 (progn (bind-write-barrier model barrier)
+                    (make-g1-collector rspace barrier :conditionals conds :max-eden-regions 4)))
+         (roots (make-vector-roots domain (make-array 8 :initial-element +raw-nil+))))
+    ;; Multi-region humongous object (8192 bytes = 2 regions; ref slots span into 2nd :humongous-cont region!)
+    ;; Header = 8B, 600 ref slots = 4800B -> slot index 550 is at offset 8 + 4400 = 4408 (in 2nd region!).
+    (let* ((h-addr (g1-reserve g1 8192))
+           (h-obj (format-raw-object model h-addr 600 423 8192))
+           (e-addr (g1-reserve g1 32))
+           (e-obj (format-raw-object model e-addr 1 2 32))
+           (tail-slot (+ h-addr 8 (ash 550 3))))
+      (dotimes (i 600) (store-reference model (+ h-addr 8 (ash i 3)) +raw-nil+))
+      (setf (raw-payload-word model e-obj 0) #xc0a70001
+            (aref (root-values roots) 0) h-obj)
+      ;; Store eden pointer into tail slot residing in :HUMONGOUS-CONT region!
+      (mutator-store-reference model tail-slot e-obj)
+      (g1-refine-cards g1)
+      ;; Young GC evacuates e-obj from :eden -> :survivor; humongous tail slot MUST keep it live & repair!
+      (acquire-protection domain g1)
+      (unwind-protect (collect g1 roots) (release-protection domain g1))
+      (let ((repaired (load-reference model tail-slot)))
+        (check (/= repaired +raw-nil+))
+        (check (= #xc0a70001 (raw-payload-word model repaired 0)))))
+    ;; Losing CAS during SATB active must NOT push into SATB buffer!
+    (let* ((a1 (g1-reserve g1 32))
+           (o1 (format-raw-object model a1 1 2 32))
+           (a2 (g1-reserve g1 32))
+           (o2 (format-raw-object model a2 1 2 32)))
+      (setf (aref (root-values roots) 1) o1
+            (aref (root-values roots) 2) o2)
+      (setf (raw-ref-slot model o1 0) o2)
+      (acquire-protection domain g1)
+      (unwind-protect (g1-start-concurrent-mark g1 roots) (release-protection domain g1))
+      (let ((before (g1-barrier-satb-count barrier)))
+        (multiple-value-bind (obs won)
+            (mutator-cas-reference model (+ (reference-address model o1) 8) +raw-nil+ +raw-nil+)
+          (declare (ignore obs))
+          (check (not won))
+          (check (= before (g1-barrier-satb-count barrier)))))
+      ;; Finish mark cleanly before Full GC test
+      (acquire-protection domain g1)
+      (unwind-protect (collect-major g1 roots) (release-protection domain g1)))
+    ;; Full GC compaction with :weak-after-finalizer + fin-support + post-resurrection ephemeron!
+    (let* ((a-fin (g1-reserve g1 32))
+           (o-fin (format-raw-object model a-fin 1 2 32))
+           (a-sup (g1-reserve g1 32))
+           (o-sup (format-raw-object model a-sup 1 2 32))
+           (a-ev (g1-reserve g1 32))
+           (o-ev (format-raw-object model a-ev 1 2 32)))
+      (setf (raw-payload-word model o-fin 0) #xf1a01
+            (raw-payload-word model o-sup 0) #x50a02
+            (raw-payload-word model o-ev 0) #xe9003)
+      (let ((w-fin (register-weak-cell conds o-fin))
+            (eph (register-ephemeron conds o-fin o-ev)))
+        (register-finalizer conds o-fin 42 o-sup)
+        (acquire-protection domain g1)
+        (unwind-protect (collect-major g1 roots) (release-protection domain g1))
+        ;; :weak-after-finalizer (S): weak cell survives because finalizer resurrected o-fin!
+        (let ((wval (weak-cell-value conds w-fin)))
+          (check (/= +raw-nil+ wval))
+          (check (= #xf1a01 (raw-payload-word model wval 0))))
+        ;; Post-resurrection ephemeron: o-fin resurrected -> o-ev MUST survive & repair!
+        (multiple-value-bind (ek ev act) (ephemeron-entry conds eph)
+          (check act)
+          (check (= #xf1a01 (raw-payload-word model ek 0)))
+          (check (= #xe9003 (raw-payload-word model ev 0))))
+        ;; Pending finalizer retains BOTH target AND support root!
+        (multiple-value-bind (pt tag ok ps) (pop-pending-finalizer conds)
+          (check (and ok (= tag 42)))
+          (check (= #xf1a01 (raw-payload-word model pt 0)))
+          (check (= #x50a02 (raw-payload-word model ps 0)))))))
+  ;; 4. Iso+G1 actor-local GC must NOT clear or resurrect sibling Actor B's private conditionals!
+  (let* ((domain (make-scoped-protection-domain))
+         (rsize 4096) (rcount 16) (total (* rsize rcount))
+         (mem (make-flat-memory-space total :base 0))
+         (model (make-raw-word-model domain mem 0 total))
+         (rspace (make-region-space model 0 total :region-size rsize :grain 16 :card-size 128))
+         (barrier (make-iso-g1-barrier rspace))
+         (conds (make-conditional-registry :nil-word +raw-nil+ :weak-policy :weak-after-finalizer))
+         (iso (progn (bind-write-barrier model barrier)
+                     (make-iso-g1-collector rspace barrier :conditionals conds :max-eden-regions 2)))
+         (a1 (iso-register-actor iso (make-iso-actor :actor-1 :max-local-regions 2)))
+         (a2 (iso-register-actor iso (make-iso-actor :actor-2 :max-local-regions 2)))
+         (r1 (make-vector-roots domain (make-array 4 :initial-element +raw-nil+)))
+         (r2 (make-vector-roots domain (make-array 4 :initial-element +raw-nil+))))
+    (let* ((b-addr (iso-reserve iso a2 32))
+           (b-obj (format-raw-object model b-addr 1 2 32))
+           (a-addr (iso-reserve iso a1 32))
+           (a-obj (format-raw-object model a-addr 1 2 32)))
+      (setf (raw-payload-word model b-obj 0) #xb222
+            (raw-payload-word model a-obj 0) #xa111
+            (aref (root-values r2) 0) b-obj)
+      (let ((wb (register-weak-cell conds b-obj))
+            (wa (register-weak-cell conds a-obj)))
+        (register-finalizer conds b-obj 77)
+        ;; Collect Actor 1 ONLY (a-obj is unreachable, b-obj belongs to Actor 2!)
+        (iso-collect-local iso a1 r1)
+        (check (= +raw-nil+ (weak-cell-value conds wa)))
+        ;; Sibling Actor 2's weak cell AND finalizer are 100% untouched!
+        (check (= b-obj (weak-cell-value conds wb)))
+        (check (= 0 (pending-finalizer-count conds))))))
+  ;; 5. DLG-r CAS-loss, overwrite-unregister, and end-to-end iso-dlg-r-g1-barrier + iso-collect-local!
+  (let* ((domain (make-scoped-protection-domain))
+         (rsize 4096) (rcount 16) (total (* rsize rcount))
+         (mem (make-flat-memory-space total :base 0))
+         (model (make-colored-raw-word-model domain mem 0 total))
+         (rspace (make-region-space model 0 total :region-size rsize :grain 16 :card-size 128))
+         (pub-roots (make-dlg-r-published-roots :capacity 64 :guard-color 2))
+         (wb (make-iso-dlg-r-g1-barrier rspace pub-roots))
+         (rb (make-dlg-r-read-barrier rspace pub-roots))
+         (iso (progn (bind-write-barrier model wb)
+                     (bind-read-barrier model rb)
+                     (make-iso-g1-collector rspace wb :max-eden-regions 2)))
+         (actor (iso-register-actor iso (make-iso-actor :a-dlgr :max-local-regions 2)))
+         (actor-roots (make-vector-roots domain (make-array 4 :initial-element +raw-nil+))))
+    (let* ((pub-addr (g1-reserve iso 32))
+           (pub-obj (format-raw-object model pub-addr 1 2 32))
+           (pub-slot (+ pub-addr 8))
+           (p1-addr (iso-reserve iso actor 32))
+           (p1 (format-raw-object model p1-addr 1 2 32))
+           (p2-addr (iso-reserve iso actor 32))
+           (p2 (format-raw-object model p2-addr 1 2 32)))
+      (declare (ignore pub-obj))
+      (setf (raw-payload-word model p1 0) #xd19001
+            (raw-payload-word model p2 0) #xd19002)
+      ;; Publish p1 into pub-slot -> guarded color=2 & registered in pub-roots!
+      (mutator-store-reference model pub-slot p1)
+      (check (= 1 (dlg-r-published-count pub-roots)))
+      ;; Losing CAS on pub-slot MUST NOT delete p1's existing published-roots entry!
+      (multiple-value-bind (obs won) (mutator-cas-reference model pub-slot +raw-nil+ p2)
+        (declare (ignore obs))
+        (check (not won))
+        ;; Note: failing CAS on a guarded slot triggers rb post-load-heal which promotes p1!
+        ;; So test losing CAS with rb temporarily unbound to isolate write-barrier rollback purity:
+        (check (region-object-public-p rspace (reference-address model p1))))
+      ;; Re-test pure write-barrier CAS rollback on a fresh private object p2 without read-barrier heal:
+      (let* ((pub2-addr (g1-reserve iso 32))
+             (pub2-obj (format-raw-object model pub2-addr 1 2 32))
+             (pub2-slot (+ pub2-addr 8)))
+        (declare (ignore pub2-obj))
+        (setf (slot-value model 'clamsara::read-barrier) nil)
+        (mutator-store-reference model pub2-slot p2)
+        (check (= 1 (dlg-r-published-count pub-roots)))
+        (multiple-value-bind (obs won) (mutator-cas-reference model pub2-slot +raw-nil+ +raw-nil+)
+          (declare (ignore obs))
+          (check (not won))
+          (check (= 1 (dlg-r-published-count pub-roots))))
+        ;; Run iso-collect-local with EMPTY actor-roots: pub-roots MUST keep p2 alive AND relocate+repair pub2-slot!
+        (iso-collect-local iso actor actor-roots)
+        (let ((raw-after (load-reference model pub2-slot)))
+          (check (= 2 (reference-color model raw-after)))
+          (check (/= (reference-address model raw-after) p2-addr))
+          (check (= #xd19002 (raw-payload-word model raw-after 0))))
+        ;; Overwriting pub2-slot with +raw-nil+ unregisters stale entry cleanly!
+        (mutator-store-reference model pub2-slot +raw-nil+)
+        (check (= 0 (dlg-r-published-count pub-roots)))
+        (setf (slot-value model 'clamsara::read-barrier) rb)))))
+
 (defun run ()
   (let ((*checks* 0))
     (test-g1-satb-mixed-and-humongous nil)
@@ -851,4 +1025,5 @@ and Finalizer resurrection + compaction forwarding repair!"
     (test-iso-local-tenuring-and-fast-barriers)
     (test-dlg-r-lazy-guarded-publication)
     (test-g1-iso-unified-tlab-and-conditionals)
+    (test-g1-iso-dlgr-soundness-regressions)
     (report "Clamsara G1 + Iso + DLG-r collector suite")))

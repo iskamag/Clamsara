@@ -159,8 +159,91 @@ CAS heals stale values, off-heap forwarding preserves source headers, epoch grac
     (c4-collect-cycle c4 roots)
     (check (= 0 (collector-live-count c4)))))
 
+(defclass pinned-test-colored-model (colored-raw-word-model)
+  ((pinned-address :initform nil :accessor pinned-test-addr)))
+
+(defmethod evacuation-permitted-p ((m pinned-test-colored-model) ref)
+  (let ((pa (pinned-test-addr m)))
+    (if pa
+        (/= (reference-address m ref) pa)
+        t)))
+
+(defun test-c4-adversarial-regressions ()
+  "Regression tests for C4 soundness counterexamples:
+  1. Pinned surviving object inside a relocating region has its slots remapped BEFORE source
+     retirement & forwarding clear!
+  2. 100%-dead region in C4-FINISH-MARK enforces reader epoch grace BEFORE release!
+  3. C4-WRITE-BARRIER on flat memory rejects mutator stores into relocating source objects!"
+  ;; 1. Pinned object inside a relocating region pointing to a relocated sibling!
+  (let* ((domain (make-scoped-protection-domain))
+         (vm (make-simulated-memory-space :page-size 4096))
+         (rsize 4096) (rcount 6) (total (* rsize rcount))
+         (heap-base #x10000))
+    (reserve-va-range vm heap-base total)
+    (commit-pages vm heap-base total :protection :rw)
+    (let* ((model (make-instance 'pinned-test-colored-model
+                                 :domain domain :space vm :base heap-base :limit (+ heap-base total)))
+           (rspace (make-region-space model heap-base (+ heap-base total)
+                                      :region-size rsize :grain 16 :card-size 128))
+           (lvb (make-c4-lvb-barrier rspace))
+           (c4 (progn (bind-read-barrier model lvb)
+                      (make-c4-collector rspace lvb :reloc-live-percent 95)))
+           (roots (make-vector-roots domain (make-array 4 :initial-element +raw-nil+))))
+      (let* ((sibling (c4-alloc-node c4 (vector +raw-nil+) (vector #x51b1001)))
+             (pinned (c4-alloc-node c4 (vector sibling) (vector #x91a0002)))
+             (sib-old-addr (reference-address model sibling))
+             (pin-addr (reference-address model pinned)))
+        (setf (pinned-test-addr model) pin-addr
+              (aref (root-values roots) 0) pinned)
+        ;; Run full C4 cycle: region 0 is selected for relocation; sibling relocates to region 1
+        ;; while pinned stays in region 0! Pinned's slot MUST be remapped to sibling's NEW address!
+        (c4-collect-cycle c4 roots)
+        (let* ((pin-after (aref (root-values roots) 0))
+               (raw-sib (load-reference model (+ (reference-address model pin-after) 8))))
+          (check (= pin-addr (reference-address model pin-after)))
+          (check (/= sib-old-addr (reference-address model raw-sib)))
+          (check (= #x51b1001 (raw-payload-word model raw-sib 0)))
+          (check (= #x91a0002 (raw-payload-word model pin-after 0)))))))
+  ;; 2. 100%-dead region in C4-FINISH-MARK enforces reader epoch grace!
+  (let* ((domain (make-scoped-protection-domain))
+         (rsize 4096) (rcount 6) (total (* rsize rcount))
+         (space (make-flat-memory-space total :base 0))
+         (model (make-colored-raw-word-model domain space 0 total))
+         (rspace (make-region-space model 0 total :region-size rsize :grain 16 :card-size 128))
+         (lvb (make-c4-lvb-barrier rspace))
+         (wb (make-c4-write-barrier rspace))
+         (c4 (progn (bind-read-barrier model lvb)
+                    (bind-write-barrier model wb)
+                    (make-c4-collector rspace lvb :reloc-live-percent 95)))
+         (roots (make-vector-roots domain (make-array 4 :initial-element +raw-nil+))))
+    ;; Allocate dead garbage (100% dead region!)
+    (dotimes (i 10) (c4-alloc-node c4 (vector +raw-nil+) (vector i)))
+    (c4-start-mark c4 roots)
+    (loop until (c4-mark-terminated-p c4) do (c4-mark-step c4 :budget 256))
+    ;; Active epoch reader MUST block 100%-dead region release in C4-FINISH-MARK!
+    (enter-epoch domain :active-reader)
+    (rejects (c4-finish-mark c4 roots))
+    (check (eq :marking (c4-cycle-phase c4)))
+    (check (= 10 (collector-live-count c4)))
+    (leave-epoch domain :active-reader)
+    ;; Now quiescent -> C4-FINISH-MARK succeeds and reclaims the dead region!
+    (c4-finish-mark c4 roots)
+    (check (= 0 (collector-live-count c4)))
+    (c4-finish-relocate c4 roots)
+    ;; 3. C4-WRITE-BARRIER on flat memory rejects mutator stores into relocating source objects!
+    (let ((live (c4-alloc-node c4 (vector +raw-nil+) (vector #x7777))))
+      (setf (aref (root-values roots) 0) live)
+      (c4-start-mark c4 roots)
+      (loop until (c4-mark-terminated-p c4) do (c4-mark-step c4 :budget 256))
+      (check (plusp (c4-finish-mark c4 roots)))
+      ;; Direct mutator store into stale un-healed source slot during :RELOCATING MUST reject!
+      (rejects (mutator-store-reference model (+ (reference-address model live) 8) +raw-nil+))
+      (c4-finish-relocate c4 roots)
+      (check (= #x7777 (raw-payload-word model (aref (root-values roots) 0) 0))))))
+
 (defun run ()
   (let ((*checks* 0))
     (test-c4-lvb-healing-incremental-update-and-cas)
     (test-c4-multi-cycle-stress)
+    (test-c4-adversarial-regressions)
     (report "Clamsara C4 (LVB, IU, Off-Heap Forwarding, Concurrent Relocate, Epoch/TLB Grace)")))

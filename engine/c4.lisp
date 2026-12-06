@@ -325,7 +325,7 @@ OFF-HEAP-FORWARDING-TABLE. Safe for concurrent mutators and collector threads!"
               (incf (slot-value c4 'relocated-objects))
               dest)
             ;; Lost concurrent relocation race: rewind speculative dest under lock and return winner!
-            (progn
+            (let ((dest-reg (the heap-region dest-reg)))
               (%c4-lock lock)
               (unwind-protect
                    (progn
@@ -436,8 +436,10 @@ OFF-HEAP-FORWARDING-TABLE. Safe for concurrent mutators and collector threads!"
         (c4-cycle-phase c4) :marking)
   (let ((mvis (slot-value c4 'mark-visitor)))
     (when roots (map-root-references roots mvis))
-    (dolist (p (c4-participants c4))
-      (participant-seed-roots p :all mvis)))
+    (let ((parts (c4-participants c4)))
+      (when parts
+        (dolist (p parts)
+          (participant-seed-roots p :all mvis)))))
   (c4-good-color c4))
 
 (defun %c4-rescan-mark-overflow (c4)
@@ -520,8 +522,10 @@ and write-protect relocating source pages (:RO) when the memory space supports p
     (let ((conds (c4-conditionals c4)))
       (when conds
         (resolve-conditionals-for-collector conds c4)))
-    (dolist (p (c4-participants c4))
-      (participant-resolve-conditionals p c4 nil nil nil))
+    (let ((parts (c4-participants c4)))
+      (when parts
+        (dolist (p parts)
+          (participant-resolve-conditionals p c4 nil nil nil))))
     ;; 3. Tally per-region live bytes & classify 100%-dead vs relocating regions (non-destructive!)
     (stratum-clear live-bytes-st)
     (stratum-clear reloc-regs)
@@ -663,7 +667,8 @@ retiring source regions and clearing OFF-HEAP-FORWARDING-TABLE!"
                     (setf has-pinned t)
                     (return)))
                 (when has-pinned
-                  (let ((protected-p (slot-value c4 'reloc-pages-protected-p)))
+                  (let ((protected-p (and (slot-value c4 'reloc-pages-protected-p)
+                                          space (typep space 'page-protection-capability))))
                     (when protected-p
                       (protect-pages space (region-base r) (region-space-size rspace) :rw))
                     (setf (slot-value c4 'remapping-pinned-p) t)
@@ -678,8 +683,10 @@ retiring source regions and clearing OFF-HEAP-FORWARDING-TABLE!"
                         (protect-pages space (region-base r) (region-space-size rspace) :ro))))))))))
     (when (c4-conditionals c4)
       (participant-repair-forwarded (c4-conditionals c4) model fwd))
-    (dolist (p (c4-participants c4))
-      (participant-repair-forwarded p model fwd))
+    (let ((parts (c4-participants c4)))
+      (when parts
+        (dolist (p parts)
+          (participant-repair-forwarded p model fwd))))
     ;; 3. GRACE BEFORE ERASURE: reader epoch quiescence + optional cross-core TLB shootdown!
     ;;    If any reader holds a prior epoch, signals EPOCH-QUIESCENCE-ERROR BEFORE retiring sources!
     (if (and space (typep space 'tlb-shootdown-capability))
@@ -690,7 +697,8 @@ retiring source regions and clearing OFF-HEAP-FORWARDING-TABLE!"
         (advance-and-await-epoch domain c4))
     ;; 4. Restore :RW protection and retire source regions whose objects were all relocated!
     (let ((reclaimed 0)
-          (protected-p (slot-value c4 'reloc-pages-protected-p)))
+          (protected-p (and (slot-value c4 'reloc-pages-protected-p)
+                            space (typep space 'page-protection-capability))))
       (dotimes (i (length regions))
         (when (= 1 (stratum-ref reloc-regs i))
           (let* ((r (region-at regions i))

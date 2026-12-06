@@ -3,7 +3,8 @@
         #:clamsara.memory-protocol #:clamsara.regions #:clamsara.concurrency)
   (:export
    #:+c4-color-marked0+ #:+c4-color-marked1+
-   #:c4-lvb-barrier #:make-c4-lvb-barrier
+   #:c4-lvb-barrier #:make-c4-lvb-barrier #:c4-lvb-reader-actor
+   #:c4-write-barrier #:make-c4-write-barrier
    #:c4-lvb-heals #:c4-lvb-slot-cas-heals #:c4-lvb-coop-relocations #:c4-lvb-iu-marks
    #:c4-collector #:make-c4-collector
    #:c4-space #:c4-barrier #:c4-forwarding #:c4-conditionals

@@ -336,9 +336,120 @@ and pending finalizers whose targets were forwarded (in-header or off-heap forwa
             (aref ps i) (%conditional-repair-word model (aref ps i) forwarding))))
   (values))
 
+;;; ---------------------------------------------------------------------------
+;;; Zero-Consing Generic Collector Protocol for Stratified Conditional Resolution
+;;; (Eliminates hot-path closures on Mezzano & Snowgrave-closed collectors!)
+;;; ---------------------------------------------------------------------------
+(defgeneric collector-word-live-p (collector address)
+  (:documentation "Return true iff heap object at ADDRESS is currently marked live in COLLECTOR."))
+(defgeneric collector-mark-word (collector address)
+  (:documentation "Mark heap object at ADDRESS live in COLLECTOR (and enqueue for tracing if newly marked)."))
+(defgeneric collector-drain-mark-work (collector)
+  (:documentation "Drain all pending mark work in COLLECTOR until termination."))
+
+(defun %clear-dead-weaks-for-collector (reg model collector)
+  (let ((wt (conditional-weak-targets reg))
+        (wa (conditional-weak-active reg))
+        (wn (conditional-weak-count reg))
+        (nw (conditional-nil-word reg)))
+    (dotimes (i wn)
+      (when (= 1 (sbit wa i))
+        (multiple-value-bind (addr ptr) (reference-address model (aref wt i))
+          (when (and ptr (not (collector-word-live-p collector addr)))
+            (setf (sbit wa i) 0
+                  (aref wt i) nw)))))))
+
+(defun %ephemeron-fixed-point-for-collector (reg model collector)
+  (let ((ek (conditional-eph-keys reg))
+        (ev (conditional-eph-vals reg))
+        (ea (conditional-eph-active reg))
+        (en (conditional-eph-count reg)))
+    (loop
+      (let ((progressed nil))
+        (dotimes (i en)
+          (when (= 1 (sbit ea i))
+            (multiple-value-bind (kaddr kptr) (reference-address model (aref ek i))
+              (when (or (not kptr) (collector-word-live-p collector kaddr))
+                (multiple-value-bind (vaddr vptr) (reference-address model (aref ev i))
+                  (when (and vptr (not (collector-word-live-p collector vaddr)))
+                    (collector-mark-word collector vaddr)
+                    (setf progressed t)))))))
+        (unless progressed (return))
+        (collector-drain-mark-work collector)))))
+
+(defun resolve-conditionals-for-collector (reg collector)
+  "Zero-allocation exact stratified conditional liveness resolution dispatched directly
+on COLLECTOR (zero closures; identical L vs S semantics to RESOLVE-CONDITIONALS)."
+  (let ((model (collector-model collector))
+        (nw (conditional-nil-word reg)))
+    (let ((pt (conditional-pending-targets reg))
+          (ps (conditional-pending-support reg))
+          (pn (conditional-pending-count reg)))
+      (dotimes (i pn)
+        (multiple-value-bind (addr ptr) (reference-address model (aref pt i))
+          (when (and ptr (not (collector-word-live-p collector addr)))
+            (collector-mark-word collector addr)))
+        (multiple-value-bind (saddr sptr) (reference-address model (aref ps i))
+          (when (and sptr (not (collector-word-live-p collector saddr)))
+            (collector-mark-word collector saddr)))))
+    (let ((fs (conditional-fin-support reg))
+          (fa (conditional-fin-active reg))
+          (fn (conditional-fin-count reg)))
+      (dotimes (i fn)
+        (when (= 1 (sbit fa i))
+          (multiple-value-bind (addr ptr) (reference-address model (aref fs i))
+            (when (and ptr (not (collector-word-live-p collector addr)))
+              (collector-mark-word collector addr))))))
+    (collector-drain-mark-work collector)
+    ;; Phase A: Hayes ephemeron fixed point -> logical liveness L
+    (%ephemeron-fixed-point-for-collector reg model collector)
+    ;; Policy :WEAK-BEFORE-FINALIZER freezes weak judgment against L
+    (when (eq (conditional-weak-policy reg) :weak-before-finalizer)
+      (%clear-dead-weaks-for-collector reg model collector))
+    ;; Phase B: Finalizer discovery & resurrection -> physical survivors S
+    (let ((ft (conditional-fin-targets reg))
+          (fg (conditional-fin-tags reg))
+          (fs (conditional-fin-support reg))
+          (fa (conditional-fin-active reg))
+          (fn (conditional-fin-count reg))
+          (resurrected nil))
+      (dotimes (i fn)
+        (when (= 1 (sbit fa i))
+          (let ((tw (aref ft i))
+                (sw (aref fs i)))
+            (multiple-value-bind (addr ptr) (reference-address model tw)
+              (when (and ptr (not (collector-word-live-p collector addr)))
+                (setf (sbit fa i) 0
+                      (aref ft i) nw
+                      (aref fs i) nw)
+                (queue-pending-finalizer reg tw (aref fg i) sw)
+                (collector-mark-word collector addr)
+                (setf resurrected t))))))
+      (when resurrected
+        (collector-drain-mark-work collector)
+        (%ephemeron-fixed-point-for-collector reg model collector)))
+    ;; Policy :WEAK-AFTER-FINALIZER clears dead weaks against S
+    (when (eq (conditional-weak-policy reg) :weak-after-finalizer)
+      (%clear-dead-weaks-for-collector reg model collector))
+    ;; Clear dead ephemerons against S
+    (let ((ek (conditional-eph-keys reg))
+          (ev (conditional-eph-vals reg))
+          (ea (conditional-eph-active reg))
+          (en (conditional-eph-count reg)))
+      (dotimes (i en)
+        (when (= 1 (sbit ea i))
+          (multiple-value-bind (kaddr kptr) (reference-address model (aref ek i))
+            (when (and kptr (not (collector-word-live-p collector kaddr)))
+              (setf (sbit ea i) 0
+                    (aref ek i) nw
+                    (aref ev i) nw)))))))
+  (values))
+
 ;;; REFERENCE-PARTICIPANT methods on CONDITIONAL-REGISTRY
 (defmethod participant-resolve-conditionals ((reg conditional-registry) collector live-p-fn mark-fn drain-fn)
-  (resolve-conditionals reg (collector-model collector) live-p-fn mark-fn drain-fn))
+  (if (and (null live-p-fn) (null mark-fn) (null drain-fn))
+      (resolve-conditionals-for-collector reg collector)
+      (resolve-conditionals reg (collector-model collector) live-p-fn mark-fn drain-fn)))
 
 (defmethod participant-repair-forwarded ((reg conditional-registry) model forwarding)
   (conditionals-repair-forwarded reg model forwarding))

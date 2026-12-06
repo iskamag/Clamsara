@@ -121,6 +121,9 @@ via SATB backup trace sharing the SAME coalescing barrier, plus L/S conditionals
         (check (= +rc-stuck+ (lxr-object-rc lxr stuck)))
         ;; Unreachable cycle x<->y is still retained under pure RC (sound!).
         (check (collector-contains-start-p lxr (reference-address model x)))
+        ;; Active finalizer target `dying-fin` was NOT prematurely freed by RC!
+        (check (collector-contains-start-p lxr (reference-address model dying-fin)))
+        (check (= #xf1a1 (raw-payload-word model dying-fin 0)))
         ;; Now run Concurrent SATB Backup Trace interleaved with mutator overwriting keep[0]!
         (lxr-start-backup-trace lxr roots)
         ;; Mutator overwrites keep[0] (satb-saved -> +raw-nil+) during backup trace!
@@ -138,9 +141,11 @@ via SATB backup trace sharing the SAME coalescing barrier, plus L/S conditionals
         (check (= 1 (lxr-object-rc lxr stuck)))
         ;; SATB preserved `satb-saved` through the concurrent overwrite!
         (check (collector-contains-start-p lxr (reference-address model satb-saved)))
-        ;; Weak-before-finalizer (L): weak cell to dying-fin cleared while finalizer resurrected it!
+        ;; Weak-before-finalizer (L): weak cell to dying-fin cleared while finalizer GENUINELY resurrected it!
         (check (= +raw-nil+ (weak-cell-value conds w-fin)))
         (check (= 1 (pending-finalizer-count conds)))
+        (check (collector-contains-start-p lxr (reference-address model dying-fin)))
+        (check (= #xf1a1 (raw-payload-word model dying-fin 0)))
         ;; Drop h1 -> now that `stuck` is unstuck (RC=1), next pure RC pause frees BOTH h1 and stuck!
         (setf (aref (root-values roots) 0) +raw-nil+)
         (rc-pause lxr roots)

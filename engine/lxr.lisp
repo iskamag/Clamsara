@@ -37,9 +37,25 @@
   (collector-domain (slot-value v 'collector)))
 
 ;;; 2. LXR Object-Level Coalescing Write Barrier
+(defun %lxr-lock (lock)
+  (declare (type (simple-array (unsigned-byte 64) (1)) lock))
+  (loop
+    (when (and (zerop (aref lock 0))
+               (= 0 (cas-u64-vector lock 0 0 1)))
+      (memory-fence-primitive :acquire)
+      (return))))
+
+(defun %lxr-unlock (lock)
+  (declare (type (simple-array (unsigned-byte 64) (1)) lock))
+  (memory-fence-primitive :release)
+  (cas-u64-vector lock 0 1 0)
+  (values))
+
 (defclass lxr-coalescing-barrier (write-barrier)
   ((space :type immix-allocator :initarg :space :reader lxr-barrier-space)
    (logged-bits :type shared-host-bit-stratum :initarg :logged-bits :reader lxr-barrier-logged-bits)
+   (buf-lock :type (simple-array (unsigned-byte 64) (1))
+             :initform (make-array 1 :element-type '(unsigned-byte 64) :initial-element 0))
    (mod-buffer :type (simple-array (unsigned-byte 64) (*)) :initarg :mod-buffer)
    (mod-count :type fixnum :initform 0 :accessor %lxr-mod-count)
    (dec-buffer :type (simple-array (unsigned-byte 64) (*)) :initarg :dec-buffer)
@@ -85,28 +101,6 @@
 (defun %lxr-in-immix-p (immix addr)
   (and (<= (allocator-base immix) addr) (< addr (allocator-limit immix))))
 
-(defmethod visit-reference ((v lxr-snapshot-visitor) owner location)
-  "Snapshot every outgoing heap pointer of the modified object into DEC-BUFFER (and SATB if tracing)."
-  (let* ((b (slot-value v 'barrier))
-         (model (slot-value v 'model))
-         (immix (lxr-barrier-space b))
-         (val (load-reference owner location)))
-    (multiple-value-bind (dst-addr ptr) (reference-address model val)
-      (when (and ptr (%lxr-in-immix-p immix dst-addr))
-        (let ((db (slot-value b 'dec-buffer))
-              (dc (%lxr-dec-count b)))
-          (when (>= dc (length db))
-            (error 'clamsara-error :message "LXR dec-buffer capacity exhausted"))
-          (setf (aref db dc) dst-addr
-                (%lxr-dec-count b) (1+ dc)))
-        (when (%lxr-tracing-active-p b)
-          (let ((sb (slot-value b 'satb-buffer))
-                (sc (%lxr-satb-count b)))
-            (when (< sc (length sb))
-              (setf (aref sb sc) dst-addr
-                    (%lxr-satb-count b) (1+ sc)))))))
-    val))
-
 (defmethod record-reference-pre-store ((b lxr-coalescing-barrier) (model object-model)
                                        location old-value new-value)
   "Object-level coalescing barrier: on first mutation to SRC-OBJECT in an epoch
@@ -124,12 +118,16 @@
                   (incf (lxr-barrier-snapshots b))
                   (map-object-references model (reference-at model obj-start)
                                          (slot-value b 'snapshot-visitor))
-                  (let ((mb (slot-value b 'mod-buffer))
-                        (mc (%lxr-mod-count b)))
-                    (when (>= mc (length mb))
-                      (error 'clamsara-error :message "LXR mod-buffer capacity exhausted"))
-                    (setf (aref mb mc) obj-start
-                          (%lxr-mod-count b) (1+ mc))))
+                  (let ((lock (slot-value b 'buf-lock)))
+                    (%lxr-lock lock)
+                    (unwind-protect
+                         (let ((mb (slot-value b 'mod-buffer))
+                               (mc (%lxr-mod-count b)))
+                           (when (>= mc (length mb))
+                             (error 'clamsara-error :message "LXR mod-buffer capacity exhausted"))
+                           (setf (aref mb mc) obj-start
+                                 (%lxr-mod-count b) (1+ mc)))
+                      (%lxr-unlock lock))))
                 ;; Already logged (or newborn in birth epoch): 0 barrier work!
                 (incf (lxr-barrier-coalesced-skips b))))))))
   (values))
@@ -154,6 +152,7 @@
    (newborn-count :type fixnum :initform 0)
    (zero-work :type (simple-array (unsigned-byte 64) (*)) :initarg :zero-work)
    (zero-count :type fixnum :initform 0)
+   (zero-overflow :type boolean :initform nil)
    ;; Lock-free work-packet pool & termination for concurrent SATB backup trace
    (trace-pool :type work-packet-pool :initarg :trace-pool)
    (trace-term :type termination-coordinator :initarg :trace-term)
@@ -249,9 +248,10 @@
   (declare (type (unsigned-byte 64) addr))
   (let ((zw (slot-value lxr 'zero-work))
         (zc (slot-value lxr 'zero-count)))
-    (when (< zc (length zw))
-      (setf (aref zw zc) addr
-            (slot-value lxr 'zero-count) (1+ zc)))))
+    (if (< zc (length zw))
+        (setf (aref zw zc) addr
+              (slot-value lxr 'zero-count) (1+ zc))
+        (setf (slot-value lxr 'zero-overflow) t))))
 
 (defmethod visit-reference ((v lxr-inc-visitor) owner location)
   (let* ((lxr (slot-value v 'collector))
@@ -338,30 +338,51 @@
          (inc-v (slot-value lxr 'inc-visitor))
          (pin-v (slot-value lxr 'pin-visitor)))
     (begin-collection-mutation lxr)
-    (setf (slot-value lxr 'zero-count) 0)
+    (setf (slot-value lxr 'zero-count) 0
+          (slot-value lxr 'zero-overflow) nil)
     ;; 1. Flip double-buffered root-pins: back = previous epoch roots, front = current roots!
     (flip-stratum pins-pair)
     (let ((cur-pins (pair-front pins-pair))
           (prev-pins (pair-back pins-pair)))
       (stratum-clear cur-pins)
       (when roots (map-root-references roots pin-v))
-      ;; Pin pending finalizers & active callback support roots so RC never frees them!
+      ;; Pin pending finalizers (targets + support), active finalizers (targets + support so RC
+      ;; never destroys an object before its finalizer fires!), and live ephemeron values!
       (let ((conds (lxr-conditionals lxr)))
         (when conds
           (let ((pt (conditional-pending-targets conds))
+                (ps (conditional-pending-support conds))
                 (pn (conditional-pending-count conds))
+                (ft (conditional-fin-targets conds))
                 (fs (conditional-fin-support conds))
                 (fa (conditional-fin-active conds))
-                (fn (conditional-fin-count conds)))
+                (fn (conditional-fin-count conds))
+                (ek (conditional-eph-keys conds))
+                (ev (conditional-eph-vals conds))
+                (ea (conditional-eph-active conds))
+                (en (conditional-eph-count conds)))
             (dotimes (i pn)
               (multiple-value-bind (a p) (reference-address model (aref pt i))
-                (when (and p (%lxr-in-immix-p immix a))
+                (when (and p (%lxr-in-immix-p immix a) (immix-current-start-p immix a))
+                  (setf (stratum-ref cur-pins (%lxr-grain-index immix a)) 1)))
+              (multiple-value-bind (a p) (reference-address model (aref ps i))
+                (when (and p (%lxr-in-immix-p immix a) (immix-current-start-p immix a))
                   (setf (stratum-ref cur-pins (%lxr-grain-index immix a)) 1))))
             (dotimes (i fn)
               (when (= 1 (sbit fa i))
+                (multiple-value-bind (a p) (reference-address model (aref ft i))
+                  (when (and p (%lxr-in-immix-p immix a) (immix-current-start-p immix a))
+                    (setf (stratum-ref cur-pins (%lxr-grain-index immix a)) 1)))
                 (multiple-value-bind (a p) (reference-address model (aref fs i))
-                  (when (and p (%lxr-in-immix-p immix a))
-                    (setf (stratum-ref cur-pins (%lxr-grain-index immix a)) 1))))))))
+                  (when (and p (%lxr-in-immix-p immix a) (immix-current-start-p immix a))
+                    (setf (stratum-ref cur-pins (%lxr-grain-index immix a)) 1)))))
+            (dotimes (i en)
+              (when (= 1 (sbit ea i))
+                (multiple-value-bind (ka kp) (reference-address model (aref ek i))
+                  (when (or (not kp) (and (%lxr-in-immix-p immix ka) (immix-current-start-p immix ka)))
+                    (multiple-value-bind (va vp) (reference-address model (aref ev i))
+                      (when (and vp (%lxr-in-immix-p immix va) (immix-current-start-p immix va))
+                        (setf (stratum-ref cur-pins (%lxr-grain-index immix va)) 1))))))))))
       ;; 2. Apply +1 increments for newborns & modified objects, re-arming logged-bits -> 0!
       (let ((nb (slot-value lxr 'newborn-buffer))
             (nc (slot-value lxr 'newborn-count)))
@@ -402,13 +423,52 @@
             (when (zerop (stratum-ref cur-pins idx))
               (%lxr-push-zero lxr (+ base (ash idx gshift)))))))
       (retire-stratum prev-pins))
-    ;; 5. Cascading zero-RC reclamation (leaves stuck RC=3 and cycles soundly intact!)
+    ;; 5. Cascading zero-RC reclamation (with overflow rescan; leaves stuck RC=3 & cycles intact!)
     (let ((before (lxr-rc-reclaimed lxr)))
-      (loop while (plusp (slot-value lxr 'zero-count)) do
-        (let* ((idx (1- (slot-value lxr 'zero-count)))
-               (addr (aref (slot-value lxr 'zero-work) idx)))
-          (setf (slot-value lxr 'zero-count) idx)
-          (%lxr-reclaim-zero-object lxr addr)))
+      (loop
+        (loop while (plusp (slot-value lxr 'zero-count)) do
+          (let* ((idx (1- (slot-value lxr 'zero-count)))
+                 (addr (aref (slot-value lxr 'zero-work) idx)))
+            (setf (slot-value lxr 'zero-count) idx)
+            (%lxr-reclaim-zero-object lxr addr)))
+        (unless (slot-value lxr 'zero-overflow)
+          (return))
+        (setf (slot-value lxr 'zero-overflow) nil)
+        (let ((starts (slot-value immix 'clamsara::starts))
+              (pins (pair-front pins-pair))
+              (base (allocator-base immix))
+              (gshift (slot-value immix 'clamsara::grain-shift)))
+          (loop for idx = (position 1 starts) then (position 1 starts :start (1+ idx))
+                while idx do
+            (when (and (zerop (stratum-ref rc idx))
+                       (zerop (stratum-ref pins idx)))
+              (%lxr-push-zero lxr (+ base (ash idx gshift)))))))
+      ;; 5b. Clear weak cells & ephemerons whose target/key was just reclaimed by RC!
+      (let ((conds (lxr-conditionals lxr)))
+        (when (and conds (> (lxr-rc-reclaimed lxr) before))
+          (let ((nw (conditional-nil-word conds))
+                (wt (conditional-weak-targets conds))
+                (wa (conditional-weak-active conds))
+                (wn (conditional-weak-count conds))
+                (ek (conditional-eph-keys conds))
+                (ev (conditional-eph-vals conds))
+                (ea (conditional-eph-active conds))
+                (en (conditional-eph-count conds)))
+            (dotimes (i wn)
+              (when (= 1 (sbit wa i))
+                (multiple-value-bind (addr ptr) (reference-address model (aref wt i))
+                  (when (and ptr (%lxr-in-immix-p immix addr)
+                             (not (immix-current-start-p immix addr)))
+                    (setf (sbit wa i) 0
+                          (aref wt i) nw)))))
+            (dotimes (i en)
+              (when (= 1 (sbit ea i))
+                (multiple-value-bind (kaddr kptr) (reference-address model (aref ek i))
+                  (when (and kptr (%lxr-in-immix-p immix kaddr)
+                             (not (immix-current-start-p immix kaddr)))
+                    (setf (sbit ea i) 0
+                          (aref ek i) nw
+                          (aref ev i) nw))))))))
       ;; 6. Project surviving starts to Immix lines for immediate free-run recycling!
       (when (> (lxr-rc-reclaimed lxr) before)
         (%lxr-rebuild-immix-lines lxr)))
@@ -450,6 +510,40 @@
         (%lxr-trace-push lxr addr)
         t))))
 
+(defmethod visit-reference ((v lxr-snapshot-visitor) owner location)
+  "Snapshot every outgoing heap pointer of the modified object into DEC-BUFFER (and SATB if tracing;
+overflowing SATB marks directly into MARK-BITS/TRACE-POOL so no live edge is ever silently dropped!)."
+  (let* ((b (slot-value v 'barrier))
+         (model (slot-value v 'model))
+         (immix (lxr-barrier-space b))
+         (val (load-reference owner location)))
+    (multiple-value-bind (dst-addr ptr) (reference-address model val)
+      (when (and ptr (%lxr-in-immix-p immix dst-addr))
+        (let ((lock (slot-value b 'buf-lock))
+              (satb-overflow-p nil))
+          (%lxr-lock lock)
+          (unwind-protect
+               (progn
+                 (let ((db (slot-value b 'dec-buffer))
+                       (dc (%lxr-dec-count b)))
+                   (when (>= dc (length db))
+                     (error 'clamsara-error :message "LXR dec-buffer capacity exhausted"))
+                   (setf (aref db dc) dst-addr
+                         (%lxr-dec-count b) (1+ dc)))
+                 (when (%lxr-tracing-active-p b)
+                   (let ((sb (slot-value b 'satb-buffer))
+                         (sc (%lxr-satb-count b)))
+                     (if (< sc (length sb))
+                         (setf (aref sb sc) dst-addr
+                               (%lxr-satb-count b) (1+ sc))
+                         (setf satb-overflow-p t)))))
+            (%lxr-unlock lock))
+          (when satb-overflow-p
+            (let ((owner-lxr (barrier-collector b)))
+              (when owner-lxr
+                (%lxr-mark-addr owner-lxr dst-addr)))))))
+    val))
+
 (defmethod visit-reference ((v lxr-trace-visitor) owner location)
   (let* ((lxr (slot-value v 'collector))
          (model (collector-model lxr))
@@ -460,27 +554,67 @@
 
 (defun %lxr-drain-satb-buffer (lxr)
   (let* ((b (lxr-barrier lxr))
-         (sb (slot-value b 'satb-buffer))
-         (sc (%lxr-satb-count b)))
-    (setf (%lxr-satb-count b) 0)
-    (dotimes (i sc)
-      (%lxr-mark-addr lxr (aref sb i)))))
+         (lock (slot-value b 'buf-lock))
+         (sb (slot-value b 'satb-buffer)))
+    (loop
+      (let ((addr nil))
+        (%lxr-lock lock)
+        (unwind-protect
+             (let ((sc (%lxr-satb-count b)))
+               (when (plusp sc)
+                 (let ((idx (1- sc)))
+                   (setf addr (aref sb idx)
+                         (%lxr-satb-count b) idx))))
+          (%lxr-unlock lock))
+        (unless addr (return))
+        (%lxr-mark-addr lxr addr)))))
+
+(defun %lxr-rescan-trace-overflow (lxr)
+  "Fallback mark-bitmap rescan when WORK-PACKET-POOL overflows during backup trace."
+  (let* ((immix (lxr-space lxr))
+         (model (collector-model lxr))
+         (tvis (slot-value lxr 'trace-visitor))
+         (mb (slot-value lxr 'mark-bits))
+         (base (allocator-base immix))
+         (gshift (slot-value immix 'clamsara::grain-shift)))
+    (setf (slot-value lxr 'trace-overflow) nil)
+    (dotimes (i (stratum-cell-count mb))
+      (when (= 1 (stratum-ref mb i))
+        (let ((addr (+ base (ash i gshift))))
+          (when (immix-current-start-p immix addr)
+            (map-object-references model (reference-at model addr) tvis)))))))
 
 (defun lxr-start-backup-trace (lxr roots)
-  "Begin concurrent SATB cycle & stuck-RC backup trace sharing LXR's coalescing barrier."
-  (let ((mb (slot-value lxr 'mark-bits))
-        (b (lxr-barrier lxr)))
+  "Begin concurrent SATB cycle & stuck-RC backup trace sharing LXR's coalescing barrier.
+Snapshots ALL currently pre-logged objects (NEWBORN-BUFFER and MOD-BUFFER) at T0 so
+Yuasa's SATB invariant holds 100% even for objects whose LOGGED-BIT was already 1!"
+  (let ((immix (lxr-space lxr))
+        (model (collector-model lxr))
+        (mb (slot-value lxr 'mark-bits))
+        (b (lxr-barrier lxr))
+        (tvis (slot-value lxr 'trace-visitor)))
     (when (eq (stratum-phase mb) :open) (seal-stratum mb))
     (stratum-clear mb)
     (reset-pending (slot-value lxr 'trace-pool))
     (setf (slot-value lxr 'trace-overflow) nil
           (%lxr-satb-count b) 0
           (%lxr-tracing-active-p b) t)
-    ;; Seed roots + current newborns!
-    (when roots (map-root-references roots (slot-value lxr 'trace-visitor)))
+    ;; 1. Seed roots at T0!
+    (when roots (map-root-references roots tvis))
+    ;; 2. Mark & scan all newborns (logged-bit=1) and scan all pre-modified objects (logged-bit=1) at T0!
     (let ((nb (slot-value lxr 'newborn-buffer))
           (nc (slot-value lxr 'newborn-count)))
-      (dotimes (i nc) (%lxr-mark-addr lxr (aref nb i))))
+      (dotimes (i nc)
+        (let ((addr (aref nb i)))
+          (when (immix-current-start-p immix addr)
+            (%lxr-mark-addr lxr addr)
+            (map-object-references model (reference-at model addr) tvis)))))
+    (let ((modb (slot-value b 'mod-buffer))
+          (modc (%lxr-mod-count b)))
+      (dotimes (i modc)
+        (let ((addr (aref modb i)))
+          (when (immix-current-start-p immix addr)
+            (map-object-references model (reference-at model addr) tvis)))))
     t))
 
 (defun lxr-trace-step (lxr &key (budget 256))
@@ -498,12 +632,40 @@
            (%lxr-drain-satb-buffer lxr)
            (loop while (< steps budget) do
              (multiple-value-bind (addr ok) (pop-pending (slot-value lxr 'trace-pool))
-               (unless ok (return))
-               (when (immix-current-start-p immix addr)
-                 (map-object-references model (reference-at model addr) tvis))
-               (incf steps))))
+               (unless ok
+                 (if (slot-value lxr 'trace-overflow)
+                     (%lxr-rescan-trace-overflow lxr)
+                     (return)))
+               (when ok
+                 (when (immix-current-start-p immix addr)
+                   (map-object-references model (reference-at model addr) tvis))
+                 (incf steps)))))
       (worker-leave term))
     steps))
+
+(defun %lxr-drain-trace-work (lxr)
+  (let ((b (lxr-barrier lxr)))
+    (loop
+      (%lxr-drain-satb-buffer lxr)
+      (let ((did (lxr-trace-step lxr :budget 1024)))
+        (when (and (zerop did)
+                   (zerop (%lxr-satb-count b))
+                   (not (slot-value lxr 'trace-overflow))
+                   (work-terminated-p (slot-value lxr 'trace-term)))
+          (return)))))
+  (values))
+
+;;; Zero-Consing Conditional Resolution Protocol on LXR-COLLECTOR
+(defmethod collector-word-live-p ((lxr lxr-collector) address)
+  (let ((immix (lxr-space lxr)))
+    (and (%lxr-in-immix-p immix address)
+         (= 1 (stratum-ref (slot-value lxr 'mark-bits) (%lxr-grain-index immix address))))))
+
+(defmethod collector-mark-word ((lxr lxr-collector) address)
+  (%lxr-mark-addr lxr address))
+
+(defmethod collector-drain-mark-work ((lxr lxr-collector))
+  (%lxr-drain-trace-work lxr))
 
 (defun %lxr-finish-backup-trace-body (lxr roots)
   (let* ((immix (lxr-space lxr))
@@ -519,27 +681,13 @@
          (base (allocator-base immix))
          (gshift (slot-value immix 'clamsara::grain-shift)))
     (begin-collection-mutation lxr)
-    ;; Final root + SATB closure
+    ;; Final root + SATB closure (zero closures!)
     (when roots (map-root-references roots tvis))
-    (labels ((drain-all ()
-               (loop
-                 (%lxr-drain-satb-buffer lxr)
-                 (let ((did (lxr-trace-step lxr :budget 1024)))
-                   (when (and (zerop did)
-                              (zerop (%lxr-satb-count b))
-                              (work-terminated-p (slot-value lxr 'trace-term)))
-                     (return))))))
-      (drain-all)
-      ;; Unified L/S conditionals!
-      (let ((conds (lxr-conditionals lxr)))
-        (when conds
-          (resolve-conditionals
-           conds model
-           (lambda (addr)
-             (and (%lxr-in-immix-p immix addr)
-                  (= 1 (stratum-ref mb (%lxr-grain-index immix addr)))))
-           (lambda (addr) (%lxr-mark-addr lxr addr))
-           #'drain-all))))
+    (%lxr-drain-trace-work lxr)
+    ;; Zero-consing unified L/S conditionals!
+    (let ((conds (lxr-conditionals lxr)))
+      (when conds
+        (resolve-conditionals-for-collector conds lxr)))
     ;; Turn off SATB capture, sweep unreachable cycles & dead stuck-RC objects!
     (setf (%lxr-tracing-active-p b) nil
           (%lxr-mod-count b) 0

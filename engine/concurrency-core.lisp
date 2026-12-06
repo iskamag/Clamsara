@@ -38,7 +38,8 @@
    #:register-weak-cell #:weak-cell-value #:unregister-weak-cell
    #:register-ephemeron #:ephemeron-entry #:unregister-ephemeron
    #:register-finalizer #:pending-finalizer-count #:queue-pending-finalizer #:pop-pending-finalizer
-   #:resolve-conditionals #:conditionals-repair-forwarded))
+   #:collector-word-live-p #:collector-mark-word #:collector-drain-mark-work
+   #:resolve-conditionals #:resolve-conditionals-for-collector #:conditionals-repair-forwarded))
 (in-package #:clamsara.concurrency)
 
 ;;; ---------------------------------------------------------------------------

@@ -88,11 +88,13 @@ CAS heals stale values, off-heap forwarding preserves source headers, epoch grac
                  (l-old (load-reference model (+ h-old-addr 8))))
             ;; Relocate objects concurrently
             (c4-relocate-step c4 :budget 16)
-            ;; Source header is 100% UNTOUCHED (nondestructive off-heap forwarding)!
+            ;; Source header is 100% UNTOUCHED (nondestructive off-heap forwarding)
+            ;; AND relocating source region is :RO page-protected against silent lost updates!
             (check (= h-old-hdr (mem-u64 vm h-old-addr)))
-            ;; Test mutator load of stale pre-relocation pointer inside a writable slot:
-            (let* ((probe-slot (+ (reference-address model (aref (root-values roots) 1)) 8)))
-              (store-reference model probe-slot l-old)
+            (rejects (store-reference model (+ h-old-addr 8) +raw-nil+))
+            ;; Test mutator CAS healing on a writable live object holding stale pre-relocation pointer:
+            (let* ((probe-obj (c4-alloc-node c4 (vector l-old) (vector #x9999)))
+                   (probe-slot (+ (reference-address model probe-obj) 8)))
               ;; Losing CAS on stale pointer heals observed value via LVB!
               (multiple-value-bind (obs won) (mutator-cas-reference model probe-slot 999 +raw-nil+)
                 (check (not won))

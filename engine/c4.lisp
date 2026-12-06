@@ -19,15 +19,16 @@
 (defclass c4-lvb-barrier (read-barrier)
   ((space :type region-space :initarg :space :reader c4-lvb-space)
    (owner-collector :type t :initform nil :accessor c4-lvb-owner)
+   (reader-actor :initarg :reader-actor :initform :c4-mutator :accessor c4-lvb-reader-actor)
    (heals :type (integer 0 *) :initform 0 :accessor c4-lvb-heals)
    (slot-cas-heals :type (integer 0 *) :initform 0 :accessor c4-lvb-slot-cas-heals)
    (coop-relocations :type (integer 0 *) :initform 0 :accessor c4-lvb-coop-relocations)
    (iu-marks :type (integer 0 *) :initform 0 :accessor c4-lvb-iu-marks)))
 
-(defun make-c4-lvb-barrier (rspace)
+(defun make-c4-lvb-barrier (rspace &key (reader-actor :c4-mutator))
   (unless (typep rspace 'region-space)
     (error 'clamsara-error :message "C4 LVB barrier requires a REGION-SPACE"))
-  (make-instance 'c4-lvb-barrier :allocator rspace :space rspace))
+  (make-instance 'c4-lvb-barrier :allocator rspace :space rspace :reader-actor reader-actor))
 
 (defmethod barrier-tier ((b c4-lvb-barrier)) :inline)
 (defmethod barrier-fast-spec ((b c4-lvb-barrier))
@@ -36,6 +37,63 @@
   (eq (c4-lvb-space b) a))
 (defmethod read-barrier-covers-model-p ((b c4-lvb-barrier) (m object-model))
   (eq (allocator-model (c4-lvb-space b)) m))
+
+(defmethod barrier-pre-load-admit ((b c4-lvb-barrier) (model object-model) location)
+  "Enter reader epoch BEFORE executing the raw load so concurrent C4 region reclamation/forwarding
+clearing cannot race with an in-flight load+heal!"
+  (declare (ignore model location))
+  (let ((domain (allocator-domain (c4-lvb-space b))))
+    (when (typep domain 'epoch-domain)
+      (enter-epoch domain (c4-lvb-reader-actor b))
+      :epoch-entered)))
+
+(defmethod barrier-post-load-release ((b c4-lvb-barrier) (model object-model) location token)
+  "Leave reader epoch cleanly after LVB load+heal finishes or unwinds."
+  (declare (ignore model location))
+  (when (eq token :epoch-entered)
+    (leave-epoch (allocator-domain (c4-lvb-space b)) (c4-lvb-reader-actor b)))
+  (values))
+
+;;; 1b. Optional C4 Write-Protection Barrier (guards against stale-copy writes on flat memory!)
+(defclass c4-write-barrier (write-barrier)
+  ((space :type region-space :initarg :space :reader c4-wb-space)
+   (owner-collector :type t :initform nil :accessor c4-wb-owner)))
+
+(defun make-c4-write-barrier (rspace)
+  (unless (typep rspace 'region-space)
+    (error 'clamsara-error :message "C4 write barrier requires a REGION-SPACE"))
+  (make-instance 'c4-write-barrier :allocator rspace :space rspace))
+
+(defmethod barrier-tier ((b c4-write-barrier)) :inline)
+(defmethod barrier-fast-spec ((b c4-write-barrier))
+  (list :kind :c4-relocate-write-guard :space (c4-wb-space b)))
+(defmethod barrier-covers-p ((b c4-write-barrier) (a region-space))
+  (eq (c4-wb-space b) a))
+(defmethod barrier-covers-model-p ((b c4-write-barrier) (m object-model))
+  (eq (allocator-model (c4-wb-space b)) m))
+
+(defmethod barrier-pre-admit ((b c4-write-barrier) (model object-model) location)
+  "Forbid mutator stores into a relocating or forwarded source object during :RELOCATING!"
+  (let ((c4 (c4-wb-owner b)))
+    (when (and c4 (eq (c4-cycle-phase c4) :relocating))
+      (let ((rspace (c4-wb-space b))
+            (loc-addr (reference-location-address model location)))
+        (when (and (<= (allocator-base rspace) loc-addr)
+                   (< loc-addr (allocator-limit rspace))
+                   (= 1 (stratum-ref (c4-relocating-regions c4)
+                                     (region-index-of rspace loc-addr))))
+          (multiple-value-bind (st ok) (containing-object-start rspace loc-addr)
+            (when (and ok
+                       (or (nth-value 1 (forwarding-lookup (c4-forwarding c4) (reference-at model st)))
+                           (evacuation-permitted-p model (reference-at model st))))
+              (error 'clamsara-error
+                     :message "C4 forbids mutator store into relocating source object; reload through LVB first")))))))
+  nil)
+
+(defmethod record-reference-post-store ((b c4-write-barrier) (model object-model)
+                                        location old-value new-value)
+  (declare (ignore model location old-value new-value))
+  (values))
 
 ;;; 2. C4 Visitors (Zero Closures on Hot Paths!)
 (defclass c4-mark-visitor ()
@@ -61,17 +119,22 @@
    ;; Alternating NMT / good edge color (+c4-color-marked0+ <-> +c4-color-marked1+)
    (good-color :type (integer 1 2) :initform 1 :accessor c4-good-color)
    (cycle-phase :type (member :idle :marking :relocating) :initform :idle :accessor c4-cycle-phase)
-   ;; Shared atomic Strata: mark bitmap + relocating-region bitmap + per-region live bytes
+   ;; Shared atomic Strata: mark bitmap + relocating-region bitmap + dead-region bitmap + live bytes
    (mark-bits :type shared-host-bit-stratum :initarg :mark-bits :reader c4-mark-bits)
    (relocating-regions :type host-bit-stratum :initarg :relocating-regions :reader c4-relocating-regions)
+   (dead-regions :type host-bit-stratum :initarg :dead-regions)
    (region-live-bytes :type host-word-stratum :initarg :region-live-bytes)
    ;; Lock-free work-packet pool & termination coordinator
    (mark-pool :type work-packet-pool :initarg :mark-pool :reader c4-mark-pool)
    (mark-termination :type termination-coordinator :initarg :mark-termination :reader c4-mark-termination)
    (mark-overflow :type boolean :initform nil)
-   ;; Active allocation target regions (mutator alloc vs relocation target)
+   ;; Active allocation target regions (protected by zero-alloc CAS spinlock)
+   (alloc-lock :type (simple-array (unsigned-byte 64) (1))
+               :initform (make-array 1 :element-type '(unsigned-byte 64) :initial-element 0))
    (alloc-region :type (or null heap-region) :initform nil :accessor %c4-alloc-region)
    (reloc-target :type (or null heap-region) :initform nil :accessor %c4-reloc-target)
+   (reloc-pages-protected-p :type boolean :initform nil)
+   (remapping-pinned-p :type boolean :initform nil)
    (reloc-cursor-region :type fixnum :initform 0)
    (reloc-cursor-grain :type fixnum :initform 0)
    (reloc-live-percent :type fixnum :initarg :reloc-live-percent :initform 80)
@@ -119,6 +182,7 @@ and bound READ-BARRIER (C4-LVB-BARRIER)."
                                :participants participants
                                :mark-bits (make-host-bit-stratum total-grains :shared-p t)
                                :relocating-regions (make-host-bit-stratum rcount)
+                               :dead-regions (make-host-bit-stratum rcount)
                                :region-live-bytes (make-host-word-stratum rcount)
                                :mark-pool pool
                                :mark-termination term
@@ -130,6 +194,10 @@ and bound READ-BARRIER (C4-LVB-BARRIER)."
               (slot-value c4 'remap-visitor) (make-instance 'c4-remap-visitor :collector c4)
               (barrier-collector lvb-barrier) c4
               (c4-lvb-owner lvb-barrier) c4)
+        (let ((wb (model-write-barrier model)))
+          (when (typep wb 'c4-write-barrier)
+            (setf (barrier-collector wb) c4
+                  (c4-wb-owner wb) c4)))
         c4))))
 
 (defmethod collector-contains-start-p ((c4 c4-collector) address)
@@ -139,8 +207,22 @@ and bound READ-BARRIER (C4-LVB-BARRIER)."
 (defmethod major-collection-supported-p ((c4 c4-collector)) t)
 
 ;;; ---------------------------------------------------------------------------
-;;; Allocation (Newborns stamped with current GOOD-COLOR!)
+;;; Allocation (Newborns stamped with current GOOD-COLOR; lock-protected cursors!)
 ;;; ---------------------------------------------------------------------------
+(defun %c4-lock (lock)
+  (declare (type (simple-array (unsigned-byte 64) (1)) lock))
+  (loop
+    (when (and (zerop (aref lock 0))
+               (= 0 (cas-u64-vector lock 0 0 1)))
+      (memory-fence-primitive :acquire)
+      (return))))
+
+(defun %c4-unlock (lock)
+  (declare (type (simple-array (unsigned-byte 64) (1)) lock))
+  (memory-fence-primitive :release)
+  (cas-u64-vector lock 0 1 0)
+  (values))
+
 (defun %c4-reserve-in-region (rspace region-slot-val bytes)
   (when (and region-slot-val
              (eq (region-role region-slot-val) :old)
@@ -154,12 +236,19 @@ and bound READ-BARRIER (C4-LVB-BARRIER)."
   (values nil nil))
 
 (defun c4-reserve (c4 bytes &optional owner)
-  (let ((rspace (c4-space c4)))
+  (let ((rspace (c4-space c4))
+        (lock (slot-value c4 'alloc-lock)))
     (require-access (collector-domain c4) owner)
-    (multiple-value-bind (addr reg)
-        (%c4-reserve-in-region rspace (%c4-alloc-region c4) bytes)
+    (let ((addr nil))
+      (%c4-lock lock)
+      (unwind-protect
+           (multiple-value-bind (reserved reg)
+               (%c4-reserve-in-region rspace (%c4-alloc-region c4) bytes)
+             (when reserved
+               (setf (%c4-alloc-region c4) reg
+                     addr reserved)))
+        (%c4-unlock lock))
       (when addr
-        (setf (%c4-alloc-region c4) reg)
         ;; Objects born during active marking are implicitly marked (alloc-black)!
         (when (eq (c4-cycle-phase c4) :marking)
           (stratum-atomic-or (c4-mark-bits c4) (grain-index-of rspace addr) 1))
@@ -208,31 +297,43 @@ and bound READ-BARRIER (C4-LVB-BARRIER)."
 OFF-HEAP-FORWARDING-TABLE. Safe for concurrent mutators and collector threads!"
   (let* ((rspace (c4-space c4))
          (model (collector-model c4))
-         (fwd (c4-forwarding c4)))
+         (fwd (c4-forwarding c4))
+         (lock (slot-value c4 'alloc-lock)))
     (multiple-value-bind (existing ok) (forwarding-lookup fwd raw-ref)
       (when ok (return-from %c4-relocate-object existing)))
     (unless (evacuation-permitted-p model raw-ref)
       (return-from %c4-relocate-object addr))
-    (let ((span (object-span model raw-ref)))
-      (multiple-value-bind (dest dest-reg)
-          (%c4-reserve-in-region rspace (%c4-reloc-target c4) span)
-        (unless dest
-          ;; No free relocation target -> stay pinned in place cleanly!
-          (return-from %c4-relocate-object addr))
-        (setf (%c4-reloc-target c4) dest-reg)
-        ;; Copy bytes while source header/payload stay 100% untouched!
-        (copy-object model raw-ref dest)
-        (multiple-value-bind (winner won) (forwarding-try-install fwd raw-ref dest)
-          (if won
-              (progn
-                (incf (slot-value c4 'relocated-objects))
-                dest)
-              ;; Lost concurrent relocation race: rewind speculative dest and return winner!
-              (progn
-                (region-clear-start rspace dest-reg dest)
-                (when (= (region-cursor dest-reg) (+ dest span))
-                  (decf (region-cursor dest-reg) span))
-                winner)))))))
+    (let ((span (object-span model raw-ref))
+          (dest nil)
+          (dest-reg nil))
+      (%c4-lock lock)
+      (unwind-protect
+           (multiple-value-bind (d r) (%c4-reserve-in-region rspace (%c4-reloc-target c4) span)
+             (when d
+               (setf (%c4-reloc-target c4) r
+                     dest d
+                     dest-reg r)))
+        (%c4-unlock lock))
+      (unless dest
+        ;; No free relocation target -> stay pinned in place cleanly!
+        (return-from %c4-relocate-object addr))
+      ;; Copy bytes while source header/payload stay 100% untouched!
+      (copy-object model raw-ref dest)
+      (multiple-value-bind (winner won) (forwarding-try-install fwd raw-ref dest)
+        (if won
+            (progn
+              (incf (slot-value c4 'relocated-objects))
+              dest)
+            ;; Lost concurrent relocation race: rewind speculative dest under lock and return winner!
+            (progn
+              (%c4-lock lock)
+              (unwind-protect
+                   (progn
+                     (region-clear-start rspace dest-reg dest)
+                     (when (= (region-cursor dest-reg) (+ dest span))
+                       (decf (region-cursor dest-reg) span)))
+                (%c4-unlock lock))
+              winner))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Load-Value Barrier (LVB) Slow Path: Remap + Self-Heal CAS + Incremental Mark!
@@ -266,12 +367,22 @@ OFF-HEAP-FORWARDING-TABLE. Safe for concurrent mutators and collector threads!"
                  (incf (c4-lvb-coop-relocations lvb)))))))
         (let ((healed (with-reference-color model (rebuild-reference model raw-value target) good)))
           (when from-mutator (incf (c4-lvb-heals lvb)))
-          ;; 3. Self-heal writable slot atomically!
+          ;; 3. Self-heal writable slot atomically (never CAS-write into a :RO relocating source page)!
           (when (and owner (not (eql raw-value healed)))
-            (multiple-value-bind (obs won) (cas-reference owner location raw-value healed :acq-rel)
-              (declare (ignore obs))
-              (when (and won from-mutator)
-                (incf (c4-lvb-slot-cas-heals lvb)))))
+            (let ((skip-ro-write
+                    (and (eq owner model)
+                         (slot-value c4 'reloc-pages-protected-p)
+                         (not (slot-value c4 'remapping-pinned-p))
+                         (let ((loc-addr (reference-location-address model location)))
+                           (and (<= (allocator-base rspace) loc-addr)
+                                (< loc-addr (allocator-limit rspace))
+                                (= 1 (stratum-ref (c4-relocating-regions c4)
+                                                  (region-index-of rspace loc-addr))))))))
+              (unless skip-ro-write
+                (multiple-value-bind (obs won) (cas-reference owner location raw-value healed :acq-rel)
+                  (declare (ignore obs))
+                  (when (and won from-mutator)
+                    (incf (c4-lvb-slot-cas-heals lvb)))))))
           ;; 4. Incremental update through the LVB during :MARKING!
           (when (eq (c4-cycle-phase c4) :marking)
             (when (%c4-mark-address c4 target)
@@ -367,40 +478,54 @@ OFF-HEAP-FORWARDING-TABLE. Safe for concurrent mutators and collector threads!"
       (worker-leave term))
     steps))
 
+;;; Zero-Consing Conditional Resolution Protocol on C4-COLLECTOR
+(defmethod collector-word-live-p ((c4 c4-collector) address)
+  (let ((rspace (c4-space c4)))
+    (and (<= (allocator-base rspace) address)
+         (< address (allocator-limit rspace))
+         (= 1 (stratum-ref (c4-mark-bits c4) (grain-index-of rspace address))))))
+
+(defmethod collector-mark-word ((c4 c4-collector) address)
+  (%c4-mark-address c4 address))
+
+(defmethod collector-drain-mark-work ((c4 c4-collector))
+  (loop until (c4-mark-terminated-p c4) do (c4-mark-step c4 :budget 1024))
+  (values))
+
 (defun c4-finish-mark (c4 roots)
-  "Finalize concurrent mark: re-scan roots, run unified L/S conditionals, reclaim 100%-dead
-regions immediately, and select sparse regions into the relocation set."
+  "Finalize concurrent mark: re-scan roots, run zero-consing L/S conditionals, enforce reader
+epoch grace before reclaiming 100%-dead regions, select sparse regions into the relocation set,
+and write-protect relocating source pages (:RO) when the memory space supports page protection."
   (unless (eq (c4-cycle-phase c4) :marking)
     (error 'clamsara-error :message "C4 is not in :MARKING phase"))
   (let* ((rspace (c4-space c4))
          (model (collector-model c4))
+         (domain (collector-domain c4))
+         (space (model-memory-space model))
          (mvis (slot-value c4 'mark-visitor))
          (mb (c4-mark-bits c4))
          (reloc-regs (c4-relocating-regions c4))
+         (dead-regs (slot-value c4 'dead-regions))
          (live-bytes-st (slot-value c4 'region-live-bytes))
          (regions (region-space-regions rspace))
          (rsize (region-space-size rspace))
          (live-cap (floor (* rsize (slot-value c4 'reloc-live-percent)) 100))
+         (lock (slot-value c4 'alloc-lock))
+         (dead-count 0)
          (selected 0))
-    ;; Drain remaining mark work + final root pass
+    ;; 1. Drain remaining mark work + final root pass
     (when roots (map-root-references roots mvis))
-    (loop until (c4-mark-terminated-p c4) do (c4-mark-step c4 :budget 1024))
-    ;; Unified stratified conditionals (L vs S!)
+    (collector-drain-mark-work c4)
+    ;; 2. Zero-consing unified stratified conditionals (L vs S!) + participants
     (let ((conds (c4-conditionals c4)))
       (when conds
-        (resolve-conditionals
-         conds model
-         (lambda (addr)
-           (and (<= (allocator-base rspace) addr) (< addr (allocator-limit rspace))
-                (= 1 (stratum-ref mb (grain-index-of rspace addr)))))
-         (lambda (addr) (%c4-mark-address c4 addr))
-         (lambda ()
-           (loop until (c4-mark-terminated-p c4) do (c4-mark-step c4 :budget 1024))))))
-    ;; Seal mark bitmap to compute per-region live bytes & choose relocation set!
-    (seal-stratum mb)
+        (resolve-conditionals-for-collector conds c4)))
+    (dolist (p (c4-participants c4))
+      (participant-resolve-conditionals p c4 nil nil nil))
+    ;; 3. Tally per-region live bytes & classify 100%-dead vs relocating regions (non-destructive!)
     (stratum-clear live-bytes-st)
     (stratum-clear reloc-regs)
-    ;; First clear dead starts & tally live bytes per region
+    (stratum-clear dead-regs)
     (dotimes (i (length regions))
       (let ((r (region-at regions i)))
         (when (eq (region-role r) :old)
@@ -411,23 +536,61 @@ regions immediately, and select sparse regions into the relocation set."
                  (live 0))
             (loop for idx = (position 1 starts) then (position 1 starts :start (1+ idx))
                   while idx do
-              (let ((addr (+ rbase (ash idx gshift))))
-                (if (= 1 (stratum-ref mb (+ base-gidx idx)))
-                    (incf live (object-span model (reference-at model addr)))
-                    (region-clear-start rspace r addr))))
+              (when (= 1 (stratum-ref mb (+ base-gidx idx)))
+                (incf live (object-span model (reference-at model (+ rbase (ash idx gshift)))))))
             (setf (stratum-ref live-bytes-st i) live
                   (region-live-bytes r) live)
             (cond
-              ;; 100% dead region: reclaim immediately (no live objects to relocate!)
               ((zerop live)
-               (when (eq r (%c4-alloc-region c4)) (setf (%c4-alloc-region c4) nil))
-               (release-region rspace r)
-               (incf (slot-value c4 'reclaimed-regions)))
-              ;; Candidate sparse region for concurrent relocation!
+               (setf (stratum-ref dead-regs i) 1)
+               (incf dead-count))
               ((and (< live live-cap) (not (eq r (%c4-reloc-target c4))))
-               (when (eq r (%c4-alloc-region c4)) (setf (%c4-alloc-region c4) nil))
                (setf (stratum-ref reloc-regs i) 1)
                (incf selected)))))))
+    ;; 4. GRACE BEFORE ERASURE for 100%-dead regions! If any reader holds a prior epoch,
+    ;;    signals EPOCH-QUIESCENCE-ERROR BEFORE clearing starts, releasing regions, or sealing MB!
+    (when (plusp dead-count)
+      (if (and space (typep space 'tlb-shootdown-capability))
+          (advance-and-await-epoch domain c4
+                                   :space space
+                                   :shootdown-base (allocator-base rspace)
+                                   :shootdown-bytes (- (allocator-limit rspace) (allocator-base rspace)))
+          (advance-and-await-epoch domain c4)))
+    ;; 5. Commit phase transition: seal mark bitmap, clear dead starts, release 100%-dead regions,
+    ;;    and write-protect (:RO) relocating source regions when hardware/VM protection is available!
+    (seal-stratum mb)
+    (%c4-lock lock)
+    (unwind-protect
+         (dotimes (i (length regions))
+           (let ((r (region-at regions i)))
+             (when (eq (region-role r) :old)
+               (cond
+                 ((= 1 (stratum-ref dead-regs i))
+                  (when (eq r (%c4-alloc-region c4)) (setf (%c4-alloc-region c4) nil))
+                  (release-region rspace r)
+                  (incf (slot-value c4 'reclaimed-regions)))
+                 (t
+                  (let* ((starts (region-starts r))
+                         (rbase (region-base r))
+                         (gshift (region-space-grain-shift rspace))
+                         (base-gidx (ash (- rbase (allocator-base rspace)) (- gshift))))
+                    (loop for idx = (position 1 starts) then (position 1 starts :start (1+ idx))
+                          while idx do
+                      (when (zerop (stratum-ref mb (+ base-gidx idx)))
+                        (region-clear-start rspace r (+ rbase (ash idx gshift))))))
+                  (when (= 1 (stratum-ref reloc-regs i))
+                    (when (eq r (%c4-alloc-region c4)) (setf (%c4-alloc-region c4) nil))))))))
+      (%c4-unlock lock))
+    (setf (slot-value c4 'reloc-pages-protected-p) nil)
+    (when (and (plusp selected) space (typep space 'page-protection-capability))
+      (dotimes (i (length regions))
+        (when (= 1 (stratum-ref reloc-regs i))
+          (let ((r (region-at regions i)))
+            (protect-pages space (region-base r) (region-space-size rspace) :ro))))
+      (when (typep space 'tlb-shootdown-capability)
+        (shootdown-tlb space (allocator-base rspace)
+                       (- (allocator-limit rspace) (allocator-base rspace)) :scope :all))
+      (setf (slot-value c4 'reloc-pages-protected-p) t))
     (setf (c4-cycle-phase c4) :relocating
           (slot-value c4 'reloc-cursor-region) 0
           (slot-value c4 'reloc-cursor-grain) 0)
@@ -481,13 +644,38 @@ retiring source regions and clearing OFF-HEAP-FORWARDING-TABLE!"
     ;; 1. Finish any remaining relocation work.
     (loop while (< (slot-value c4 'reloc-cursor-region) (length regions)) do
       (c4-relocate-step c4 :budget 1024))
-    ;; 2. Remap external roots, all live non-relocating objects, conditionals, and participants!
+    ;; 2. Remap external roots, all live non-relocating objects, PINNED survivors inside relocating
+    ;;    regions, conditionals, and participants (ALL before epoch grace so zero stale pointers remain)!
     (when roots (map-root-references roots rvis))
     (dotimes (i (length regions))
       (let ((r (region-at regions i)))
-        (when (and (eq (region-role r) :old)
-                   (zerop (stratum-ref reloc-regs i)))
-          (map-region-card-objects rspace r (region-base r) (region-limit r) rvis))))
+        (when (eq (region-role r) :old)
+          (if (zerop (stratum-ref reloc-regs i))
+              (map-region-card-objects rspace r (region-base r) (region-limit r) rvis)
+              ;; Scan any PINNED surviving object staying in place inside a relocating region!
+              (let* ((starts (region-starts r))
+                     (rbase (region-base r))
+                     (gshift (region-space-grain-shift rspace))
+                     (has-pinned nil))
+                (loop for idx = (position 1 starts) then (position 1 starts :start (1+ idx))
+                      while idx do
+                  (unless (nth-value 1 (forwarding-lookup fwd (reference-at model (+ rbase (ash idx gshift)))))
+                    (setf has-pinned t)
+                    (return)))
+                (when has-pinned
+                  (let ((protected-p (slot-value c4 'reloc-pages-protected-p)))
+                    (when protected-p
+                      (protect-pages space (region-base r) (region-space-size rspace) :rw))
+                    (setf (slot-value c4 'remapping-pinned-p) t)
+                    (unwind-protect
+                         (loop for idx = (position 1 starts) then (position 1 starts :start (1+ idx))
+                               while idx do
+                           (let ((ref (reference-at model (+ rbase (ash idx gshift)))))
+                             (unless (nth-value 1 (forwarding-lookup fwd ref))
+                               (scan-object rvis ref))))
+                      (setf (slot-value c4 'remapping-pinned-p) nil)
+                      (when protected-p
+                        (protect-pages space (region-base r) (region-space-size rspace) :ro))))))))))
     (when (c4-conditionals c4)
       (participant-repair-forwarded (c4-conditionals c4) model fwd))
     (dolist (p (c4-participants c4))
@@ -500,8 +688,9 @@ retiring source regions and clearing OFF-HEAP-FORWARDING-TABLE!"
                                  :shootdown-base (allocator-base rspace)
                                  :shootdown-bytes (- (allocator-limit rspace) (allocator-base rspace)))
         (advance-and-await-epoch domain c4))
-    ;; 4. Safe to retire source regions whose objects were all relocated (keeping any pinned object!)
-    (let ((reclaimed 0))
+    ;; 4. Restore :RW protection and retire source regions whose objects were all relocated!
+    (let ((reclaimed 0)
+          (protected-p (slot-value c4 'reloc-pages-protected-p)))
       (dotimes (i (length regions))
         (when (= 1 (stratum-ref reloc-regs i))
           (let* ((r (region-at regions i))
@@ -509,6 +698,8 @@ retiring source regions and clearing OFF-HEAP-FORWARDING-TABLE!"
                  (rbase (region-base r))
                  (gshift (region-space-grain-shift rspace))
                  (any-pinned nil))
+            (when protected-p
+              (protect-pages space (region-base r) (region-space-size rspace) :rw))
             (loop for idx = (position 1 starts) then (position 1 starts :start (1+ idx))
                   while idx do
               (let ((addr (+ rbase (ash idx gshift))))
@@ -521,6 +712,7 @@ retiring source regions and clearing OFF-HEAP-FORWARDING-TABLE!"
               (release-region rspace r)
               (incf reclaimed)
               (incf (slot-value c4 'reclaimed-regions))))))
+      (setf (slot-value c4 'reloc-pages-protected-p) nil)
       ;; 5. Clear off-heap forwarding table & return to :IDLE!
       (forwarding-clear fwd)
       (stratum-clear reloc-regs)

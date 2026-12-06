@@ -345,13 +345,17 @@ MODE is :FLAT, :PAGED-57BIT, or :HIGH-HALF-64BIT (#xffff800000000000)."
                                                :shootdown-base base :shootdown-bytes 4096)
                       nil)
              (epoch-quiescence-error (c) (= (epoch-error-target c) 1))))
-    ;; Failed advance must NOT permanently bump current-epoch!
-    (check (= (current-epoch domain) 0))
+    ;; Monotonic epochs: failed advance MUST keep current-epoch at 1 (never roll back!)
+    ;; so new readers enter epoch 1 and cannot starve epoch 0 drainage or cause ABA!
+    (check (= (current-epoch domain) 1))
+    (check (= (enter-epoch domain :reader-b) 1))
     ;; Inner leave must NOT make domain quiescent while outer enter is active!
     (leave-epoch domain :reader-a)
     (check (not (epoch-quiescent-p domain 1)))
     (leave-epoch domain :reader-a)
+    ;; Domain IS quiescent for target=1 even while :reader-b holds epoch 1!
     (check (epoch-quiescent-p domain 1))
+    (leave-epoch domain :reader-b)
     ;; Requesting shootdown on non-TLB-capable space must signal MEMORY-CAPABILITY-ERROR.
     (let ((flat (make-flat-memory-space 4096 :base 0)))
       (check (handler-case
@@ -361,7 +365,7 @@ MODE is :FLAT, :PAGED-57BIT, or :HIGH-HALF-64BIT (#xffff800000000000)."
                (memory-capability-error () t))))
     (check (= (advance-and-await-epoch domain :gc-1 :space space
                                        :shootdown-base base :shootdown-bytes 4096)
-              1))
+              2))
     (check (= (tlb-epoch space) 1))
     ;; Atomic trace-claim-object, bit-63 raw-bit-marks clear/scan, and producer-aware termination.
     (let* ((model (make-raw-word-model domain space base (+ base 4096)))

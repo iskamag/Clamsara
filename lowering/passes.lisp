@@ -38,6 +38,12 @@
     (make-ir-node :id id :op op :inputs inputs :attrs attrs
                   :reads reads :writes writes :chi-p (not (null chi-p)))))
 
+(defun %const-value (graph id)
+  (let ((n (ir-find-node graph id)))
+    (if (and n (eq (ir-node-op n) :const))
+        (values (getf (ir-node-attrs n) :value) t)
+        (values nil nil))))
+
 ;;; ---------------------------------------------------------------------------
 ;;; Pass 1: Stratum & Indexer Evaporation
 ;;; ---------------------------------------------------------------------------
@@ -67,23 +73,44 @@
              (ir-node-inputs node) (list (ir-node-id n-diff) (ir-node-id n-st))
              (ir-node-attrs node) nil)
        t))
-    (otherwise nil)))
+    (otherwise
+     (when (getf desc :indexer)
+       (setf (ir-node-op node) :indexer-index-call
+             (ir-node-attrs node) (list :indexer (getf desc :indexer)))
+       t))))
 
 (defun %evaporate-same-granule (graph node desc a-id b-id)
-  (when (eq (getf desc :kind) :shift)
-    (let* ((base (getf desc :base))
-           (inv (getf desc :invert-mask))
-           (n-base (%alloc-node graph :const nil :attrs (list :value base)))
-           (n-da (%alloc-node graph :sub (list a-id (ir-node-id n-base))))
-           (n-db (%alloc-node graph :sub (list b-id (ir-node-id n-base))))
-           (n-xor (%alloc-node graph :logxor (list (ir-node-id n-da) (ir-node-id n-db))))
-           (n-inv (%alloc-node graph :const nil :attrs (list :value inv)))
-           (n-and (%alloc-node graph :logand (list (ir-node-id n-xor) (ir-node-id n-inv)))))
-      (%insert-nodes-before graph node (list n-base n-da n-db n-xor n-inv n-and))
-      (setf (ir-node-op node) :zerop
-            (ir-node-inputs node) (list (ir-node-id n-and))
-            (ir-node-attrs node) nil)
-      t)))
+  (cond
+    ((eq (getf desc :kind) :shift)
+     (let* ((base (getf desc :base))
+            (limit (getf desc :limit))
+            (inv (getf desc :invert-mask))
+            (n-base (%alloc-node graph :const nil :attrs (list :value base)))
+            (n-limit (%alloc-node graph :const nil :attrs (list :value limit)))
+            (n-a-ge (%alloc-node graph :le (list (ir-node-id n-base) a-id)))
+            (n-a-lt (%alloc-node graph :lt (list a-id (ir-node-id n-limit))))
+            (n-b-ge (%alloc-node graph :le (list (ir-node-id n-base) b-id)))
+            (n-b-lt (%alloc-node graph :lt (list b-id (ir-node-id n-limit))))
+            (n-da (%alloc-node graph :sub (list a-id (ir-node-id n-base))))
+            (n-db (%alloc-node graph :sub (list b-id (ir-node-id n-base))))
+            (n-xor (%alloc-node graph :logxor (list (ir-node-id n-da) (ir-node-id n-db))))
+            (n-inv (%alloc-node graph :const nil :attrs (list :value inv)))
+            (n-and (%alloc-node graph :logand (list (ir-node-id n-xor) (ir-node-id n-inv))))
+            (n-zero (%alloc-node graph :zerop (list (ir-node-id n-and)))))
+       (%insert-nodes-before graph node
+                             (list n-base n-limit n-a-ge n-a-lt n-b-ge n-b-lt
+                                   n-da n-db n-xor n-inv n-and n-zero))
+       (setf (ir-node-op node) :and
+             (ir-node-inputs node) (list (ir-node-id n-a-ge) (ir-node-id n-a-lt)
+                                         (ir-node-id n-b-ge) (ir-node-id n-b-lt)
+                                         (ir-node-id n-zero))
+             (ir-node-attrs node) nil)
+       t))
+    ((getf desc :indexer)
+     (setf (ir-node-op node) :same-granule-call
+           (ir-node-attrs node) (list :indexer (getf desc :indexer)))
+     t)
+    (t nil)))
 
 (defun %evaporate-stratum-op (graph node)
   (let* ((op (ir-node-op node))
@@ -103,17 +130,29 @@
         (setf desc st-desc
               kind (getf desc :kind))))
     (cond
-      ;; Tier-0 hardware PTE dirty write evaporates to :NOP (0 instructions!)
-      ((and (eq kind :hardware-pte-dirty)
-            (member op '(:stratum-set :stratum-atomic-or)))
-       (setf (ir-node-op node) :nop
-             (ir-node-inputs node) nil
-             (ir-node-attrs node) (list :evaporated :hardware-pte-dirty)
-             (ir-node-reads node) nil
-             (ir-node-writes node) nil)
-       t)
-      ;; Tier-0 hardware PTE dirty read -> direct page-dirty-p
-      ((and (eq kind :hardware-pte-dirty) (eq op :stratum-ref))
+      ;; Tier-0 hardware PTE dirty write: setting non-zero evaporates completely (0 instructions!);
+      ;; clearing 0 or dynamic value invokes clear-page-dirty when 0.
+      ((and (eq kind :hardware-pte-dirty) (eq op :stratum-set))
+       (let ((key-id (first (ir-node-inputs node)))
+             (val-id (second (ir-node-inputs node))))
+         (multiple-value-bind (cval ok) (%const-value graph val-id)
+           (if (and ok (integerp cval) (not (zerop cval)))
+               (setf (ir-node-op node) :const
+                     (ir-node-inputs node) nil
+                     (ir-node-attrs node) (list :value 1 :evaporated :hardware-pte-dirty)
+                     (ir-node-reads node) nil
+                     (ir-node-writes node) nil)
+               (let* ((n-sh (%alloc-node graph :const nil :attrs (list :value (getf desc :page-shift))))
+                      (n-off (%alloc-node graph :ash (list key-id (ir-node-id n-sh))))
+                      (n-base (%alloc-node graph :const nil :attrs (list :value (getf desc :base))))
+                      (n-addr (%alloc-node graph :add (list (ir-node-id n-base) (ir-node-id n-off)))))
+                 (%insert-nodes-before graph node (list n-sh n-off n-base n-addr))
+                 (setf (ir-node-op node) :pte-dirty-set
+                       (ir-node-inputs node) (list (ir-node-id n-addr) val-id)
+                       (ir-node-attrs node) (list :space (getf desc :space))))))
+         t))
+      ;; Tier-0 hardware PTE dirty read / atomic-or -> direct page-dirty-p (elided if result unused!)
+      ((and (eq kind :hardware-pte-dirty) (member op '(:stratum-ref :stratum-atomic-or)))
        (let* ((key-id (first (ir-node-inputs node)))
               (n-sh (%alloc-node graph :const nil :attrs (list :value (getf desc :page-shift))))
               (n-off (%alloc-node graph :ash (list key-id (ir-node-id n-sh))))
@@ -122,16 +161,20 @@
          (%insert-nodes-before graph node (list n-sh n-off n-base n-addr))
          (setf (ir-node-op node) :pte-dirty-p
                (ir-node-inputs node) (list (ir-node-id n-addr))
-               (ir-node-attrs node) (list :space (getf desc :space)))
+               (ir-node-attrs node) (list :space (getf desc :space))
+               (ir-node-writes node) nil)
          t))
-      ;; VA Byte Plane (1-instruction card store!)
+      ;; VA Byte Plane
       ((and (eq kind :va-byte-plane) (member op '(:stratum-set :stratum-atomic-or)))
        (let* ((key-id (first (ir-node-inputs node)))
               (val-id (second (ir-node-inputs node)))
               (n-tbase (%alloc-node graph :const nil :attrs (list :value (getf desc :table-base))))
               (n-addr (%alloc-node graph :add (list (ir-node-id n-tbase) key-id))))
          (%insert-nodes-before graph node (list n-tbase n-addr))
-         (setf (ir-node-op node) (if (eq op :stratum-atomic-or) :mem-atomic-or-u8 :mem-u8-write)
+         (setf (ir-node-op node) (cond
+                                   ((eq op :stratum-atomic-or) :mem-atomic-or-u8)
+                                   ((getf desc :shared-p) :mem-atomic-u8-write)
+                                   (t :mem-u8-write))
                (ir-node-inputs node) (list (ir-node-id n-addr) val-id)
                (ir-node-attrs node) (list :space (getf desc :space)))
          t))
@@ -144,16 +187,33 @@
                (ir-node-inputs node) (list (ir-node-id n-addr))
                (ir-node-attrs node) (list :space (getf desc :space)))
          t))
-      ;; Host Byte Array (1-instruction card store!)
-      ((and (eq kind :host-byte-array) (member op '(:stratum-set :stratum-atomic-or)))
+      ;; Host Byte Array (private)
+      ((and (eq kind :host-byte-array) (eq op :stratum-set))
        (setf (ir-node-op node) :array-u8-write
+             (ir-node-attrs node) (list :array (getf desc :bytes)))
+       t)
+      ((and (eq kind :host-byte-array) (eq op :stratum-atomic-or))
+       (setf (ir-node-op node) :array-u8-or
              (ir-node-attrs node) (list :array (getf desc :bytes)))
        t)
       ((and (eq kind :host-byte-array) (eq op :stratum-ref))
        (setf (ir-node-op node) :array-u8-read
              (ir-node-attrs node) (list :array (getf desc :bytes)))
        t)
-      ;; Host Bit Array (direct u64 word bit test / set!)
+      ;; Shared Host Byte Stratum (packed u64 words with lock-free CAS!)
+      ((and (eq kind :shared-host-byte-words) (eq op :stratum-ref))
+       (setf (ir-node-op node) :array-u64-byte-read
+             (ir-node-attrs node) (list :array (getf desc :words)))
+       t)
+      ((and (eq kind :shared-host-byte-words) (eq op :stratum-set))
+       (setf (ir-node-op node) :array-u64-byte-write
+             (ir-node-attrs node) (list :array (getf desc :words)))
+       t)
+      ((and (eq kind :shared-host-byte-words) (eq op :stratum-atomic-or))
+       (setf (ir-node-op node) :array-u64-byte-atomic-or
+             (ir-node-attrs node) (list :array (getf desc :words)))
+       t)
+      ;; Host Bit Array (direct u64 word bit test / set / atomic-or!)
       ((and (eq kind :host-bit-array) (eq op :stratum-ref))
        (let* ((key-id (first (ir-node-inputs node)))
               (n-m6 (%alloc-node graph :const nil :attrs (list :value -6)))
@@ -166,7 +226,8 @@
          (%insert-nodes-before graph node (list n-m6 n-widx n-63 n-bit n-word))
          (setf (ir-node-op node) :bit-extract
                (ir-node-inputs node) (list (ir-node-id n-bit) (ir-node-id n-word))
-               (ir-node-attrs node) nil)
+               (ir-node-attrs node) nil
+               (ir-node-reads node) nil)
          t))
       ((and (eq kind :host-bit-array) (member op '(:stratum-set :stratum-atomic-or)))
        (let* ((key-id (first (ir-node-inputs node)))
@@ -176,12 +237,15 @@
               (n-63 (%alloc-node graph :const nil :attrs (list :value 63)))
               (n-bit (%alloc-node graph :logand (list key-id (ir-node-id n-63)))))
          (%insert-nodes-before graph node (list n-m6 n-widx n-63 n-bit))
-         (setf (ir-node-op node) :array-u64-bit-set
+         (setf (ir-node-op node) (if (eq op :stratum-atomic-or)
+                                     :array-u64-bit-atomic-or
+                                     :array-u64-bit-set)
                (ir-node-inputs node) (list (ir-node-id n-widx) (ir-node-id n-bit) val-id)
-               (ir-node-attrs node) (list :array (getf desc :words)))
+               (ir-node-attrs node) (list :array (getf desc :words)
+                                          :shared-p (getf desc :shared-p)))
          t))
-      ;; VA Bit Plane (direct mem-u64 / mem-atomic-or-u64!)
-      ((and (eq kind :va-bit-plane) (eq op :stratum-atomic-or))
+      ;; VA Bit Plane (ref / set / atomic-or returning exact previous bit 0/1!)
+      ((and (eq kind :va-bit-plane) (eq op :stratum-ref))
        (let* ((key-id (first (ir-node-inputs node)))
               (n-m6 (%alloc-node graph :const nil :attrs (list :value -6)))
               (n-widx (%alloc-node graph :ash (list key-id (ir-node-id n-m6))))
@@ -191,14 +255,86 @@
               (n-waddr (%alloc-node graph :add (list (ir-node-id n-tbase) (ir-node-id n-woff))))
               (n-63 (%alloc-node graph :const nil :attrs (list :value 63)))
               (n-bit (%alloc-node graph :logand (list key-id (ir-node-id n-63))))
-              (n-one (%alloc-node graph :const nil :attrs (list :value 1)))
-              (n-mask (%alloc-node graph :ash (list (ir-node-id n-one) (ir-node-id n-bit)))))
+              (n-word (%alloc-node graph :mem-u64-read (list (ir-node-id n-waddr))
+                                   :attrs (list :space (getf desc :space)
+                                                :shared-p (getf desc :shared-p))
+                                   :reads (ir-node-reads node))))
          (%insert-nodes-before graph node
-                               (list n-m6 n-widx n-3 n-woff n-tbase n-waddr n-63 n-bit n-one n-mask))
-         (setf (ir-node-op node) :mem-atomic-or-u64
-               (ir-node-inputs node) (list (ir-node-id n-waddr) (ir-node-id n-mask))
-               (ir-node-attrs node) (list :space (getf desc :space)))
+                               (list n-m6 n-widx n-3 n-woff n-tbase n-waddr n-63 n-bit n-word))
+         (setf (ir-node-op node) :bit-extract
+               (ir-node-inputs node) (list (ir-node-id n-bit) (ir-node-id n-word))
+               (ir-node-attrs node) nil
+               (ir-node-reads node) nil)
          t))
+      ((and (eq kind :va-bit-plane) (member op '(:stratum-set :stratum-atomic-or)))
+       (let* ((key-id (first (ir-node-inputs node)))
+              (val-id (second (ir-node-inputs node)))
+              (n-m6 (%alloc-node graph :const nil :attrs (list :value -6)))
+              (n-widx (%alloc-node graph :ash (list key-id (ir-node-id n-m6))))
+              (n-3 (%alloc-node graph :const nil :attrs (list :value 3)))
+              (n-woff (%alloc-node graph :ash (list (ir-node-id n-widx) (ir-node-id n-3))))
+              (n-tbase (%alloc-node graph :const nil :attrs (list :value (getf desc :table-base))))
+              (n-waddr (%alloc-node graph :add (list (ir-node-id n-tbase) (ir-node-id n-woff))))
+              (n-63 (%alloc-node graph :const nil :attrs (list :value 63)))
+              (n-bit (%alloc-node graph :logand (list key-id (ir-node-id n-63)))))
+         (%insert-nodes-before graph node
+                               (list n-m6 n-widx n-3 n-woff n-tbase n-waddr n-63 n-bit))
+         (setf (ir-node-op node) (if (eq op :stratum-atomic-or)
+                                     :mem-u64-bit-atomic-or
+                                     :mem-u64-bit-set)
+               (ir-node-inputs node) (list (ir-node-id n-waddr) (ir-node-id n-bit) val-id)
+               (ir-node-attrs node) (list :space (getf desc :space)
+                                          :shared-p (getf desc :shared-p)))
+         t))
+      ;; Host Word Array
+      ((and (eq kind :host-word-array) (eq op :stratum-ref))
+       (setf (ir-node-op node) :array-u64-read
+             (ir-node-attrs node) (list :array (getf desc :words)))
+       t)
+      ((and (eq kind :host-word-array) (eq op :stratum-set))
+       (setf (ir-node-op node) :array-u64-write
+             (ir-node-attrs node) (list :array (getf desc :words)))
+       t)
+      ((and (eq kind :host-word-array) (eq op :stratum-atomic-or))
+       (setf (ir-node-op node) :array-u64-atomic-or
+             (ir-node-attrs node) (list :array (getf desc :words)
+                                        :shared-p (getf desc :shared-p)))
+       t)
+      ;; VA Word Plane
+      ((and (eq kind :va-word-plane) (member op '(:stratum-ref :stratum-set :stratum-atomic-or)))
+       (let* ((key-id (first (ir-node-inputs node)))
+              (n-3 (%alloc-node graph :const nil :attrs (list :value 3)))
+              (n-off (%alloc-node graph :ash (list key-id (ir-node-id n-3))))
+              (n-tbase (%alloc-node graph :const nil :attrs (list :value (getf desc :table-base))))
+              (n-addr (%alloc-node graph :add (list (ir-node-id n-tbase) (ir-node-id n-off)))))
+         (%insert-nodes-before graph node (list n-3 n-off n-tbase n-addr))
+         (setf (ir-node-op node) (ecase op
+                                   (:stratum-ref :mem-u64-read)
+                                   (:stratum-set :mem-u64-write)
+                                   (:stratum-atomic-or :mem-atomic-or-u64))
+               (ir-node-inputs node) (if (eq op :stratum-ref)
+                                         (list (ir-node-id n-addr))
+                                         (list (ir-node-id n-addr) (second (ir-node-inputs node))))
+               (ir-node-attrs node) (list :space (getf desc :space)
+                                          :shared-p (getf desc :shared-p)))
+         t))
+      ;; Host 2-bit Saturating RC Array
+      ((and (eq kind :host-saturating-rc-2bit) (eq op :stratum-ref))
+       (setf (ir-node-op node) :array-rc2-read
+             (ir-node-attrs node) (list :array (getf desc :words)))
+       t)
+      ((and (eq kind :host-saturating-rc-2bit) (eq op :stratum-set))
+       (setf (ir-node-op node) :array-rc2-write
+             (ir-node-attrs node) (list :array (getf desc :words)))
+       t)
+      ;; Generic Stratum Fallback (va-sparse-word, bitmatrix, opaque)
+      ((getf desc :stratum)
+       (setf (ir-node-op node) (ecase op
+                                 (:stratum-ref :stratum-ref-call)
+                                 (:stratum-set :stratum-set-call)
+                                 (:stratum-atomic-or :stratum-atomic-or-call))
+             (ir-node-attrs node) (list :stratum (getf desc :stratum)))
+       t)
       (t nil))))
 
 (defmethod run-lowering-pass ((pass stratum-evaporation-pass) graph)
@@ -260,12 +396,6 @@
 ;;; ---------------------------------------------------------------------------
 (defclass dead-op-elision-pass (lowering-pass) ())
 
-(defun %const-value (graph id)
-  (let ((n (ir-find-node graph id)))
-    (if (and n (eq (ir-node-op n) :const))
-        (values (getf (ir-node-attrs n) :value) t)
-        (values nil nil))))
-
 (defmethod run-lowering-pass ((pass dead-op-elision-pass) graph)
   (let ((g (copy-ir-graph graph))
         (elided 0))
@@ -299,8 +429,11 @@
                          (and (ir-node-reads n)
                               (not (getf (ir-node-attrs n) :speculative-old-load))
                               (not (member (ir-node-op n)
-                                           '(:mem-u8-read :array-u8-read :array-u64-read
-                                             :stratum-ref :pte-dirty-p))))))
+                                           '(:mem-u8-read :mem-u64-read
+                                             :array-u8-read :array-u64-read
+                                             :array-u64-byte-read :array-rc2-read
+                                             :stratum-ref :stratum-ref-call
+                                             :pte-dirty-p))))))
             (mark-id (ir-node-id n))))
         (loop while work do
           (let* ((id (pop work))

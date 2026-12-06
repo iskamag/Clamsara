@@ -84,7 +84,8 @@
    #:bounded-marking #:enqueue-marked #:reset-marking-work #:finish-marking-work
    #:rescan-marked-objects
    #:read-barrier #:read-barrier-covers-model-p #:bind-read-barrier
-   #:barrier-pre-load-admit #:barrier-post-load-validate #:barrier-post-load-heal #:barrier-read
+   #:barrier-pre-load-admit #:barrier-post-load-validate #:barrier-post-load-heal
+   #:barrier-post-load-release #:barrier-read
    #:write-barrier #:barrier-allocator #:barrier-collector #:barrier-covers-p
    #:barrier-covers-model-p #:barrier-needs-old-value-p #:barrier-needs-source-object-p
    #:barrier-pre-admit #:barrier-transform-store-value #:barrier-rollback-store

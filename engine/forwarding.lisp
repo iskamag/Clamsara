@@ -9,8 +9,10 @@
 ;;;                                safe for C4 concurrent relocation!)
 ;;; ---------------------------------------------------------------------------
 
-(defconstant +forwarding-present-bit+ #x8000000000000000)
-(defconstant +forwarding-addr-mask+   #x7fffffffffffffff)
+;; Low tag bit 0 marks an installed entry (all object addresses are >= 2-byte aligned,
+;; preserving full 64-bit canonical x86-64 high-half kernel VAs like #xffff8000... losslessly!).
+(defconstant +forwarding-present-bit+ #x1)
+(defconstant +forwarding-addr-mask+   #xfffffffffffffffe)
 
 (defclass forwarding-storage () ())
 
@@ -73,14 +75,14 @@ demand-paged VA-SPARSE-WORD-STRATUM."
       (unless ok (return-from forwarding-lookup (values nil nil)))
       (let ((word (stratum-ref (forwarding-table-stratum s) idx)))
         (declare (type (unsigned-byte 64) word))
-        (if (logbitp 63 word)
+        (if (logbitp 0 word)
             (values (logand word +forwarding-addr-mask+) t)
             (values nil nil))))))
 
 (defmethod forwarding-try-install ((s off-heap-forwarding-table) reference destination)
   (declare (type (unsigned-byte 64) destination))
   (unless (zerop (logand destination +forwarding-present-bit+))
-    (error "Forwarding destination address exceeds 63-bit canonical off-heap encoding"))
+    (error "Forwarding destination address must be aligned (bit 0 clear)"))
   (multiple-value-bind (addr ptr) (reference-address (%off-heap-model s) reference)
     (unless ptr (error "Cannot forward non-pointer reference"))
     (multiple-value-bind (idx ok) (indexer-address->index (forwarding-table-indexer s) addr)

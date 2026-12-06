@@ -34,6 +34,8 @@
   (let* ((shift (%power-of-two-shift granule-size))
          (mask (1- granule-size))
          (count (ash (- limit base) (- shift))))
+    (unless (and (typep count 'fixnum) (plusp count))
+      (error 'stratum-contract-error :message "Shift-indexer granule count must fit in a positive fixnum"))
     (make-instance 'shift-indexer
                    :base base :limit limit :granule-size granule-size
                    :shift shift :mask mask
@@ -83,8 +85,8 @@
                (typep stride 'fixnum) (plusp stride))
     (error 'stratum-contract-error :message "Invalid stride-indexer geometry"))
   (multiple-value-bind (count rem) (truncate (- limit base) stride)
-    (unless (and (plusp count) (zerop rem))
-      (error 'stratum-contract-error :message "Stride-indexer extent must be a positive multiple of stride"))
+    (unless (and (typep count 'fixnum) (plusp count) (zerop rem))
+      (error 'stratum-contract-error :message "Stride-indexer extent must be a positive fixnum multiple of stride"))
     (make-instance 'stride-indexer
                    :base base :limit limit :stride stride :count count)))
 
@@ -114,7 +116,9 @@
 (defclass segmented-indexer (granule-indexer)
   ((count :type (and fixnum (integer 1 *)) :initarg :segment-count :reader segmented-indexer-count)
    (bases :type (simple-array (unsigned-byte 64) (*)) :initarg :bases :reader segmented-indexer-bases)
-   (limits :type (simple-array (unsigned-byte 64) (*)) :initarg :limits :reader segmented-indexer-limits)
+   ;; Inclusive last byte (limit - 1) stored unboxed so full 64-bit limit #x10000000000000000 works!
+   (lasts :type (simple-array (unsigned-byte 64) (*)) :initarg :lasts)
+   (limits :type simple-vector :initarg :limits :reader segmented-indexer-limits)
    (shifts :type (simple-array (unsigned-byte 8) (*)) :initarg :shifts)
    (offsets :type (simple-array (unsigned-byte 64) (*)) :initarg :offsets)
    (total-granules :type (and fixnum (integer 1 *)) :initarg :total-granules
@@ -128,7 +132,8 @@
   (let* ((sorted (sort (copy-list segments) #'< :key #'first))
          (n (length sorted))
          (bases (make-array n :element-type '(unsigned-byte 64) :initial-element 0))
-         (limits (make-array n :element-type '(unsigned-byte 64) :initial-element 0))
+         (lasts (make-array n :element-type '(unsigned-byte 64) :initial-element 0))
+         (limits (make-array n :initial-element 0))
          (shifts (make-array n :element-type '(unsigned-byte 8) :initial-element 0))
          (offsets (make-array n :element-type '(unsigned-byte 64) :initial-element 0))
          (running 0)
@@ -138,34 +143,37 @@
           for i from 0
           do (destructuring-bind (base limit gsize) seg
                (unless (and (typep base '(unsigned-byte 64))
-                            (typep limit '(unsigned-byte 64))
+                            (typep limit '(integer 1 #x10000000000000000))
                             (< base limit)
                             (%power-of-two-p gsize)
                             (zerop (logand (- limit base) (1- gsize))))
                  (error 'stratum-contract-error :message "Invalid segment geometry"))
-               (when (and (plusp i) (< base (aref limits (1- i))))
+               (when (and (plusp i) (<= base (aref lasts (1- i))))
                  (error 'stratum-contract-error :message "Overlapping segments in segmented-indexer"))
                (unless (= gsize first-gsize)
                  (setf uniform nil))
                (let ((sh (%power-of-two-shift gsize)))
                  (setf (aref bases i) base
-                       (aref limits i) limit
+                       (aref lasts i) (1- limit)
+                       (svref limits i) limit
                        (aref shifts i) sh
                        (aref offsets i) running)
                  (incf running (ash (- limit base) (- sh))))))
+    (unless (and (typep running 'fixnum) (plusp running))
+      (error 'stratum-contract-error :message "Segmented-indexer granule count must fit in a positive fixnum"))
     (make-instance 'segmented-indexer
                    :segment-count n
-                   :bases bases :limits limits :shifts shifts :offsets offsets
+                   :bases bases :lasts lasts :limits limits :shifts shifts :offsets offsets
                    :total-granules running
                    :uniform-size (when uniform first-gsize))))
 
 (defun %find-segment-for-address (idx address)
   (declare (type (unsigned-byte 64) address))
   (let ((bases (segmented-indexer-bases idx))
-        (limits (segmented-indexer-limits idx))
+        (lasts (slot-value idx 'lasts))
         (lo 0)
         (hi (1- (segmented-indexer-count idx))))
-    (declare (type (simple-array (unsigned-byte 64) (*)) bases limits)
+    (declare (type (simple-array (unsigned-byte 64) (*)) bases lasts)
              (type fixnum lo hi))
     (loop while (<= lo hi) do
       (let* ((mid (ash (+ lo hi) -1))
@@ -173,7 +181,7 @@
         (declare (type fixnum mid) (type (unsigned-byte 64) b))
         (cond
           ((< address b) (setf hi (1- mid)))
-          ((>= address (aref limits mid)) (setf lo (1+ mid)))
+          ((> address (aref lasts mid)) (setf lo (1+ mid)))
           (t (return mid)))))))
 
 (defmethod indexer-contains-p ((idx segmented-indexer) address)
@@ -203,6 +211,7 @@
 
 (defmethod indexer-descriptor ((idx segmented-indexer))
   (list :kind :segmented
+        :indexer idx
         :segment-count (segmented-indexer-count idx)
         :total-granules (indexer-granule-count idx)
         :uniform-size (indexer-granule-size idx)))

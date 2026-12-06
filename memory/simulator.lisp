@@ -38,7 +38,25 @@
    (live-frames :type fixnum :initform 0 :reader simulated-live-frame-count)
    (committed-pages :type fixnum :initform 0 :reader simulated-committed-page-count)
    (tlb-epoch :type (unsigned-byte 64) :initform 0 :reader tlb-epoch)
-   (tlb-log :type list :initform nil :reader simulated-tlb-shootdown-log)))
+   (tlb-log :type list :initform nil :reader simulated-tlb-shootdown-log)
+   (vm-lock :type (simple-array (unsigned-byte 64) (1))
+            :initform (make-array 1 :element-type '(unsigned-byte 64) :initial-element 0))))
+
+(defun %sim-vm-lock (space)
+  (let ((lock (slot-value space 'vm-lock)))
+    (declare (type (simple-array (unsigned-byte 64) (1)) lock))
+    (loop
+      (when (and (zerop (aref lock 0))
+                 (= 0 (cas-u64-vector lock 0 0 1)))
+        (memory-fence-primitive :acquire)
+        (return)))))
+
+(defun %sim-vm-unlock (space)
+  (let ((lock (slot-value space 'vm-lock)))
+    (declare (type (simple-array (unsigned-byte 64) (1)) lock))
+    (memory-fence-primitive :release)
+    (cas-u64-vector lock 0 1 0)
+    (values)))
 
 (defun make-simulated-memory-space (&key (page-size 4096))
   (unless (and (power-of-two-p page-size) (>= page-size 64))
@@ -113,79 +131,91 @@ UNMAPPED-PAGE-FAULT or PROTECTION-FAULT with a RETRY-ACCESS restart."
 ;;; Paged memory capability
 (defmethod reserve-va-range ((space simulated-memory-space) base bytes)
   (sim-check-page-range space base bytes)
-  (let ((ptes (slot-value space 'ptes))
-        (start-pg (sim-page-number space base))
-        (count (ash bytes (- (page-shift space)))))
-    (dotimes (i count)
-      (when (gethash (+ start-pg i) ptes)
-        (error 'memory-contract-error :space space
-               :message "VA page is already reserved")))
-    (dotimes (i count)
-      (setf (gethash (+ start-pg i) ptes) (make-sim-pte))))
+  (%sim-vm-lock space)
+  (unwind-protect
+       (let ((ptes (slot-value space 'ptes))
+             (start-pg (sim-page-number space base))
+             (count (ash bytes (- (page-shift space)))))
+         (dotimes (i count)
+           (when (gethash (+ start-pg i) ptes)
+             (error 'memory-contract-error :space space
+                    :message "VA page is already reserved")))
+         (dotimes (i count)
+           (setf (gethash (+ start-pg i) ptes) (make-sim-pte))))
+    (%sim-vm-unlock space))
   (values))
 
 (defmethod release-va-range ((space simulated-memory-space) base bytes)
   (sim-check-page-range space base bytes)
-  (let ((ptes (slot-value space 'ptes))
-        (start-pg (sim-page-number space base))
-        (count (ash bytes (- (page-shift space)))))
-    (dotimes (i count)
-      (let ((pte (gethash (+ start-pg i) ptes)))
-        (unless pte
-          (error 'memory-contract-error :space space :message "Cannot release unreserved VA range"))
-        (when (sim-pte-wired-p pte)
-          (error 'page-wired-error :space space :address (ash (+ start-pg i) (page-shift space))))))
-    (dotimes (i count)
-      (let* ((pg (+ start-pg i))
-             (pte (gethash pg ptes)))
-        (when (sim-pte-frame pte)
-          (sim-release-frame space (sim-pte-frame pte))
-          (decf (slot-value space 'committed-pages)))
-        (remhash pg ptes))))
+  (%sim-vm-lock space)
+  (unwind-protect
+       (let ((ptes (slot-value space 'ptes))
+             (start-pg (sim-page-number space base))
+             (count (ash bytes (- (page-shift space)))))
+         (dotimes (i count)
+           (let ((pte (gethash (+ start-pg i) ptes)))
+             (unless pte
+               (error 'memory-contract-error :space space :message "Cannot release unreserved VA range"))
+             (when (sim-pte-wired-p pte)
+               (error 'page-wired-error :space space :address (ash (+ start-pg i) (page-shift space))))))
+         (dotimes (i count)
+           (let* ((pg (+ start-pg i))
+                  (pte (gethash pg ptes)))
+             (when (sim-pte-frame pte)
+               (sim-release-frame space (sim-pte-frame pte))
+               (decf (slot-value space 'committed-pages)))
+             (remhash pg ptes))))
+    (%sim-vm-unlock space))
   (values))
 
 (defmethod commit-pages ((space simulated-memory-space) base bytes &key (protection :rw))
   (check-type protection page-protection)
   (sim-check-page-range space base bytes)
-  (let ((ptes (slot-value space 'ptes))
-        (start-pg (sim-page-number space base))
-        (count (ash bytes (- (page-shift space)))))
-    (dotimes (i count)
-      (let ((pte (gethash (+ start-pg i) ptes)))
-        (unless pte
-          (error 'memory-contract-error :space space :message "Cannot commit unreserved VA range"))
-        (when (sim-pte-frame pte)
-          (error 'memory-contract-error :space space
-                 :message "Cannot commit already-committed VA page; use PROTECT-PAGES or ZERO-PAGES"))))
-    (dotimes (i count)
-      (let ((pte (gethash (+ start-pg i) ptes)))
-        (setf (sim-pte-frame pte) (sim-alloc-frame space)
-              (sim-pte-protection pte) protection
-              (sim-pte-dirty-p pte) nil
-              (sim-pte-accessed-p pte) nil)
-        (incf (slot-value space 'committed-pages)))))
+  (%sim-vm-lock space)
+  (unwind-protect
+       (let ((ptes (slot-value space 'ptes))
+             (start-pg (sim-page-number space base))
+             (count (ash bytes (- (page-shift space)))))
+         (dotimes (i count)
+           (let ((pte (gethash (+ start-pg i) ptes)))
+             (unless pte
+               (error 'memory-contract-error :space space :message "Cannot commit unreserved VA range"))
+             (when (sim-pte-frame pte)
+               (error 'memory-contract-error :space space
+                      :message "Cannot commit already-committed VA page; use PROTECT-PAGES or ZERO-PAGES"))))
+         (dotimes (i count)
+           (let ((pte (gethash (+ start-pg i) ptes)))
+             (setf (sim-pte-frame pte) (sim-alloc-frame space)
+                   (sim-pte-protection pte) protection
+                   (sim-pte-dirty-p pte) nil
+                   (sim-pte-accessed-p pte) nil)
+             (incf (slot-value space 'committed-pages)))))
+    (%sim-vm-unlock space))
   (values))
 
 (defmethod decommit-pages ((space simulated-memory-space) base bytes)
   (sim-check-page-range space base bytes)
-  (let ((ptes (slot-value space 'ptes))
-        (start-pg (sim-page-number space base))
-        (count (ash bytes (- (page-shift space)))))
-    (dotimes (i count)
-      (let ((pte (gethash (+ start-pg i) ptes)))
-        (unless pte
-          (error 'memory-contract-error :space space :message "Cannot decommit unreserved VA range"))
-        (when (sim-pte-wired-p pte)
-          (error 'page-wired-error :space space :address (ash (+ start-pg i) (page-shift space))))))
-    (dotimes (i count)
-      (let ((pte (gethash (+ start-pg i) ptes)))
-        (when (sim-pte-frame pte)
-          (sim-release-frame space (sim-pte-frame pte))
-          (setf (sim-pte-frame pte) nil
-                (sim-pte-protection pte) :none
-                (sim-pte-dirty-p pte) nil
-                (sim-pte-accessed-p pte) nil)
-          (decf (slot-value space 'committed-pages))))))
+  (%sim-vm-lock space)
+  (unwind-protect
+       (let ((ptes (slot-value space 'ptes))
+             (start-pg (sim-page-number space base))
+             (count (ash bytes (- (page-shift space)))))
+         (dotimes (i count)
+           (let ((pte (gethash (+ start-pg i) ptes)))
+             (unless pte
+               (error 'memory-contract-error :space space :message "Cannot decommit unreserved VA range"))
+             (when (sim-pte-wired-p pte)
+               (error 'page-wired-error :space space :address (ash (+ start-pg i) (page-shift space))))))
+         (dotimes (i count)
+           (let ((pte (gethash (+ start-pg i) ptes)))
+             (when (sim-pte-frame pte)
+               (sim-release-frame space (sim-pte-frame pte))
+               (setf (sim-pte-frame pte) nil
+                     (sim-pte-protection pte) :none
+                     (sim-pte-dirty-p pte) nil
+                     (sim-pte-accessed-p pte) nil)
+               (decf (slot-value space 'committed-pages))))))
+    (%sim-vm-unlock space))
   (values))
 
 (defmethod zero-pages ((space simulated-memory-space) base bytes)

@@ -34,7 +34,7 @@
    #:conditional-weak-policy #:conditional-weak-targets #:conditional-weak-active #:conditional-weak-count
    #:conditional-eph-keys #:conditional-eph-vals #:conditional-eph-active #:conditional-eph-count
    #:conditional-fin-targets #:conditional-fin-tags #:conditional-fin-support #:conditional-fin-active #:conditional-fin-count
-   #:conditional-pending-targets #:conditional-pending-tags #:conditional-pending-count
+   #:conditional-pending-targets #:conditional-pending-tags #:conditional-pending-support #:conditional-pending-count
    #:register-weak-cell #:weak-cell-value #:unregister-weak-cell
    #:register-ephemeron #:ephemeron-entry #:unregister-ephemeron
    #:register-finalizer #:pending-finalizer-count #:queue-pending-finalizer #:pop-pending-finalizer
@@ -146,6 +146,20 @@ such as Claimore or C4 that maintain edge/RC/color metadata when healing."))
         (when (= (cas-u64-vector words idx old new) old)
           (return new))))))
 
+(defun %u64-spin-lock (words idx)
+  (declare (type (simple-array (unsigned-byte 64) (*)) words) (type fixnum idx))
+  (loop
+    (when (and (zerop (aref words idx))
+               (= 0 (cas-u64-vector words idx 0 1)))
+      (memory-fence-primitive :acquire)
+      (return))))
+
+(defun %u64-spin-unlock (words idx)
+  (declare (type (simple-array (unsigned-byte 64) (*)) words) (type fixnum idx))
+  (memory-fence-primitive :release)
+  (cas-u64-vector words idx 1 0)
+  (values))
+
 (defclass epoch-domain ()
   ((epoch-words :type (simple-array (unsigned-byte 64) (2)) :initarg :epoch-words)
    (reader-actors :type simple-vector :initarg :reader-actors)
@@ -159,7 +173,8 @@ such as Claimore or C4 that maintain edge/RC/color metadata when healing."))
     val))
 
 (defclass scoped-protection-domain (protection-domain epoch-domain)
-  ((stop-owners :type simple-vector :initarg :stop-owners)
+  ((stop-lock :type (simple-array (unsigned-byte 64) (1)) :initarg :stop-lock)
+   (stop-owners :type simple-vector :initarg :stop-owners)
    (stop-scopes :type simple-vector :initarg :stop-scopes)
    (stop-continues :type simple-vector :initarg :stop-continues)
    (stop-count :type (and fixnum (integer 0 *)) :initform 0 :reader domain-active-stop-count)))
@@ -171,6 +186,7 @@ such as Claimore or C4 that maintain edge/RC/color metadata when healing."))
   (admit-protection-domain
    (make-instance 'scoped-protection-domain
                   :epoch-words (make-array 2 :element-type '(unsigned-byte 64) :initial-element 0)
+                  :stop-lock (make-array 1 :element-type '(unsigned-byte 64) :initial-element 0)
                   :stop-owners (make-array max-stops :initial-element nil)
                   :stop-scopes (make-array max-stops :initial-element nil)
                   :stop-continues (make-array max-stops :initial-element nil)
@@ -178,22 +194,33 @@ such as Claimore or C4 that maintain edge/RC/color metadata when healing."))
                   :reader-epochs (make-array max-readers :element-type '(unsigned-byte 64) :initial-element 0)
                   :reader-depths (make-array max-readers :element-type '(unsigned-byte 64) :initial-element 0))))
 
-(defun domain-active-stops (domain)
-  "Cold inspection helper returning active (owner scope continue-set) tuples."
-  (let ((owners (slot-value domain 'stop-owners))
-        (scopes (slot-value domain 'stop-scopes))
-        (continues (slot-value domain 'stop-continues))
-        (result nil))
-    (dotimes (i (length owners) (nreverse result))
-      (when (svref owners i)
-        (push (list (svref owners i) (svref scopes i) (svref continues i)) result)))))
-
-(defun find-stop-slot (domain owner)
+(defun %find-stop-slot-unlocked (domain owner)
   (let ((owners (slot-value domain 'stop-owners)))
     (declare (type simple-vector owners))
     (dotimes (i (length owners) nil)
       (when (eq (svref owners i) owner)
         (return i)))))
+
+(defun domain-active-stops (domain)
+  "Cold inspection helper returning active (owner scope continue-set) tuples."
+  (let ((lock (slot-value domain 'stop-lock)))
+    (%u64-spin-lock lock 0)
+    (unwind-protect
+         (let ((owners (slot-value domain 'stop-owners))
+               (scopes (slot-value domain 'stop-scopes))
+               (continues (slot-value domain 'stop-continues))
+               (result nil))
+           (dotimes (i (length owners) (nreverse result))
+             (when (svref owners i)
+               (push (list (svref owners i) (svref scopes i) (svref continues i)) result))))
+      (%u64-spin-unlock lock 0))))
+
+(defun find-stop-slot (domain owner)
+  (let ((lock (slot-value domain 'stop-lock)))
+    (%u64-spin-lock lock 0)
+    (unwind-protect
+         (%find-stop-slot-unlocked domain owner)
+      (%u64-spin-unlock lock 0))))
 
 (defun scopes-conflict-p (a b)
   (cond
@@ -224,30 +251,34 @@ such as Claimore or C4 that maintain edge/RC/color metadata when healing."))
               (and (consp scope) (eq (first scope) :entities) (consp (rest scope)) (null (cddr scope))
                    (vectorp (second scope))))
     (error 'protection-contract-error :domain domain :message "Invalid stop scope"))
-  (let ((owners (slot-value domain 'stop-owners))
-        (scopes (slot-value domain 'stop-scopes))
-        (continues (slot-value domain 'stop-continues))
-        (free-slot nil))
-    (declare (type simple-vector owners scopes continues))
-    (dotimes (i (length owners))
-      (let ((active-owner (svref owners i)))
-        (cond
-          (active-owner
-           (when (or (eq active-owner owner)
-                     (scopes-conflict-p (svref scopes i) scope))
-             (error 'protection-contract-error :domain domain
-                    :message "Stop scope conflicts with active stop")))
-          ((null free-slot)
-           (setf free-slot i)))))
-    (unless free-slot
-      (error 'protection-contract-error :domain domain :message "Scoped protection stop table full"))
-    (setf (svref owners free-slot) owner
-          (svref scopes free-slot) scope
-          (svref continues free-slot) continue-set)
-    (incf (slot-value domain 'stop-count))
-    (when (eq scope :all)
-      (setf (domain-owner domain) owner))
-    owner))
+  (let ((lock (slot-value domain 'stop-lock)))
+    (%u64-spin-lock lock 0)
+    (unwind-protect
+         (let ((owners (slot-value domain 'stop-owners))
+               (scopes (slot-value domain 'stop-scopes))
+               (continues (slot-value domain 'stop-continues))
+               (free-slot nil))
+           (declare (type simple-vector owners scopes continues))
+           (dotimes (i (length owners))
+             (let ((active-owner (svref owners i)))
+               (cond
+                 (active-owner
+                  (when (or (eq active-owner owner)
+                            (scopes-conflict-p (svref scopes i) scope))
+                    (error 'protection-contract-error :domain domain
+                           :message "Stop scope conflicts with active stop")))
+                 ((null free-slot)
+                  (setf free-slot i)))))
+           (unless free-slot
+             (error 'protection-contract-error :domain domain :message "Scoped protection stop table full"))
+           (setf (svref owners free-slot) owner
+                 (svref scopes free-slot) scope
+                 (svref continues free-slot) continue-set)
+           (incf (slot-value domain 'stop-count))
+           (when (eq scope :all)
+             (setf (domain-owner domain) owner))
+           owner)
+      (%u64-spin-unlock lock 0))))
 
 (defmethod acquire-scoped-protection ((domain scoped-protection-domain) owner scope
                                       &key continue-set)
@@ -261,24 +292,32 @@ such as Claimore or C4 that maintain edge/RC/color metadata when healing."))
   owner)
 
 (defmethod domain-access-permitted-p ((domain scoped-protection-domain) owner)
-  (if (null owner)
-      (null (domain-owner domain))
-      (not (null (find-stop-slot domain owner)))))
+  (let ((lock (slot-value domain 'stop-lock)))
+    (%u64-spin-lock lock 0)
+    (unwind-protect
+         (if (null owner)
+             (null (domain-owner domain))
+             (not (null (%find-stop-slot-unlocked domain owner))))
+      (%u64-spin-unlock lock 0))))
 
 (defun entity-stopped-p (domain entity-id)
   "Return T iff ENTITY-ID is currently paused by an :ALL or (:ENTITIES ...) stop."
-  (let ((owners (slot-value domain 'stop-owners))
-        (scopes (slot-value domain 'stop-scopes)))
-    (declare (type simple-vector owners scopes))
-    (dotimes (i (length owners) nil)
-      (when (svref owners i)
-        (let ((scope (svref scopes i)))
-          (cond ((eq scope :all) (return t))
-                ((and (consp scope) (eq (first scope) :entities))
-                 (let ((ids (second scope)))
-                   (dotimes (j (length ids))
-                     (when (eql entity-id (aref ids j))
-                       (return-from entity-stopped-p t)))))))))))
+  (let ((lock (slot-value domain 'stop-lock)))
+    (%u64-spin-lock lock 0)
+    (unwind-protect
+         (let ((owners (slot-value domain 'stop-owners))
+               (scopes (slot-value domain 'stop-scopes)))
+           (declare (type simple-vector owners scopes))
+           (dotimes (i (length owners) nil)
+             (when (svref owners i)
+               (let ((scope (svref scopes i)))
+                 (cond ((eq scope :all) (return t))
+                       ((and (consp scope) (eq (first scope) :entities))
+                        (let ((ids (second scope)))
+                          (dotimes (j (length ids))
+                            (when (eql entity-id (aref ids j))
+                              (return-from entity-stopped-p t))))))))))
+      (%u64-spin-unlock lock 0))))
 
 (defun require-entity-access (domain entity-id)
   "Verify ENTITY-ID is not currently stopped on DOMAIN."
@@ -287,8 +326,8 @@ such as Claimore or C4 that maintain edge/RC/color metadata when healing."))
            :message "Entity is currently stopped by an active protection scope"))
   entity-id)
 
-(defun %release-scoped-protection-unchecked (domain owner)
-  (let ((slot (find-stop-slot domain owner)))
+(defun %release-scoped-protection-locked (domain owner)
+  (let ((slot (%find-stop-slot-unlocked domain owner)))
     (unless slot
       (error 'protection-contract-error :domain domain
              :message "Owner does not hold an active scoped stop"))
@@ -301,15 +340,26 @@ such as Claimore or C4 that maintain edge/RC/color metadata when healing."))
         (setf (domain-owner domain) nil)))
     :released))
 
+(defun %release-scoped-protection-unchecked (domain owner)
+  (let ((lock (slot-value domain 'stop-lock)))
+    (%u64-spin-lock lock 0)
+    (unwind-protect
+         (%release-scoped-protection-locked domain owner)
+      (%u64-spin-unlock lock 0))))
+
 (defmethod release-scoped-protection ((domain scoped-protection-domain) (owner collector))
-  (let ((slot (find-stop-slot domain owner)))
-    (unless slot
-      (error 'protection-contract-error :domain domain
-             :message "Owner does not hold an active scoped stop"))
-    (unless (member (collector-phase owner) '(:idle :complete))
-      (error 'protection-contract-error :domain domain
-             :message "Cannot release failed or active collector; use ABANDON-PROTECTION"))
-    (%release-scoped-protection-unchecked domain owner)))
+  (let ((lock (slot-value domain 'stop-lock)))
+    (%u64-spin-lock lock 0)
+    (unwind-protect
+         (let ((slot (%find-stop-slot-unlocked domain owner)))
+           (unless slot
+             (error 'protection-contract-error :domain domain
+                    :message "Owner does not hold an active scoped stop"))
+           (unless (member (collector-phase owner) '(:idle :complete))
+             (error 'protection-contract-error :domain domain
+                    :message "Cannot release failed or active collector; use ABANDON-PROTECTION"))
+           (%release-scoped-protection-locked domain owner))
+      (%u64-spin-unlock lock 0))))
 
 (defmethod release-scoped-protection ((domain scoped-protection-domain) owner)
   (%release-scoped-protection-unchecked domain owner))
@@ -322,16 +372,20 @@ such as Claimore or C4 that maintain edge/RC/color metadata when healing."))
   (unless (eq (collector-phase owner) :failed)
     (error 'protection-contract-error :domain domain
            :message "Only a :FAILED collector may abandon protection"))
-  (let ((slot (find-stop-slot domain owner)))
-    (unless slot
-      (error 'protection-contract-error :domain domain :message "Collector holds no active stop"))
-    (let ((scope (svref (slot-value domain 'stop-scopes) slot)))
-      (setf (svref (slot-value domain 'stop-owners) slot) nil
-            (svref (slot-value domain 'stop-scopes) slot) nil
-            (svref (slot-value domain 'stop-continues) slot) nil)
-      (decf (slot-value domain 'stop-count))
-      (when (eq scope :all)
-        (setf (domain-owner domain) nil)))))
+  (let ((lock (slot-value domain 'stop-lock)))
+    (%u64-spin-lock lock 0)
+    (unwind-protect
+         (let ((slot (%find-stop-slot-unlocked domain owner)))
+           (unless slot
+             (error 'protection-contract-error :domain domain :message "Collector holds no active stop"))
+           (let ((scope (svref (slot-value domain 'stop-scopes) slot)))
+             (setf (svref (slot-value domain 'stop-owners) slot) nil
+                   (svref (slot-value domain 'stop-scopes) slot) nil
+                   (svref (slot-value domain 'stop-continues) slot) nil)
+             (decf (slot-value domain 'stop-count))
+             (when (eq scope :all)
+               (setf (domain-owner domain) nil))))
+      (%u64-spin-unlock lock 0))))
 
 (defun service-in-continue-set-p (service continue-set)
   (cond ((null continue-set) nil)
@@ -343,13 +397,17 @@ such as Claimore or C4 that maintain edge/RC/color metadata when healing."))
 
 (defun domain-continue-service-admitted-p (domain service)
   "Return T iff SERVICE is permitted to progress under all currently active stops."
-  (let ((owners (slot-value domain 'stop-owners))
-        (continues (slot-value domain 'stop-continues)))
-    (declare (type simple-vector owners continues))
-    (dotimes (i (length owners) t)
-      (when (and (svref owners i)
-                 (not (service-in-continue-set-p service (svref continues i))))
-        (return nil)))))
+  (let ((lock (slot-value domain 'stop-lock)))
+    (%u64-spin-lock lock 0)
+    (unwind-protect
+         (let ((owners (slot-value domain 'stop-owners))
+               (continues (slot-value domain 'stop-continues)))
+           (declare (type simple-vector owners continues))
+           (dotimes (i (length owners) t)
+             (when (and (svref owners i)
+                        (not (service-in-continue-set-p service (svref continues i))))
+               (return nil))))
+      (%u64-spin-unlock lock 0))))
 
 (defun require-continue-service (domain service)
   (unless (domain-continue-service-admitted-p domain service)
@@ -395,6 +453,7 @@ such as Claimore or C4 that maintain edge/RC/color metadata when healing."))
                            (return i)))))
           (unless claimed
             (error 'protection-contract-error :domain domain :message "Epoch reader table full"))
+          (memory-fence-primitive :seq-cst)
           (let ((e (current-epoch domain)))
             (setf (svref actors claimed) actor
                   (aref epochs claimed) e)
@@ -444,6 +503,7 @@ such as Claimore or C4 that maintain edge/RC/color metadata when healing."))
     (declare (type (simple-array (unsigned-byte 64) (*)) epochs depths))
     (dotimes (i (length depths) t)
       (let ((d (aref depths i)))
+        (memory-fence-primitive :acquire)
         (when (or (= d +epoch-slot-claiming+)
                   (and (plusp d) (< (aref epochs i) target-epoch)))
           (return nil))))))
@@ -458,8 +518,9 @@ such as Claimore or C4 that maintain edge/RC/color metadata when healing."))
       (error 'protection-contract-error :domain domain
              :message "TLB shootdown requires SPACE, SHOOTDOWN-BASE, and SHOOTDOWN-BYTES"))
     (require-capability space 'tlb-shootdown-capability))
-  ;; Atomically publish TARGET first so no concurrent ENTER-EPOCH can enter CUR after
-  ;; quiescence verification begins; roll back if an existing reader still holds < TARGET.
+  ;; Monotonically publish TARGET first so no concurrent ENTER-EPOCH can enter CUR after
+  ;; quiescence verification begins. Never roll ewords[0] back: rolling back breaks epoch
+  ;; monotonicity, creates ABA with readers that observed TARGET, and starves drainage!
   (let ((ewords (slot-value domain 'epoch-words)))
     (declare (type (simple-array (unsigned-byte 64) (2)) ewords))
     (loop
@@ -468,8 +529,6 @@ such as Claimore or C4 that maintain edge/RC/color metadata when healing."))
         (when (= cur (cas-u64-vector ewords 0 cur target))
           (memory-fence-primitive :seq-cst)
           (unless (epoch-quiescent-p domain target)
-            (cas-u64-vector ewords 0 target cur)
-            (memory-fence-primitive :seq-cst)
             (error 'epoch-quiescence-error :domain domain :target-epoch target
                    :message "Active readers still hold a prior epoch"))
           (when (or shootdown-base shootdown-bytes)
@@ -477,78 +536,140 @@ such as Claimore or C4 that maintain edge/RC/color metadata when healing."))
           (return target))))))
 
 ;;; ---------------------------------------------------------------------------
-;;; SATB / Pre-Write Mutator Barrier Buffer (raw 64-bit words, zero consing)
+;;; SATB / Pre-Write Mutator Barrier Buffer (raw 64-bit words, thread-safe ring)
+;;;   state[0] = micro-lock (0/1), state[1] = count, state[2] = active flushers,
+;;;   state[3] = monotonic activity-seq (observed by WORK-TERMINATED-P!),
+;;;   state[4] = ring head, state[5] = ring tail.
 ;;; ---------------------------------------------------------------------------
 (defclass satb-buffer ()
   ((words :type (simple-array (unsigned-byte 64) (*)) :initarg :words)
-   (count :type (and fixnum (integer 0 *)) :initform 0 :reader satb-buffer-count)
-   (flushing :type (and fixnum (integer 0 *)) :initform 0)))
+   (state :type (simple-array (unsigned-byte 64) (6)) :initarg :state)))
 
 (defun make-satb-buffer (&optional (capacity 256))
   (unless (and (typep capacity 'fixnum) (plusp capacity))
     (error 'clamsara-error :message "SATB buffer capacity must be a positive fixnum"))
   (make-instance 'satb-buffer
                  :words (make-array capacity :element-type '(unsigned-byte 64)
+                                    :initial-element 0)
+                 :state (make-array 6 :element-type '(unsigned-byte 64)
                                     :initial-element 0)))
+
+(defun satb-buffer-count (buffer)
+  (memory-fence-primitive :acquire)
+  (aref (the (simple-array (unsigned-byte 64) (6)) (slot-value buffer 'state)) 1))
+
+(defun satb-buffer-seq (buffer)
+  (memory-fence-primitive :acquire)
+  (aref (the (simple-array (unsigned-byte 64) (6)) (slot-value buffer 'state)) 3))
 
 (defun satb-buffer-capacity (buffer)
   (length (the (simple-array (unsigned-byte 64) (*)) (slot-value buffer 'words))))
 
 (defun satb-buffer-empty-p (buffer)
-  (let ((empty (and (zerop (slot-value buffer 'count))
-                    (zerop (slot-value buffer 'flushing)))))
+  (let ((st (slot-value buffer 'state)))
+    (declare (type (simple-array (unsigned-byte 64) (6)) st))
     (memory-fence-primitive :acquire)
-    empty))
+    (let ((empty (and (zerop (aref st 1)) (zerop (aref st 2)))))
+      (memory-fence-primitive :acquire)
+      empty)))
 
 (defun satb-ensure-space (buffer &optional on-full)
   "Guarantee at least one free slot in BUFFER before a mutator commits a CAS/store."
-  (let ((words (slot-value buffer 'words))
-        (count (slot-value buffer 'count)))
-    (declare (type (simple-array (unsigned-byte 64) (*)) words) (type fixnum count))
-    (when (= count (length words))
+  (let ((cap (satb-buffer-capacity buffer)))
+    (declare (type fixnum cap))
+    (when (>= (satb-buffer-count buffer) cap)
       (unless on-full
         (error 'clamsara-error :message "SATB buffer full with no flush callback"))
       (funcall on-full buffer)
-      (when (= (slot-value buffer 'count) (length words))
+      (when (>= (satb-buffer-count buffer) cap)
         (error 'clamsara-error :message "SATB flush callback did not drain buffer")))))
 
 (defun satb-record (buffer word &optional on-full)
-  "Record overwritten 64-bit WORD into BUFFER. When full, invokes ON-FULL
+  "Atomically record overwritten 64-bit WORD into BUFFER. When full, invokes ON-FULL
 (which must drain BUFFER) before storing."
   (declare (type (unsigned-byte 64) word))
-  (satb-ensure-space buffer on-full)
-  (let ((words (slot-value buffer 'words))
-        (count (slot-value buffer 'count)))
-    (declare (type (simple-array (unsigned-byte 64) (*)) words) (type fixnum count))
-    (setf (aref words count) word
-          (slot-value buffer 'count) (1+ count))
-    (memory-fence-primitive :release)
-    word))
+  (let* ((words (slot-value buffer 'words))
+         (st (slot-value buffer 'state))
+         (cap (length words))
+         (flushed nil))
+    (declare (type (simple-array (unsigned-byte 64) (*)) words)
+             (type (simple-array (unsigned-byte 64) (6)) st)
+             (type fixnum cap))
+    (loop
+      (%u64-spin-lock st 0)
+      (let ((count (aref st 1)))
+        (if (< count cap)
+            (let* ((tail (aref st 5))
+                   (next-tail (if (= (1+ tail) cap) 0 (1+ tail))))
+              (setf (aref st 3) (ldb (byte 64 0) (1+ (aref st 3)))
+                    (aref words tail) word
+                    (aref st 5) next-tail
+                    (aref st 1) (1+ count))
+              (memory-fence-primitive :seq-cst)
+              (%u64-spin-unlock st 0)
+              (return word))
+            (progn
+              (%u64-spin-unlock st 0)
+              (when flushed
+                (error 'clamsara-error :message "SATB flush callback did not drain buffer"))
+              (unless on-full
+                (error 'clamsara-error :message "SATB buffer full with no flush callback"))
+              (funcall on-full buffer)
+              (setf flushed t)))))))
 
 (defun flush-satb-buffer (buffer visitor)
   "Drain all recorded 64-bit words from BUFFER into VISITOR (a function of one u64 word).
-Keeps SATB-BUFFER-EMPTY-P false while flushing is in progress and preserves unvisited
-entries if VISITOR signals an error."
-  (let ((words (slot-value buffer 'words))
-        (count (slot-value buffer 'count))
-        (done 0))
-    (declare (type (simple-array (unsigned-byte 64) (*)) words) (type fixnum count done))
-    (incf (slot-value buffer 'flushing))
+Thread-safe with concurrent SATB-RECORD, keeps SATB-BUFFER-EMPTY-P false while flushing is
+in progress, and preserves unvisited entries if VISITOR signals an error."
+  (let* ((words (slot-value buffer 'words))
+         (st (slot-value buffer 'state))
+         (cap (length words))
+         (done 0))
+    (declare (type (simple-array (unsigned-byte 64) (*)) words)
+             (type (simple-array (unsigned-byte 64) (6)) st)
+             (type fixnum cap done))
+    (%atomic-inc-u64 st 2)
+    (memory-fence-primitive :seq-cst)
     (unwind-protect
-         (progn
-           (dotimes (i count)
-             (funcall visitor (aref words i))
-             (incf done))
-           done)
-      (let ((current (slot-value buffer 'count)))
-        (declare (type fixnum current))
-        (when (plusp done)
-          (let ((remaining (- current done)))
-            (declare (type fixnum remaining))
-            (when (plusp remaining)
-              (replace words words :start1 0 :end1 remaining :start2 done :end2 current))
-            (setf (slot-value buffer 'count) (max 0 remaining)))))
-      (decf (slot-value buffer 'flushing)))))
+         (let ((to-drain 0))
+           (declare (type fixnum to-drain))
+           (%u64-spin-lock st 0)
+           (setf to-drain (aref st 1))
+           (%u64-spin-unlock st 0)
+           (dotimes (i to-drain done)
+             (let ((word 0) (have nil))
+               (declare (type (unsigned-byte 64) word))
+               (%u64-spin-lock st 0)
+               (let ((count (aref st 1)))
+                 (when (plusp count)
+                   (let* ((head (aref st 4))
+                          (next-head (if (= (1+ head) cap) 0 (1+ head))))
+                     (setf word (aref words head)
+                           (aref st 4) next-head
+                           (aref st 1) (1- count)
+                           (aref st 3) (ldb (byte 64 0) (1+ (aref st 3)))
+                           have t))))
+               (%u64-spin-unlock st 0)
+               (unless have (return done))
+               (let ((ok nil))
+                 (unwind-protect
+                      (progn
+                        (funcall visitor word)
+                        (setf ok t)
+                        (incf done))
+                   (unless ok
+                     ;; Preserve unvisited entry at front of ring when VISITOR unwinds!
+                     (%u64-spin-lock st 0)
+                     (let ((count (aref st 1)))
+                       (when (< count cap)
+                         (let* ((head (aref st 4))
+                                (prev-head (if (zerop head) (1- cap) (1- head))))
+                           (setf (aref words prev-head) word
+                                 (aref st 4) prev-head
+                                 (aref st 1) (1+ count)
+                                 (aref st 3) (ldb (byte 64 0) (1+ (aref st 3)))))))
+                     (%u64-spin-unlock st 0)))))))
+      (%atomic-dec-u64 st 2))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Raw (unsigned-byte 64) Lock-Free ABA-Safe Work-Packet Pool & Termination
@@ -765,7 +886,8 @@ entries if VISITOR signals an error."
   ((pool :type work-packet-pool :initarg :pool :reader termination-pool)
    (active-word :type (simple-array (unsigned-byte 64) (1)) :initarg :active-word)
    (satb-buffers :type simple-vector :initarg :satb-buffers)
-   (satb-count :type (and fixnum (integer 0 *)) :initform 0)))
+   ;; satb-state[0] = lock, satb-state[1] = registered SATB count
+   (satb-state :type (simple-array (unsigned-byte 64) (2)) :initarg :satb-state)))
 
 (defun termination-active-workers (coordinator)
   (memory-fence-primitive :acquire)
@@ -777,26 +899,35 @@ entries if VISITOR signals an error."
   (make-instance 'termination-coordinator
                  :pool pool
                  :active-word (make-array 1 :element-type '(unsigned-byte 64) :initial-element 0)
-                 :satb-buffers (make-array max-satb-buffers :initial-element nil)))
+                 :satb-buffers (make-array max-satb-buffers :initial-element nil)
+                 :satb-state (make-array 2 :element-type '(unsigned-byte 64) :initial-element 0)))
 
 (defun termination-satb-buffers (coordinator)
-  (let ((bufs (slot-value coordinator 'satb-buffers))
-        (n (slot-value coordinator 'satb-count))
-        (result nil))
+  (let* ((bufs (slot-value coordinator 'satb-buffers))
+         (st (slot-value coordinator 'satb-state))
+         (n (progn (memory-fence-primitive :acquire) (aref st 1)))
+         (result nil))
     (dotimes (i n (nreverse result))
       (push (svref bufs i) result))))
 
 (defun register-satb-buffer (coordinator buffer)
   (let ((bufs (slot-value coordinator 'satb-buffers))
-        (n (slot-value coordinator 'satb-count)))
-    (declare (type simple-vector bufs) (type fixnum n))
-    (dotimes (i n)
-      (when (eq (svref bufs i) buffer) (return-from register-satb-buffer buffer)))
-    (when (= n (length bufs))
-      (error 'clamsara-error :message "Termination coordinator SATB registry full"))
-    (setf (svref bufs n) buffer
-          (slot-value coordinator 'satb-count) (1+ n)))
-  buffer)
+        (st (slot-value coordinator 'satb-state)))
+    (declare (type simple-vector bufs)
+             (type (simple-array (unsigned-byte 64) (2)) st))
+    (%u64-spin-lock st 0)
+    (unwind-protect
+         (let ((n (aref st 1)))
+           (dotimes (i n)
+             (when (eq (svref bufs i) buffer)
+               (return-from register-satb-buffer buffer)))
+           (when (= n (length bufs))
+             (error 'clamsara-error :message "Termination coordinator SATB registry full"))
+           (setf (svref bufs n) buffer)
+           (memory-fence-primitive :release)
+           (setf (aref st 1) (1+ n))
+           buffer)
+      (%u64-spin-unlock st 0))))
 
 (defun worker-enter (coordinator)
   "Lock-free atomic worker enter via hardware CAS (bumps activity-epoch for race-free termination)."
@@ -810,25 +941,38 @@ entries if VISITOR signals an error."
       (error 'clamsara-error :message "Active worker count underflow"))
     next))
 
+(defun %satb-activity-sum (bufs count)
+  (declare (type simple-vector bufs) (type fixnum count))
+  (let ((sum 0))
+    (declare (type (unsigned-byte 64) sum))
+    (dotimes (i count sum)
+      (setf sum (ldb (byte 64 0) (+ sum (satb-buffer-seq (svref bufs i))))))))
+
 (defun work-terminated-p (coordinator)
-  "Producer-aware lock-free linearizable termination: validates activity-epoch unchanged across
-checking active-workers==0, full-count==0, empty full-stack, empty local-packet, and empty SATBs."
+  "Producer-aware lock-free linearizable termination: validates pool activity-epoch, SATB
+registry count, AND monotonic SATB activity-seq sum unchanged across checking
+active-workers==0, full-count==0, empty full-stack, empty local-packet, and empty SATBs."
   (let* ((pool (termination-pool coordinator))
          (heads (slot-value pool 'heads))
-         (v1 (aref (the (simple-array (unsigned-byte 64) (5)) heads) 4)))
-    (declare (type (simple-array (unsigned-byte 64) (5)) heads))
+         (bufs (slot-value coordinator 'satb-buffers))
+         (satb-st (slot-value coordinator 'satb-state))
+         (v1 (aref (the (simple-array (unsigned-byte 64) (5)) heads) 4))
+         (n1 (progn (memory-fence-primitive :acquire) (aref satb-st 1)))
+         (s1 (%satb-activity-sum bufs n1)))
+    (declare (type (simple-array (unsigned-byte 64) (5)) heads)
+             (type simple-vector bufs)
+             (type (simple-array (unsigned-byte 64) (2)) satb-st))
     (memory-fence-primitive :seq-cst)
     (and (zerop (termination-active-workers coordinator))
          (zerop (work-packet-pool-full-count pool))
          (= +treiber-empty+ (ldb (byte 32 0) (aref heads 1)))
          (let ((local (slot-value pool 'local-packet)))
            (or (null local) (zerop (work-packet-count local))))
-         (let ((bufs (slot-value coordinator 'satb-buffers))
-               (n (slot-value coordinator 'satb-count)))
-           (declare (type simple-vector bufs) (type fixnum n))
-           (dotimes (i n t)
-             (unless (satb-buffer-empty-p (svref bufs i))
-               (return nil))))
+         (dotimes (i n1 t)
+           (unless (satb-buffer-empty-p (svref bufs i))
+             (return nil)))
          (progn
            (memory-fence-primitive :seq-cst)
-           (= v1 (aref heads 4))))))
+           (and (= v1 (aref heads 4))
+                (= n1 (aref satb-st 1))
+                (= s1 (%satb-activity-sum bufs n1)))))))

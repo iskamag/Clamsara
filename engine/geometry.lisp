@@ -14,6 +14,11 @@
         (make-shift-indexer base limit stride)
         (make-stride-indexer base limit stride))))
 
+(defun %address-within-object-p (model start interior-address)
+  (declare (type (unsigned-byte 64) start interior-address))
+  (let ((span (object-span model (reference-at model start))))
+    (< interior-address (+ start span))))
+
 (defmethod containing-object-start ((allocator bump-allocator) interior-address)
   (declare (type (unsigned-byte 64) interior-address))
   (unless (in-used-buffer-p allocator interior-address)
@@ -28,7 +33,10 @@
          (hit (position 1 (the simple-bit-vector starts)
                         :from-end t :start 0 :end (min (1+ idx) (length starts)))))
     (if hit
-        (values (+ base (if (>= shift 0) (ash hit shift) (* hit stride))) t)
+        (let ((start (+ base (if (>= shift 0) (ash hit shift) (* hit stride)))))
+          (if (%address-within-object-p (allocator-model allocator) start interior-address)
+              (values start t)
+              (values 0 nil)))
         (values 0 nil))))
 
 (defmethod containing-object-start ((allocator pool-allocator) interior-address)
@@ -42,7 +50,8 @@
                   (ash (- interior-address base) (- shift))
                   (truncate (- interior-address base) stride)))
          (start (+ base (if (>= shift 0) (ash idx shift) (* idx stride)))))
-    (if (allocator-start-p allocator start)
+    (if (and (allocator-start-p allocator start)
+             (%address-within-object-p (allocator-model allocator) start interior-address))
         (values start t)
         (values 0 nil))))
 
@@ -60,5 +69,8 @@
          (hit (position 1 (the simple-bit-vector starts)
                         :from-end t :start block-start-idx :end (min (1+ idx) (length starts)))))
     (if hit
-        (values (+ base (ash hit gshift)) t)
+        (let ((start (+ base (ash hit gshift))))
+          (if (%address-within-object-p (allocator-model allocator) start interior-address)
+              (values start t)
+              (values 0 nil)))
         (values 0 nil))))

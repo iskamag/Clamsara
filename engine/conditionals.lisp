@@ -41,6 +41,8 @@
                     :reader conditional-pending-targets)
    (pending-tags :type (simple-array (unsigned-byte 64) (*)) :initarg :pending-tags
                  :reader conditional-pending-tags)
+   (pending-support :type (simple-array (unsigned-byte 64) (*)) :initarg :pending-support
+                    :reader conditional-pending-support)
    (pending-count :type fixnum :initform 0 :accessor conditional-pending-count)))
 
 (defun make-conditional-registry (&key (nil-word 2) (max-weak 256) (max-ephemerons 256)
@@ -65,7 +67,8 @@
                  :fin-support (make-array max-finalizers :element-type '(unsigned-byte 64) :initial-element nil-word)
                  :fin-active (make-array max-finalizers :element-type 'bit :initial-element 0)
                  :pending-targets (make-array max-finalizers :element-type '(unsigned-byte 64) :initial-element nil-word)
-                 :pending-tags (make-array max-finalizers :element-type '(unsigned-byte 64) :initial-element 0)))
+                 :pending-tags (make-array max-finalizers :element-type '(unsigned-byte 64) :initial-element 0)
+                 :pending-support (make-array max-finalizers :element-type '(unsigned-byte 64) :initial-element nil-word)))
 
 (defun register-weak-cell (reg target-word)
   (declare (type (unsigned-byte 64) target-word))
@@ -148,16 +151,18 @@
 (defun pending-finalizer-count (reg)
   (conditional-pending-count reg))
 
-(defun queue-pending-finalizer (reg target-word tag)
+(defun queue-pending-finalizer (reg target-word tag &optional support-word)
   (declare (type (unsigned-byte 64) target-word tag))
   (let ((pt (conditional-pending-targets reg))
         (pg (conditional-pending-tags reg))
+        (ps (conditional-pending-support reg))
         (n (conditional-pending-count reg)))
-    (declare (type (simple-array (unsigned-byte 64) (*)) pt pg) (type fixnum n))
+    (declare (type (simple-array (unsigned-byte 64) (*)) pt pg ps) (type fixnum n))
     (unless (< n (length pt))
       (error 'clamsara-error :message "Pending finalizer queue capacity exhausted"))
     (setf (aref pt n) target-word
           (aref pg n) tag
+          (aref ps n) (or support-word (conditional-nil-word reg))
           (conditional-pending-count reg) (1+ n))
     n))
 
@@ -167,15 +172,18 @@
     (if (plusp n)
         (let ((idx (1- n))
               (pt (conditional-pending-targets reg))
-              (pg (conditional-pending-tags reg)))
-          (declare (type fixnum idx) (type (simple-array (unsigned-byte 64) (*)) pt pg))
+              (pg (conditional-pending-tags reg))
+              (ps (conditional-pending-support reg)))
+          (declare (type fixnum idx) (type (simple-array (unsigned-byte 64) (*)) pt pg ps))
           (let ((target (aref pt idx))
-                (tag (aref pg idx)))
+                (tag (aref pg idx))
+                (support (aref ps idx)))
             (setf (aref pt idx) (conditional-nil-word reg)
                   (aref pg idx) 0
+                  (aref ps idx) (conditional-nil-word reg)
                   (conditional-pending-count reg) idx)
-            (values target tag t)))
-        (values (conditional-nil-word reg) 0 nil))))
+            (values target tag t support)))
+        (values (conditional-nil-word reg) 0 nil (conditional-nil-word reg)))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Stratified Conditional Resolution (Hayes Ephemerons + L vs S Weak/Finalizer)
@@ -218,13 +226,18 @@
   4. Discover dying finalizers, resurrect targets, re-run strong + ephemeron closure -> S.
   5. If :WEAK-AFTER-FINALIZER, clear dead weak cells against S; clear dead ephemerons."
   (let ((nw (conditional-nil-word reg)))
-    ;; Pending finalizers & active callback support roots are always strong roots.
+    ;; Pending finalizers (targets + callback support roots) & active callback support roots
+    ;; are always strong roots until the pending finalizer is popped/consumed.
     (let ((pt (conditional-pending-targets reg))
+          (ps (conditional-pending-support reg))
           (pn (conditional-pending-count reg)))
       (dotimes (i pn)
         (multiple-value-bind (addr ptr) (reference-address model (aref pt i))
           (when (and ptr (not (funcall live-p-fn addr)))
-            (funcall mark-fn addr)))))
+            (funcall mark-fn addr)))
+        (multiple-value-bind (saddr sptr) (reference-address model (aref ps i))
+          (when (and sptr (not (funcall live-p-fn saddr)))
+            (funcall mark-fn saddr)))))
     (let ((fs (conditional-fin-support reg))
           (fa (conditional-fin-active reg))
           (fn (conditional-fin-count reg)))
@@ -248,13 +261,14 @@
           (resurrected nil))
       (dotimes (i fn)
         (when (= 1 (sbit fa i))
-          (let ((tw (aref ft i)))
+          (let ((tw (aref ft i))
+                (sw (aref fs i)))
             (multiple-value-bind (addr ptr) (reference-address model tw)
               (when (and ptr (not (funcall live-p-fn addr)))
                 (setf (sbit fa i) 0
                       (aref ft i) nw
                       (aref fs i) nw)
-                (queue-pending-finalizer reg tw (aref fg i))
+                (queue-pending-finalizer reg tw (aref fg i) sw)
                 (funcall mark-fn addr)
                 (setf resurrected t))))))
       (when resurrected
@@ -315,9 +329,11 @@ and pending finalizers whose targets were forwarded (in-header or off-heap forwa
         (setf (aref ft i) (%conditional-repair-word model (aref ft i) forwarding)
               (aref fs i) (%conditional-repair-word model (aref fs i) forwarding)))))
   (let ((pt (conditional-pending-targets reg))
+        (ps (conditional-pending-support reg))
         (pn (conditional-pending-count reg)))
     (dotimes (i pn)
-      (setf (aref pt i) (%conditional-repair-word model (aref pt i) forwarding))))
+      (setf (aref pt i) (%conditional-repair-word model (aref pt i) forwarding)
+            (aref ps i) (%conditional-repair-word model (aref ps i) forwarding))))
   (values))
 
 ;;; REFERENCE-PARTICIPANT methods on CONDITIONAL-REGISTRY

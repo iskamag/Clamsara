@@ -356,12 +356,16 @@ OP is one of :IOR, :AND, :ANDC2, :XOR, :ADD, :SAT-ADD."))
   (unless (and (<= 0 row) (< row (stratum-rows matrix)))
     (error 'stratum-bounds-error :stratum matrix :index row
            :message "Matrix row out of bounds"))
+  (when target-view
+    (unless (and (typep target-view 'stratum-slice-view)
+                 (eq (stratum-slice-source target-view) matrix))
+      (error 'stratum-contract-error :stratum matrix
+             :message "STRATUM-SLICE target-view does not belong to this matrix")))
   (let* ((cols (stratum-columns matrix))
          (row-words (ash (+ cols 63) -6))
          (view (or target-view (make-stratum-slice-view matrix row))))
     (setf (stratum-slice-row view) row
-          (stratum-slice-word-offset view) (* row row-words)
-          (stratum-phase view) (stratum-phase matrix))
+          (stratum-slice-word-offset view) (* row row-words))
     view))
 
 (defmethod stratum-phase ((view stratum-slice-view))

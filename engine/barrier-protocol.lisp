@@ -162,14 +162,22 @@ Return T to accept, or NIL to discard RAW-VALUE and retry the load transaction."
                                    location raw-value)
   (declare (ignore location)) raw-value)
 
+(defgeneric barrier-post-load-release (barrier model location token)
+  (:documentation "Release pre-load reservation / leave epoch after load+validate+heal completes or unwinds."))
+(defmethod barrier-post-load-release ((barrier read-barrier) (model object-model)
+                                      location token)
+  (declare (ignore location token)) (values))
+
 (defgeneric barrier-read (barrier model location)
   (:documentation "Execute full read-barrier load transaction from LOCATION."))
 (defmethod barrier-read ((barrier read-barrier) (model object-model) location)
   (loop
-    (let* ((token (barrier-pre-load-admit barrier model location))
-           (raw (load-reference-ordered model location :acquire)))
-      (when (barrier-post-load-validate barrier model location raw token)
-        (return (barrier-post-load-heal barrier model location raw))))))
+    (let ((token (barrier-pre-load-admit barrier model location)))
+      (unwind-protect
+           (let ((raw (load-reference-ordered model location :acquire)))
+             (when (barrier-post-load-validate barrier model location raw token)
+               (return (barrier-post-load-heal barrier model location raw))))
+        (barrier-post-load-release barrier model location token)))))
 (defmethod barrier-read ((barrier null) (model object-model) location)
   (load-reference model location))
 
@@ -199,16 +207,20 @@ Return T to accept, or NIL to discard RAW-VALUE and retry the load transaction."
     (if barrier
         (loop
           (let ((token (barrier-pre-admit barrier model location))
-                (old (when (barrier-needs-old-value-p barrier)
-                       (load-reference model location))))
-            (record-reference-pre-store barrier model location old value)
-            (multiple-value-bind (final retry-p)
-                (barrier-transform-store-value barrier model location old value)
-              (if retry-p
-                  (barrier-rollback-store barrier model location token)
-                  (let ((result (store-reference model location final)))
-                    (record-reference-post-store barrier model location old final)
-                    (return result))))))
+                (done nil))
+            (unwind-protect
+                 (let ((old (when (barrier-needs-old-value-p barrier)
+                              (load-reference model location))))
+                   (multiple-value-bind (final retry-p)
+                       (barrier-transform-store-value barrier model location old value)
+                     (unless retry-p
+                       (record-reference-pre-store barrier model location old final)
+                       (let ((result (store-reference model location final)))
+                         (setf done t)
+                         (record-reference-post-store barrier model location old final)
+                         (return result)))))
+              (unless done
+                (barrier-rollback-store barrier model location token)))))
         (store-reference model location value))))
 
 (defmethod mutator-cas-reference ((model remembering-model) location expected new &optional (order :acq-rel))
@@ -217,24 +229,29 @@ Return T to accept, or NIL to discard RAW-VALUE and retry the load transaction."
         (rb (slot-value model 'read-barrier)))
     (if wb
         (loop
-          (let ((token (barrier-pre-admit wb model location)))
-            (record-reference-pre-store wb model location expected new)
-            (multiple-value-bind (final retry-p)
-                (barrier-transform-store-value wb model location expected new)
-              (if retry-p
-                  (barrier-rollback-store wb model location token)
-                  (multiple-value-bind (old won)
-                      (cas-reference model location expected final order)
-                    (cond
-                      (won
-                       (record-reference-post-store wb model location old final)
-                       (return (values old t)))
-                      (t
-                       (barrier-rollback-store wb model location token)
-                       (return (values (if rb
-                                           (barrier-post-load-heal rb model location old)
-                                           old)
-                                       nil)))))))))
+          (let ((token (barrier-pre-admit wb model location))
+                (done nil))
+            (unwind-protect
+                 (multiple-value-bind (final retry-p)
+                     (barrier-transform-store-value wb model location expected new)
+                   (unless retry-p
+                     (record-reference-pre-store wb model location expected final)
+                     (multiple-value-bind (old won)
+                         (cas-reference model location expected final order)
+                       (cond
+                         (won
+                          (setf done t)
+                          (record-reference-post-store wb model location old final)
+                          (return (values old t)))
+                         (t
+                          (setf done t)
+                          (barrier-rollback-store wb model location token)
+                          (return (values (if rb
+                                              (barrier-post-load-heal rb model location old)
+                                              old)
+                                          nil)))))))
+              (unless done
+                (barrier-rollback-store wb model location token)))))
         (multiple-value-bind (old won) (cas-reference model location expected new order)
           (if (and (not won) rb)
               (values (barrier-post-load-heal rb model location old) nil)

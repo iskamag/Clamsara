@@ -162,6 +162,38 @@
              (declare (ignore op system))
              (uiop:symbol-call '#:clamsara.claimore-tests '#:run)))
 
+(asdf:defsystem #:clamsara/c4
+  :description "C4 continuously concurrent compacting collector: colored pointers, LVB self-healing + incremental update, off-heap forwarding, and epoch/TLB grace"
+  :depends-on (#:clamsara #:clamsara/regions #:clamsara/concurrency)
+  :serial t
+  :components ((:file "engine/c4-package")
+               (:file "engine/c4"))
+  :in-order-to ((asdf:test-op (asdf:test-op #:clamsara/c4/tests))))
+
+(asdf:defsystem #:clamsara/c4/tests
+  :depends-on (#:clamsara/c4 #:clamsara/raw-word-model #:clamsara/memory-sim #:clamsara/test-harness)
+  :serial t
+  :components ((:file "test/c4"))
+  :perform (asdf:test-op (op system)
+             (declare (ignore op system))
+             (uiop:symbol-call '#:clamsara.c4-tests '#:run)))
+
+(asdf:defsystem #:clamsara/lxr
+  :description "LXR low-latency high-throughput collector: 2-bit saturating coalescing deferred RC + Immix + shared-barrier SATB backup trace"
+  :depends-on (#:clamsara #:clamsara/concurrency)
+  :serial t
+  :components ((:file "engine/lxr-package")
+               (:file "engine/lxr"))
+  :in-order-to ((asdf:test-op (asdf:test-op #:clamsara/lxr/tests))))
+
+(asdf:defsystem #:clamsara/lxr/tests
+  :depends-on (#:clamsara/lxr #:clamsara/raw-word-model #:clamsara/memory-sim #:clamsara/test-harness)
+  :serial t
+  :components ((:file "test/lxr"))
+  :perform (asdf:test-op (op system)
+             (declare (ignore op system))
+             (uiop:symbol-call '#:clamsara.lxr-tests '#:run)))
+
 (asdf:defsystem #:clamsara/mt-stress
   :description "Live multi-threaded SBCL OS-thread stress suite for hardware atomics, forwarding, work packets, and Iso+G1"
   :depends-on (#:clamsara/iso #:clamsara/claimore #:clamsara/raw-word-model #:clamsara/memory-sim #:clamsara/raw-metadata #:clamsara/test-harness)

@@ -162,7 +162,8 @@ such as Claimore or C4 that maintain edge/RC/color metadata when healing."))
   (values))
 
 (defclass epoch-domain ()
-  ((epoch-words :type (simple-array (unsigned-byte 64) (2)) :initarg :epoch-words)
+  ((epoch-words :type (simple-array (unsigned-byte 64) (2)) :initarg :epoch-words
+                :initform (make-array 2 :element-type '(unsigned-byte 64) :initial-element 0))
    (reader-actors :type simple-vector :initarg :reader-actors)
    (reader-epochs :type (simple-array (unsigned-byte 64) (*)) :initarg :reader-epochs)
    (reader-depths :type (simple-array (unsigned-byte 64) (*)) :initarg :reader-depths)))
@@ -174,7 +175,8 @@ such as Claimore or C4 that maintain edge/RC/color metadata when healing."))
     val))
 
 (defclass scoped-protection-domain (protection-domain epoch-domain)
-  ((stop-lock :type (simple-array (unsigned-byte 64) (1)) :initarg :stop-lock)
+  ((stop-lock :type (simple-array (unsigned-byte 64) (1)) :initarg :stop-lock
+              :initform (make-array 1 :element-type '(unsigned-byte 64) :initial-element 0))
    (stop-owners :type simple-vector :initarg :stop-owners)
    (stop-scopes :type simple-vector :initarg :stop-scopes)
    (stop-continues :type simple-vector :initarg :stop-continues)

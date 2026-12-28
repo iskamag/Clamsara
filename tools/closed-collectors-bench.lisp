@@ -52,8 +52,11 @@
     "engine/barrier-protocol.lisp"
     "engine/pending.lisp"
     "engine/forwarding.lisp"
-    "engine/concurrency-core.lisp"
-    "engine/conditionals.lisp"
+    "engine/concurrency/conditions.lisp"
+    "engine/concurrency/protection.lisp"
+    "engine/concurrency/satb.lisp"
+    "engine/concurrency/work-packets.lisp"
+    "engine/concurrency/conditionals.lisp"
     "examples/raw-word-model.lisp"))
 
 (defparameter *core-roles*
@@ -113,6 +116,8 @@
 (defparameter *lxr-roles*
   (append *core-roles*
           '((clamsara.strata:double-buffered-stratum-pair (clamsara.strata::front clamsara.strata::back))
+            (clamsara:immix-allocator clamsara::starts-stratum clamsara::lines-stratum
+                                      clamsara::live-lines-stratum clamsara::candidates-stratum)
             (clamsara.lxr:lxr-coalescing-barrier clamsara.lxr::space clamsara.lxr::logged-bits
                                                  clamsara.lxr::snapshot-visitor)
             (clamsara.lxr::lxr-snapshot-visitor clamsara.lxr::barrier clamsara.lxr::model)

@@ -10,6 +10,7 @@
    (mature :type pool-allocator :initarg :mature :reader generation-mature)
    (cards :type remembered-storage :initarg :cards :reader generation-cards)
    (pending :type pending-storage :initarg :pending :reader generation-pending)
+   (forwarding :type forwarding-storage :initarg :forwarding :reader collector-forwarding)
    (cards-rotated :type boolean :initform nil)
    (scanning-mature :type (or null address) :initform nil)))
 
@@ -23,6 +24,7 @@
                  (typep survivor 'bounded-bump-allocator)
                  (typep spare 'bounded-bump-allocator)
                  (typep mature 'pool-allocator)
+                 (typep (collector-forwarding collector) 'forwarding-storage)
                  (eq mature (remembered-allocator cards)) (eq cards (slot-value model 'cards))
                  (not (eq eden survivor)) (not (eq eden spare)) (not (eq survivor spare)))
       (error "Incompatible copying-generation roles or uninstalled write barrier"))
@@ -52,14 +54,20 @@
     (bind-remembered-user (generation-cards collector) collector)))
 
 (defun make-copying-generation (eden survivor spare mature cards
-                               &key (pending (make-pending-storage mature)))
-  (let ((collector (make-instance 'copying-generation :domain (allocator-domain eden)
-                                  :model (allocator-model eden) :eden eden :survivor survivor
-                                  :spare spare :mature mature :cards cards :pending pending)))
+                               &key (pending (make-pending-storage mature)) forwarding)
+  (let* ((model (allocator-model eden))
+         (fwd (or forwarding (make-in-header-forwarding model)))
+         (collector (make-instance 'copying-generation :domain (allocator-domain eden)
+                                   :model model :eden eden :survivor survivor
+                                   :spare spare :mature mature :cards cards :pending pending
+                                   :forwarding fwd)))
     (validate-binding collector)
     (check-copying-generation collector)
     (bind-copying-generation collector)
     collector))
+
+(defmethod collector-reserve ((collector copying-generation) bytes &optional owner)
+  (reserve (generation-eden collector) bytes owner))
 
 (defun promotion-capacity-covers-p (collector bound)
   "Both mature cells and promotion work can hold BOUND survivor promotions."
@@ -97,23 +105,28 @@
     (setf (slot-value collector 'cards-rotated) nil)))
 
 (defmethod trace-reference ((collector copying-generation) value)
-  (let ((model (collector-model collector)))
+  (let ((model (collector-model collector))
+        (fwd (collector-forwarding collector)))
     (multiple-value-bind (address pointer) (reference-address model value)
       (let ((eden-p (and pointer (in-used-buffer-p (generation-eden collector) address)))
             (survivor-p (and pointer (in-used-buffer-p (generation-survivor collector) address))))
         (if (or eden-p survivor-p)
-            (multiple-value-bind (target forwarded) (forwarded-address model value)
-              (if forwarded (rebuild-reference model value target)
-                  (multiple-value-bind (new present)
-                      (reserve (if eden-p (generation-spare collector) (generation-mature collector))
-                               (object-span model value) collector)
-                    (unless present (error "Admitted young route exhausted"))
-                    (begin-collection-mutation collector)
-                    (when survivor-p (forget-reused-card (generation-cards collector) new))
-                    (let ((rebuilt (evacuate-object model value new collector)))
-                      (when survivor-p
-                        (push-pending (generation-pending collector) (reference-at model new) new))
-                      rebuilt))))
+            (multiple-value-bind (target forwarded) (forwarding-lookup fwd value)
+              (if forwarded
+                  (rebuild-reference model value target)
+                  (progn
+                    (unless (evacuation-permitted-p model value)
+                      (error "Pinned young object cannot evacuate from copying generation"))
+                    (multiple-value-bind (new present)
+                        (reserve (if eden-p (generation-spare collector) (generation-mature collector))
+                                 (object-span model value) collector)
+                      (unless present (error "Admitted young route exhausted"))
+                      (begin-collection-mutation collector)
+                      (when survivor-p (forget-reused-card (generation-cards collector) new))
+                      (let ((rebuilt (evacuate-object model value new collector fwd)))
+                        (when survivor-p
+                          (push-pending (generation-pending collector) (reference-at model new) new))
+                        rebuilt)))))
             value)))))
 
 (defmethod next-pending-object ((collector copying-generation))
@@ -166,6 +179,7 @@
   (let ((old-survivor (generation-survivor collector)))
     (reset-bump (generation-eden collector) collector)
     (reset-bump old-survivor collector)
+    (forwarding-clear (collector-forwarding collector))
     (setf (slot-value collector 'survivor) (generation-spare collector)
           (slot-value collector 'spare) old-survivor
           (slot-value collector 'cards-rotated) nil)))

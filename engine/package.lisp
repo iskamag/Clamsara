@@ -1,6 +1,9 @@
 (defpackage #:clamsara
   (:use #:cl #:clamsara.strata-protocol #:clamsara.strata)
-  (:import-from #:clamsara.memory-protocol #:power-of-two-p)
+  (:import-from #:clamsara.memory-protocol
+                #:power-of-two-p #:cas-u64-vector #:memory-fence-primitive #:spin-loop-hint
+                #:spin-lock-u64 #:spin-unlock-u64
+                #:atomic-inc-u64 #:atomic-dec-u64 #:atomic-add-u64)
   (:export
    ;; Cold construction and explicit host protection.
    #:protection-domain #:make-local-domain #:admit-protection-domain #:domain-owner
@@ -9,7 +12,8 @@
    #:require-protection #:require-access
    #:power-of-two-p #:power-of-two-shift #:exact-shift-index #:shift-start-p
    #:collector #:precise-collector #:collector-model #:collector-domain #:collector-phase
-   #:collector-contains-start-p #:collector-live-count
+   #:collector-contains-start-p #:collector-live-count #:collector-forwarding
+   #:collector-reserve #:collector-refill
    #:validate-binding #:run-collection #:collect #:collect-body #:collect-major #:collect-major-body
    #:check-admitted-allocator #:bind-collection-user #:bind-collection-users
    #:major-collection-supported-p #:begin-collection-mutation #:abort-collection
@@ -23,8 +27,8 @@
    #:map-object-references #:map-root-references #:visit-reference #:scan-object
    #:load-reference #:store-reference #:load-reference-ordered #:store-reference-ordered
    #:cas-reference #:location-strength #:describe-reference-location
-   #:reference-location-address
-   #:mutator-load-reference #:mutator-store-reference #:mutator-cas-reference
+   #:reference-location-address #:field-reference-location
+   #:mutator-load-reference #:mutator-store-reference #:mutator-store-field #:mutator-cas-reference
    #:mutator-init-store-reference #:mutator-bulk-copy-references #:retire-region
    ;; Reference Participants (roots, conditionals, DLG-r published roots, Evha directories).
    #:reference-participant
@@ -86,16 +90,22 @@
    #:rescan-marked-objects
    #:read-barrier #:read-barrier-covers-model-p #:bind-read-barrier
    #:barrier-pre-load-admit #:barrier-post-load-validate #:barrier-post-load-heal
-   #:barrier-post-load-release #:barrier-read
+   #:barrier-post-load-release #:barrier-heal-cas-win-p #:barrier-read
+   #:read-barrier-pipeline #:make-read-barrier-pipeline
    #:write-barrier #:barrier-allocator #:barrier-collector #:barrier-covers-p
    #:barrier-covers-model-p #:barrier-needs-old-value-p #:barrier-needs-source-object-p
    #:barrier-pre-admit #:barrier-transform-store-value #:barrier-rollback-store
-   #:record-reference-pre-store #:record-reference-post-store #:record-reference-store
+   #:record-reference-pre-store #:record-reference-pre-store-with-source
+   #:record-reference-post-store #:record-reference-store
    #:record-reference-init-store
+   #:barrier-pipeline #:make-barrier-pipeline #:barrier-pipeline-stages
    #:initialize-write-barrier #:bind-write-barrier
    #:dirty-object-barrier #:map-dirty-objects #:clear-dirty-objects
    ;; Block/line storage and direct-promotion GenImmix.
    #:immix-allocator #:make-immix-allocator #:immix-grain #:immix-line-size #:immix-block-size
+   #:immix-grain-shift #:immix-line-shift #:immix-starts-stratum #:immix-lines-stratum
+   #:immix-line-counts #:immix-clear-object-start #:immix-sweep-unmarked-with-stratum
+   #:immix-map-starts
    #:moving-marks-cover-p #:immix-current-start-p #:immix-promotion-fits-p #:reclaim-unmarked
    #:immix-block-barrier #:make-immix-block-barrier
    #:immix-line-barrier #:make-immix-line-barrier

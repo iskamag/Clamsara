@@ -153,8 +153,8 @@
   (check (eq family (domain-owner (collector-domain family))))
   (check (= (allocated-count (generation-mature family)) 1))
   (check (= (reference-address (collector-model family) (aref (root-values roots) 0)) 256))
-  (check (not (clamsara::index-set-empty-p (slot-value (generation-cards family) 'clamsara::active))))
-  (check (clamsara::index-set-empty-p (slot-value (generation-cards family) 'clamsara::incoming)))
+  (check (not (remembered-empty-p (generation-cards family) :active)))
+  (check (remembered-empty-p (generation-cards family) :incoming))
   (push :major *escalation-events*))
 (defmethod collect-major-body :after ((family escalation-observer) roots)
   (declare (ignore roots))
@@ -491,6 +491,30 @@
         (make-full-copying-generation eden survivor spare mature cards
                                       :marking-work (make-pending-stack work)) 3))))
 
+(defun major-pending-capacity-pre-chi-rollback ()
+  "Insufficient promotion pending capacity for SURVIVOR-LIVE must fail BEFORE chi
+(BEGIN-COLLECTION-MUTATION), leaving dead mature objects untouched and phase :IDLE."
+  (multiple-value-bind (domain model eden survivor spare mature)
+      (generation-fixture :headered :mature-cells 4)
+    (let* ((s1 (allocate-two :headered survivor -1 -2))
+           (s2 (allocate-two :headered survivor -3 -4))
+           (dead-old (allocate-two :headered mature -5 -6))
+           (cards (make-object-cards mature)))
+      (declare (ignore dead-old))
+      (bind-object-cards model cards)
+      (let* ((family (make-full-copying-generation eden survivor spare mature cards
+                                                   :pending (make-pending-stack 1)
+                                                   :marking-work (make-pending-stack 8)))
+             (roots (make-vector-roots domain (vector s1 s2))))
+        (acquire-protection domain family)
+        (rejects (collect-major family roots))
+        ;; Must NOT have crossed chi or poisoned to :FAILED; dead-old still intact!
+        (check (eq :idle (collector-phase family)))
+        (check (= (allocated-count mature) 1))
+        (check (= (allocated-count survivor) 2))
+        (release-protection domain family)
+        (check (null (domain-owner domain)))))))
+
 (defun run-major ()
   (let ((*checks* 0))
     (dolist (format '(:headered :pair))
@@ -518,6 +542,7 @@
     (generation-escalation-failure)
     (major-failure-custody)
     (major-shared-mark-provider)
+    (major-pending-capacity-pre-chi-rollback)
     (dolist (format '(:headered :pair))
       (dolist (seed '(19 7301)) (major-graph-epochs format seed)))
     (report "Clamsara generational majors")))

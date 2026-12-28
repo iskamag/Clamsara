@@ -4,8 +4,21 @@
 ;;; allocator birth and actual pointer writes share sparse incoming evidence.
 (defclass sticky-pool-allocator (pool-allocator)
   ((family :type (or null sticky-mark-sweep) :initform nil)))
+
+;;; Preallocated read-only root validator so root-domain / root-provider errors
+;;; fail BEFORE BEGIN-COLLECTION-MUTATION and BEFORE any card drain.
+(defclass sticky-root-validator ()
+  ((family :type sticky-mark-sweep :initarg :family)))
+(defmethod visitor-domain ((validator sticky-root-validator))
+  (collector-domain (slot-value validator 'family)))
+(defmethod visit-reference ((validator sticky-root-validator) owner location)
+  (let ((model (collector-model (slot-value validator 'family))))
+    (reference-address model (load-reference owner location)))
+  nil)
+
 (defclass sticky-mark-sweep (mark-sweep)
-  ((cards :type remembered-storage :initarg :cards :reader sticky-cards)))
+  ((cards :type remembered-storage :initarg :cards :reader sticky-cards)
+   (root-validator :type sticky-root-validator :initarg :root-validator)))
 
 (defun initialize-sticky (family)
   (let* ((allocator (sweep-allocator family)) (model (collector-model family))
@@ -36,7 +49,9 @@
                                (pending (make-pending-storage allocator)))
   (let ((family (make-instance 'sticky-mark-sweep :domain (allocator-domain allocator)
                                :model (allocator-model allocator) :allocator allocator
-                               :marks marks :pending pending :cards cards)))
+                               :marks marks :work pending :cards cards)))
+    (setf (slot-value family 'root-validator)
+          (make-instance 'sticky-root-validator :family family))
     (validate-binding family)
     (check-mark-sweep family)
     (initialize-sticky family)
@@ -53,11 +68,27 @@
     (forget-reused-card (sticky-cards family) address)
     (set-remembered (sticky-cards family) address 1)))
 
+(defun %validate-sticky-minor-preconditions (family roots)
+  "Validate card epoch, exact sparse pending capacity, and root provider BEFORE chi."
+  (let ((cards (sticky-cards family))
+        (allocator (sweep-allocator family)))
+    (unless (remembered-empty-p cards :incoming)
+      (error "Sticky nursery epoch is unsettled"))
+    ;; Sticky minor requires full sparse pending capacity so old objects are
+    ;; never rescanned via full-heap overflow walk.
+    (unless (>= (pending-capacity (pending-storage-of family))
+                (allocated-count allocator))
+      (error "Pending storage cannot cover the current allocation count"))
+    (map-root-references roots (slot-value family 'root-validator))))
+
 (defmethod prepare-collection ((family sticky-mark-sweep))
   (let* ((cards (sticky-cards family))
          (model (collector-model family)) (marks (mark-storage-of family)))
     (unless (remembered-empty-p cards :incoming)
       (error "Sticky nursery epoch is unsettled"))
+    (unless (>= (pending-capacity (pending-storage-of family))
+                (allocated-count (sweep-allocator family)))
+      (error "Pending storage cannot cover the current allocation count"))
     (prepare-marking family nil)
     ;; Card epochs are consumed below; an error after this point is terminal.
     (begin-collection-mutation family)
@@ -68,8 +99,15 @@
         (unless present (return))
         (unless (free-cell-p model address)
           (if (marked-p marks address)
-              (push-pending (pending-storage-of family) (reference-at model address) address)
+              (enqueue-marked family (reference-at model address) address)
               (set-remembered cards address 1 :incoming)))))))
+
+(defmethod collect-body ((family sticky-mark-sweep) roots)
+  (%validate-sticky-minor-preconditions family roots)
+  (prepare-collection family)
+  (map-root-references roots family)
+  (finish-marking-work family)
+  (finish-collection family))
 
 (defmethod finish-collection ((family sticky-mark-sweep))
   (let* ((allocator (sweep-allocator family)) (model (collector-model family))
@@ -84,12 +122,17 @@
   (let ((cards (sticky-cards family)))
     (unless (remembered-empty-p cards :incoming)
       (error "Sticky nursery epoch is unsettled"))
+    (when (and (plusp (allocated-count (sweep-allocator family)))
+               (zerop (pending-capacity (pending-storage-of family))))
+      (error "Pending storage cannot cover the current allocation count"))
+    ;; Validate roots BEFORE clearing sticky age marks (chi)!
+    (map-root-references roots (slot-value family 'root-validator))
     ;; Clearing age marks is irreversible: a minor's entry-age partition
     ;; depends on them. Any later failure must be terminal.
     (begin-collection-mutation family)
     (prepare-marking family t)
     ;; The full proof ignores dirty/birth sources, including old garbage.
     (map-root-references roots family)
-    (drain-pending family)
+    (finish-marking-work family)
     (reclaim-unmarked (sweep-allocator family) (mark-storage-of family) family)
     (clear-remembered cards :active)))

@@ -422,6 +422,327 @@ MODE is :FLAT, :PAGED-57BIT, or :HIGH-HALF-64BIT (#xffff800000000000)."
                                 (check (not (work-terminated-p coord)))))
       (check (work-terminated-p coord)))))
 
+;;; ---------------------------------------------------------------------------
+;;; Adversarial Wave 2B Regression & Multi-Threaded Concurrency Tests
+;;; ---------------------------------------------------------------------------
+(defclass %test-satb-visitor ()
+  ((words :initform nil :accessor %satb-v-words)
+   (fail-on :initarg :fail-on :initform nil :accessor %satb-v-fail-on)))
+
+(defmethod satb-visit-word ((v %test-satb-visitor) word)
+  (when (and (%satb-v-fail-on v) (= word (%satb-v-fail-on v)))
+    (error "planned-satb-visitor-unwind"))
+  (push word (%satb-v-words v))
+  (values))
+
+(defclass %test-rollback-barrier (write-barrier)
+  ((admits :initform 0 :accessor %rb-admits)
+   (rollbacks :initform 0 :accessor %rb-rollbacks)
+   (fail-in :initarg :fail-in :initform :pre-store :accessor %rb-fail-in)
+   (seen-pre-new :initform nil :accessor %rb-seen-pre-new)))
+
+(defmethod barrier-covers-model-p ((b %test-rollback-barrier) (m object-model)) t)
+(defmethod barrier-pre-admit ((b %test-rollback-barrier) (m object-model) loc)
+  (declare (ignore m loc))
+  (incf (%rb-admits b))
+  :rb-tok)
+(defmethod barrier-transform-store-value ((b %test-rollback-barrier) (m object-model) loc old new)
+  (declare (ignore m loc old))
+  (when (eq (%rb-fail-in b) :transform)
+    (error 'clamsara-error :message "transform-boom"))
+  (values (logior new 8) nil))
+(defmethod record-reference-pre-store ((b %test-rollback-barrier) (m object-model) loc old new)
+  (declare (ignore m loc old))
+  (setf (%rb-seen-pre-new b) new)
+  (when (eq (%rb-fail-in b) :pre-store)
+    (error 'clamsara-error :message "pre-store-boom"))
+  (values))
+(defmethod barrier-rollback-store ((b %test-rollback-barrier) (m object-model) loc token)
+  (declare (ignore m loc))
+  (assert (eq token :rb-tok))
+  (incf (%rb-rollbacks b))
+  (values))
+
+(defun test-unstopped-fastpath-zero-spinlock ()
+  "Adversarial proof: SCOPED-PROTECTION-DOMAIN unstopped fast path takes ZERO spinlocks!"
+  (let* ((domain (make-scoped-protection-domain))
+         (lock (slot-value domain 'clamsara.concurrency::stop-lock)))
+    ;; Deliberately hold stop-lock externally: if DOMAIN-ACCESS-PERMITTED-P or
+    ;; ENTITY-STOPPED-P tried to acquire stop-lock when stop-count==0, this would deadlock!
+    (check (= 0 (cas-u64-vector lock 0 0 1)))
+    (unwind-protect
+         (progn
+           (check (zerop (domain-active-stop-count domain)))
+           (check (domain-access-permitted-p domain nil))
+           (check (not (domain-access-permitted-p domain :some-gc)))
+           (check (not (entity-stopped-p domain 42)))
+           (check (domain-continue-service-admitted-p domain :pager)))
+      (cas-u64-vector lock 0 1 0))))
+
+(defun test-satb-reservation-visitor-and-full-unwind ()
+  "Verify SATB-RESERVE-SLOT prevents TOCTOU, held-slot prevents drop on unwind under refill,
+and FLUSH-SATB-BUFFER-TO-VISITOR drains with zero closures."
+  (let ((satb (make-satb-buffer 2)))
+    ;; Reservation occupies capacity and blocks SATB-BUFFER-EMPTY-P.
+    (check (satb-buffer-empty-p satb))
+    (check (satb-reserve-slot satb))
+    (check (not (satb-buffer-empty-p satb)))
+    (check (satb-reserve-slot satb))
+    ;; Now 2/2 reserved -> 3rd reserve or record must fail without flush callback!
+    (check (handler-case (progn (satb-reserve-slot satb) nil) (clamsara-error () t)))
+    (check (handler-case (progn (satb-record satb #x1111) nil) (clamsara-error () t)))
+    ;; Release one reservation, commit the other.
+    (satb-release-reservation satb)
+    (satb-record-reserved satb #x1000)
+    (check (= (satb-buffer-count satb) 1))
+    ;; Record second word -> ring is now 2/2 full!
+    (satb-record satb #x2000)
+    (check (= (satb-buffer-count satb) 2))
+    ;; During flush of #x1000, a mutator trying to refill MUST see ring full (held slot!),
+    ;; and when visitor unwinds, #x1000 MUST be restored so BOTH #x1000 and #x2000 survive!
+    (let ((refill-blocked nil))
+      (handler-case
+          (flush-satb-buffer
+           satb
+           (lambda (w)
+             (when (= w #x1000)
+               (setf refill-blocked
+                     (handler-case (progn (satb-record satb #x9999) nil)
+                       (clamsara-error () t)))
+               (error "unwind-first"))))
+        (error () nil))
+      (check refill-blocked)
+      (check (= (satb-buffer-count satb) 2)))
+    ;; Zero-closure visitor protocol drains BOTH entries in FIFO order!
+    (let ((v (make-instance '%test-satb-visitor :fail-on #x2000)))
+      (handler-case (flush-satb-buffer-to-visitor satb v) (error () nil))
+      (check (equal (%satb-v-words v) (list #x1000)))
+      (check (= (satb-buffer-count satb) 1))
+      (setf (%satb-v-fail-on v) nil)
+      (check (= 1 (flush-satb-buffer-to-visitor satb v)))
+      (check (equal (%satb-v-words v) (list #x2000 #x1000)))
+      (check (satb-buffer-empty-p satb)))))
+
+(defun test-barrier-cas-rollback-and-tlab-alignment ()
+  "Verify BARRIER-CAS-REFERENCE rolls back on pre-store/transform error & releases SATB,
+and REFILL-TLAB rejects stride-incompatible alignment/offset BEFORE running GC."
+  (let* ((domain (make-local-domain))
+         (space (make-flat-memory-space 4096 :base 0))
+         (model (make-raw-word-model domain space 0 4096))
+         (wb (make-instance '%test-rollback-barrier :fail-in :pre-store))
+         (satb (make-satb-buffer 2)))
+    (bind-write-barrier model wb)
+    (setf (mem-u64 space 64) #x100)
+    ;; Error inside record-reference-pre-store MUST invoke barrier-rollback-store AND release SATB!
+    ;; Also verifies barrier-transform-store-value ran BEFORE record-reference-pre-store!
+    (check (handler-case
+               (progn (barrier-cas-reference wb model 64 #x100 #x200 :satb-buffer satb) nil)
+             (clamsara-error () t)))
+    (check (= (%rb-admits wb) 1))
+    (check (= (%rb-rollbacks wb) 1))
+    (check (= (%rb-seen-pre-new wb) (logior #x200 8)))
+    (check (satb-buffer-empty-p satb))
+    (check (= (mem-u64 space 64) #x100))
+    ;; Error inside barrier-transform-store-value MUST also roll back cleanly!
+    (setf (%rb-fail-in wb) :transform)
+    (check (handler-case
+               (progn (barrier-cas-reference wb model 64 #x100 #x300 :satb-buffer satb) nil)
+             (clamsara-error () t)))
+    (check (= (%rb-admits wb) 2))
+    (check (= (%rb-rollbacks wb) 2))
+    (check (satb-buffer-empty-p satb)))
+  ;; REFILL-TLAB alignment/offset check BEFORE GC:
+  ;; bounded-bump-allocator has start-stride=8, so alignment=32 offset=4 is impossible!
+  (let* ((domain (make-local-domain))
+         (space (make-flat-memory-space 8192 :base 0))
+         (model (make-raw-word-model domain space 0 8192))
+         (nursery (make-bounded-bump-allocator model 0 4096 64
+                    :requests (make-quantized-requests 16 16 64)))
+         (mature (make-immix-allocator model 4096 8192 :grain 16 :line-size 256 :block-size 4096))
+         (barrier (make-immix-line-barrier mature))
+         (roots (make-vector-roots domain (vector +raw-nil+))))
+    (bind-write-barrier model barrier)
+    (let* ((family (make-genimmix nursery mature barrier :defragment nil))
+           (mut (make-mutator-context :chunk-bytes 256))
+           (obj (allocate-raw-object nursery (vector +raw-nil+))))
+      (declare (ignore obj))
+      (check (= (allocated-count nursery) 1))
+      (check (handler-case
+                 (progn (allocate-via-tlab family mut 32 :alignment 32 :offset 4 :roots roots) nil)
+               (clamsara-error () t)))
+      ;; Nursery MUST still hold the uncollected object (no wasted GC triggered!).
+      (check (= (allocated-count nursery) 1)))))
+
+(defun test-epoch-slots-and-work-packet-overflow ()
+  "Verify persistent epoch slots, non-blocking ADVANCE-EPOCH, and work-packet per-worker API + overflow."
+  (let ((domain (make-scoped-protection-domain :max-readers 8)))
+    (let ((s1 (acquire-epoch-slot domain :worker-1))
+          (s2 (acquire-epoch-slot domain :worker-2)))
+      (check (/= s1 s2))
+      (check (epoch-quiescent-p domain 1))
+      (check (= 0 (enter-epoch-slot domain s1)))
+      (check (= 0 (enter-epoch-slot domain s1)))
+      (check (= 0 (epoch-slot-epoch domain s1)))
+      (let ((target (advance-epoch domain :gc)))
+        (check (= target 1))
+        (check (not (epoch-quiescent-p domain target)))
+        (check (= 1 (enter-epoch-slot domain s2)))
+        (leave-epoch-slot domain s1)
+        (check (not (epoch-quiescent-p domain target)))
+        (leave-epoch-slot domain s1)
+        (check (null (epoch-slot-epoch domain s1)))
+        (check (epoch-quiescent-p domain target))
+        (leave-epoch-slot domain s2))
+      (release-epoch-slot domain s1)
+      (release-epoch-slot domain s2)))
+  ;; Per-worker packet push/pop/flush + overflow flag & termination coordination
+  (let* ((pool (make-work-packet-pool :packet-count 2 :packet-capacity 2))
+         (coord (make-termination-coordinator pool))
+         (pkt nil))
+    (check (work-terminated-p coord))
+    ;; Push 4 words (fills both packets of capacity 2)
+    (dotimes (i 4)
+      (multiple-value-bind (p ok) (pool-push-word-with-packet pool pkt (+ #x1000 i))
+        (check ok)
+        (setf pkt p)))
+    ;; 5th word overflows pool -> sets atomic overflow flag and blocks termination!
+    (multiple-value-bind (p ok) (pool-push-word-with-packet pool pkt #x9999)
+      (check (and (null p) (not ok)))
+      (setf pkt p))
+    (check (pool-overflow-p pool))
+    (check (not (work-terminated-p coord)))
+    ;; Drain all 4 queued words using per-worker pop
+    (let ((popped nil))
+      (loop
+        (multiple-value-bind (w next-pkt ok) (pool-pop-word-with-packet pool pkt)
+          (setf pkt next-pkt)
+          (unless ok (return))
+          (push w popped)))
+      (setf pkt (pool-flush-packet pool pkt))
+      (check (= (length popped) 4)))
+    ;; Still NOT terminated while overflow flag is set!
+    (check (not (work-terminated-p coord)))
+    (pool-clear-overflow pool)
+    (check (not (pool-overflow-p pool)))
+    (check (work-terminated-p coord))))
+
+#+sb-thread
+(defun test-mt-epoch-zombie-hammer-and-work-packets ()
+  "Multi-threaded SBCL OS-thread hammer:
+  1. Reproduces & proves fixed P0-6 zombie-slot & duplicate-slot races in EPOCH-DOMAIN
+     (both dynamic shared-actor ENTER/LEAVE and persistent per-thread slots) while a
+     collector thread spins ADVANCE-AND-AWAIT-EPOCH concurrently!
+  2. 4 OS threads pushing & stealing 16,384 unique words via POOL-PUSH/POP-WORD-WITH-PACKET."
+  (let* ((domain (make-scoped-protection-domain :max-readers 32))
+         (stop-flag (make-array 1 :element-type '(unsigned-byte 64) :initial-element 0))
+         (err-box (list nil))
+         (n-dyn 4)
+         (n-slot 4)
+         (iters 4000)
+         (threads nil))
+    ;; 4 threads hammering dynamic enter-epoch/leave-epoch with the SAME actor token (P0-6!)
+    (dotimes (tid n-dyn)
+      (let ((id tid))
+        (push (sb-thread:make-thread
+               (lambda ()
+                 (handler-case
+                     (dotimes (k iters)
+                       (let ((actor (if (evenp id) :shared-actor :actor-b)))
+                         (enter-epoch domain actor)
+                         (when (zerop (logand k 7))
+                           (enter-epoch domain actor)
+                           (leave-epoch domain actor))
+                         (leave-epoch domain actor)))
+                   (error (e) (setf (car err-box) e)))))
+              threads)))
+    ;; 4 threads hammering persistent per-reader slots concurrently!
+    (dotimes (tid n-slot)
+      (let ((slot (acquire-epoch-slot domain tid)))
+        (push (sb-thread:make-thread
+               (lambda ()
+                 (unwind-protect
+                      (handler-case
+                          (dotimes (k iters)
+                            (enter-epoch-slot domain slot)
+                            (leave-epoch-slot domain slot))
+                        (error (e) (setf (car err-box) e)))
+                   (release-epoch-slot domain slot))))
+              threads)))
+    ;; Collector thread advancing & awaiting epochs with real spin-wait concurrently!
+    (let ((advances 0))
+      (push (sb-thread:make-thread
+             (lambda ()
+               (handler-case
+                   (loop while (zerop (aref stop-flag 0)) do
+                     (advance-and-await-epoch domain :gc-thread :max-spins 200000)
+                     (incf advances))
+                 (error (e) (setf (car err-box) e)))))
+            threads)
+      ;; Wait for all reader threads (all except the collector thread at head of list)
+      (dolist (th (rest threads))
+        (sb-thread:join-thread th))
+      (cas-u64-vector stop-flag 0 0 1)
+      (sb-thread:join-thread (first threads))
+      (check (null (car err-box)))
+      (check (plusp advances))
+      ;; Domain MUST be completely quiescent with zero zombie slots!
+      (let ((final-e (advance-and-await-epoch domain :gc-final :max-spins 1000)))
+        (check (plusp final-e))
+        (check (epoch-quiescent-p domain final-e)))))
+  ;; Multi-threaded per-worker work-packet-pool push + steal integrity test
+  (let* ((nthreads 4)
+         (per-thread 4096)
+         (total (* nthreads per-thread))
+         (pool (make-work-packet-pool :packet-count 1024 :packet-capacity 32))
+         (coord (make-termination-coordinator pool))
+         (seen (make-array total :element-type '(unsigned-byte 64) :initial-element 0))
+         (err-box (list nil))
+         (producers nil)
+         (consumers nil))
+    (dotimes (tid nthreads)
+      (let ((id tid))
+        (push (sb-thread:make-thread
+               (lambda ()
+                 (worker-enter coord)
+                 (unwind-protect
+                      (handler-case
+                          (let ((pkt nil)
+                                (base (* id per-thread)))
+                            (dotimes (k per-thread)
+                              (multiple-value-bind (p ok)
+                                  (pool-push-word-with-packet pool pkt (+ base k))
+                                (unless ok (error "unexpected pool overflow"))
+                                (setf pkt p)))
+                            (pool-flush-packet pool pkt))
+                        (error (e) (setf (car err-box) e)))
+                   (worker-leave coord))))
+              producers)))
+    (dolist (th producers) (sb-thread:join-thread th))
+    (check (null (car err-box)))
+    (dotimes (tid nthreads)
+      (declare (ignorable tid))
+      (push (sb-thread:make-thread
+             (lambda ()
+               (worker-enter coord)
+               (unwind-protect
+                    (handler-case
+                        (let ((pkt nil))
+                          (loop
+                            (multiple-value-bind (w p ok)
+                                (pool-pop-word-with-packet pool pkt)
+                              (setf pkt p)
+                              (unless ok (return))
+                              (atomic-inc-u64 seen w)))
+                          (pool-flush-packet pool pkt))
+                      (error (e) (setf (car err-box) e)))
+                 (worker-leave coord))))
+            consumers))
+    (dolist (th consumers) (sb-thread:join-thread th))
+    (check (null (car err-box)))
+    (check (work-terminated-p coord))
+    (dotimes (i total)
+      (check (= 1 (aref seen i))))))
+
 (defun run ()
   (let ((*checks* 0))
     (test-genimmix-raw-va-metadata :flat)
@@ -431,4 +752,10 @@ MODE is :FLAT, :PAGED-57BIT, or :HIGH-HALF-64BIT (#xffff800000000000)."
     (test-tlab-fastpath-and-refill)
     (test-cas-healing-and-satb)
     (test-scoped-protection-epochs-and-termination)
+    (test-unstopped-fastpath-zero-spinlock)
+    (test-satb-reservation-visitor-and-full-unwind)
+    (test-barrier-cas-rollback-and-tlab-alignment)
+    (test-epoch-slots-and-work-packet-overflow)
+    #+sb-thread
+    (test-mt-epoch-zombie-hammer-and-work-packets)
     (report "Clamsara 64-bit raw metadata, TLABs, tiered barriers, epochs, and work packets")))

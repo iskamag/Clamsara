@@ -10,18 +10,19 @@
 (defconstant +rc-stuck+ 3)
 
 (declaim (inline %u64-low-bits-mask %u64-high-bits-mask %u64-upto-bit-mask
-                 u64-lowest-set-bit u64-clear-lowest-set-bit %u64-lowest-set-bit))
+                 u64-lowest-set-bit u64-highest-set-bit u64-clear-lowest-set-bit
+                 u64-logcount %u64-lowest-set-bit))
 (defun %u64-low-bits-mask (count)
   (declare (type (integer 0 63) count))
-  (1- (ash 1 count)))
+  (the (unsigned-byte 64) (1- (the (unsigned-byte 64) (ash 1 count)))))
 
 (defun %u64-high-bits-mask (lo)
   (declare (type (integer 0 63) lo))
-  (logandc2 +u64-all-ones+ (%u64-low-bits-mask lo)))
+  (the (unsigned-byte 64) (logandc2 +u64-all-ones+ (%u64-low-bits-mask lo))))
 
 (defun %u64-upto-bit-mask (hi)
   (declare (type (integer 0 63) hi))
-  (ash +u64-all-ones+ (- hi 63)))
+  (the (unsigned-byte 64) (ash +u64-all-ones+ (- hi 63))))
 
 (defun u64-lowest-set-bit (word)
   "Return the lowest set bit index (0..63) of nonzero 64-bit unsigned WORD using
@@ -39,6 +40,17 @@ STRATUM-CONTRACT-ERROR if WORD is 0."
               (+ 32 (1- (integer-length (the (unsigned-byte 32) (logand hi (- hi))))))
               (error 'stratum-contract-error :message "Lowest-set-bit called on zero word"))))))
 
+(defun u64-highest-set-bit (word)
+  "Return the highest set bit index (0..63) of nonzero 64-bit unsigned WORD using
+32-bit halves (zero 64-bit bignum boxing)."
+  (declare (optimize (speed 3) (safety 1))
+           (type (unsigned-byte 64) word))
+  (let ((hi (ldb (byte 32 32) word)))
+    (declare (type (unsigned-byte 32) hi))
+    (if (plusp hi)
+        (+ 32 (1- (integer-length hi)))
+        (1- (integer-length (the (unsigned-byte 32) (ldb (byte 32 0) word)))))))
+
 (defun u64-clear-lowest-set-bit (word)
   "Clear the lowest set bit of 64-bit unsigned WORD using 32-bit halves (zero bignum boxing)."
   (declare (optimize (speed 3) (safety 1))
@@ -52,6 +64,13 @@ STRATUM-CONTRACT-ERROR if WORD is 0."
           (if (plusp hi)
               (dpb (the (unsigned-byte 32) (logand hi (1- hi))) (byte 32 32) word)
               0)))))
+
+(defun u64-logcount (word)
+  "Count set bits in 64-bit unsigned WORD using 32-bit halves (zero bignum boxing)."
+  (declare (optimize (speed 3) (safety 1))
+           (type (unsigned-byte 64) word))
+  (+ (logcount (the (unsigned-byte 32) (ldb (byte 32 0) word)))
+     (logcount (the (unsigned-byte 32) (ldb (byte 32 32) word)))))
 
 (defun %u64-lowest-set-bit (word)
   (declare (type (unsigned-byte 64) word))
@@ -102,7 +121,8 @@ STRATUM-CONTRACT-ERROR if WORD is 0."
 ;;; ---------------------------------------------------------------------------
 (defclass host-bit-stratum (stratum bit-stratum exact-stratum nondestructive-stratum private-stratum)
   ((cells :type (and fixnum (integer 1 *)) :initarg :cells :reader stratum-cell-count)
-   (words :type (simple-array (unsigned-byte 64) (*)) :initarg :words :reader %bit-words)))
+   (words :type (simple-array (unsigned-byte 64) (*)) :initarg :words :reader %bit-words
+          :reader host-bit-stratum-words)))
 
 (defclass shared-host-bit-stratum (host-bit-stratum atomic-stratum monotone-shared-stratum) ())
 
@@ -251,29 +271,270 @@ STRATUM-CONTRACT-ERROR if WORD is 0."
                 (setf (aref words ew) (logandc2 (aref words ew) lmask)))))))
   s)
 
+(declaim (inline host-bit-stratum-ref host-bit-stratum-set-bit!
+                 host-bit-stratum-clear-bit! host-bit-stratum-test-and-set!
+                 host-bit-stratum-atomic-set-bit!))
+
+(defun host-bit-stratum-ref (stratum index)
+  "Zero-boxing bit read (0 or 1) at validated INDEX on HOST-BIT-STRATUM."
+  (declare (optimize (speed 3) (safety 1)) (type fixnum index))
+  (let ((words (%bit-words stratum)))
+    (declare (type (simple-array (unsigned-byte 64) (*)) words))
+    (if (logbitp (logand index 63) (aref words (ash index -6))) 1 0)))
+
+(defun host-bit-stratum-set-bit! (stratum index)
+  "Zero-boxing private/STW bit set at validated INDEX on HOST-BIT-STRATUM."
+  (declare (optimize (speed 3) (safety 1)) (type fixnum index))
+  (let* ((words (%bit-words stratum))
+         (widx (ash index -6))
+         (mask (ldb (byte 64 0) (ash 1 (logand index 63)))))
+    (declare (type (simple-array (unsigned-byte 64) (*)) words)
+             (type fixnum widx) (type (unsigned-byte 64) mask))
+    (setf (aref words widx) (logior (aref words widx) mask))
+    1))
+
+(defun host-bit-stratum-clear-bit! (stratum index)
+  "Zero-boxing private/STW bit clear at validated INDEX on HOST-BIT-STRATUM."
+  (declare (optimize (speed 3) (safety 1)) (type fixnum index))
+  (let* ((words (%bit-words stratum))
+         (widx (ash index -6))
+         (mask (ldb (byte 64 0) (ash 1 (logand index 63)))))
+    (declare (type (simple-array (unsigned-byte 64) (*)) words)
+             (type fixnum widx) (type (unsigned-byte 64) mask))
+    (setf (aref words widx) (logandc2 (aref words widx) mask))
+    0))
+
+(defun host-bit-stratum-test-and-set! (stratum index)
+  "Set bit INDEX on private HOST-BIT-STRATUM; return T iff it transitioned 0 -> 1."
+  (declare (optimize (speed 3) (safety 1)) (type fixnum index))
+  (let* ((words (%bit-words stratum))
+         (widx (ash index -6))
+         (mask (ldb (byte 64 0) (ash 1 (logand index 63))))
+         (word (aref words widx)))
+    (declare (type (simple-array (unsigned-byte 64) (*)) words)
+             (type fixnum widx) (type (unsigned-byte 64) mask word))
+    (when (zerop (logand word mask))
+      (setf (aref words widx) (logior word mask))
+      t)))
+
+(defun host-bit-stratum-atomic-set-bit! (stratum index)
+  "Lock-free atomic bit set at validated INDEX on HOST-BIT-STRATUM; returns prior bit."
+  (declare (optimize (speed 3) (safety 1)) (type fixnum index))
+  (let* ((words (%bit-words stratum))
+         (widx (ash index -6))
+         (bmask (ldb (byte 64 0) (ash 1 (logand index 63)))))
+    (declare (type (simple-array (unsigned-byte 64) (*)) words)
+             (type fixnum widx) (type (unsigned-byte 64) bmask))
+    (loop
+      (let ((old (aref words widx)))
+        (declare (type (unsigned-byte 64) old))
+        (unless (zerop (logand old bmask)) (return 1))
+        (let ((updated (logior old bmask)))
+          (declare (type (unsigned-byte 64) updated))
+          (when (= (cas-u64-vector words widx old updated) old)
+            (return 0)))))))
+
+(defun %u64-lowest-set-bit-32 (lo hi)
+  "Lowest set bit index (0..63) from 32-bit fixnum halves (zero boxing even uninlined)."
+  (declare (optimize (speed 3) (safety 1))
+           (type (unsigned-byte 32) lo hi))
+  (if (plusp lo)
+      (1- (integer-length (the (unsigned-byte 32) (logand lo (- lo)))))
+      (+ 32 (1- (integer-length (the (unsigned-byte 32) (logand hi (- hi))))))))
+
+(defun %u64-highest-set-bit-32 (lo hi)
+  "Highest set bit index (0..63) from 32-bit fixnum halves (zero boxing even uninlined)."
+  (declare (optimize (speed 3) (safety 1))
+           (type (unsigned-byte 32) lo hi))
+  (if (plusp hi)
+      (+ 32 (1- (integer-length hi)))
+      (1- (integer-length lo))))
+
+(defun host-bit-stratum-next-one (stratum start-index &optional end-index)
+  "Lowest set bit fixnum index in [START-INDEX, END-INDEX) on HOST-BIT-STRATUM, or NIL.
+Operates directly on packed u64 words with zero generic dispatch and zero bignum boxing."
+  (declare (optimize (speed 3) (safety 1)) (type fixnum start-index))
+  (let* ((total (stratum-cell-count stratum))
+         (limit (if end-index (min total (the fixnum end-index)) total))
+         (clamped (max 0 start-index)))
+    (declare (type fixnum total limit clamped))
+    (when (>= clamped limit) (return-from host-bit-stratum-next-one nil))
+    (let* ((words (%bit-words stratum))
+           (sw (ash clamped -6))
+           (ew (ash (1- limit) -6))
+           (lo (logand clamped 63))
+           (hmask (ldb (byte 64 0) (ash #xffffffffffffffff lo))))
+      (declare (type (simple-array (unsigned-byte 64) (*)) words)
+               (type fixnum sw ew) (type (integer 0 63) lo)
+               (type (unsigned-byte 64) hmask))
+      (loop for w of-type fixnum from sw to ew do
+        (let* ((word (aref words w))
+               (masked (if (and (= w sw) (plusp lo)) (logand word hmask) word)))
+          (declare (type (unsigned-byte 64) word masked))
+          (unless (zerop masked)
+            (let ((idx (+ (ash w 6)
+                          (%u64-lowest-set-bit-32 (ldb (byte 32 0) masked)
+                                                  (ldb (byte 32 32) masked)))))
+              (declare (type fixnum idx))
+              (return-from host-bit-stratum-next-one (when (< idx limit) idx))))))
+      nil)))
+
+(defun host-bit-stratum-next-zero (stratum start-index &optional end-index)
+  "Lowest clear bit fixnum index in [START-INDEX, END-INDEX) on HOST-BIT-STRATUM, or NIL."
+  (declare (optimize (speed 3) (safety 1)) (type fixnum start-index))
+  (let* ((total (stratum-cell-count stratum))
+         (limit (if end-index (min total (the fixnum end-index)) total))
+         (clamped (max 0 start-index)))
+    (declare (type fixnum total limit clamped))
+    (when (>= clamped limit) (return-from host-bit-stratum-next-zero nil))
+    (let* ((words (%bit-words stratum))
+           (sw (ash clamped -6))
+           (ew (ash (1- limit) -6))
+           (lo (logand clamped 63))
+           (hmask (ldb (byte 64 0) (ash #xffffffffffffffff lo))))
+      (declare (type (simple-array (unsigned-byte 64) (*)) words)
+               (type fixnum sw ew) (type (integer 0 63) lo)
+               (type (unsigned-byte 64) hmask))
+      (loop for w of-type fixnum from sw to ew do
+        (let* ((inv (logandc2 #xffffffffffffffff (aref words w)))
+               (masked (if (and (= w sw) (plusp lo)) (logand inv hmask) inv)))
+          (declare (type (unsigned-byte 64) inv masked))
+          (unless (zerop masked)
+            (let ((idx (+ (ash w 6)
+                          (%u64-lowest-set-bit-32 (ldb (byte 32 0) masked)
+                                                  (ldb (byte 32 32) masked)))))
+              (declare (type fixnum idx))
+              (return-from host-bit-stratum-next-zero (when (< idx limit) idx))))))
+      nil)))
+
+(defun host-bit-stratum-prev-one (stratum start-index end-index)
+  "Highest set bit fixnum index in [START-INDEX, END-INDEX) on HOST-BIT-STRATUM, or NIL."
+  (declare (optimize (speed 3) (safety 1)) (type fixnum start-index end-index))
+  (let* ((total (stratum-cell-count stratum))
+         (lo-idx (max 0 start-index))
+         (hi-idx (min total end-index)))
+    (declare (type fixnum total lo-idx hi-idx))
+    (when (>= lo-idx hi-idx) (return-from host-bit-stratum-prev-one nil))
+    (let* ((words (%bit-words stratum))
+           (last-bit (1- hi-idx))
+           (sw (ash lo-idx -6))
+           (ew (ash last-bit -6))
+           (lo (logand lo-idx 63))
+           (hi (logand last-bit 63))
+           (hmask (ldb (byte 64 0) (ash #xffffffffffffffff lo)))
+           (umask (ash #xffffffffffffffff (- hi 63))))
+      (declare (type (simple-array (unsigned-byte 64) (*)) words)
+               (type fixnum last-bit sw ew) (type (integer 0 63) lo hi)
+               (type (unsigned-byte 64) hmask umask))
+      (loop for w of-type fixnum from ew downto sw do
+        (let* ((word (aref words w))
+               (m1 (if (= w ew) (logand word umask) word))
+               (m2 (if (and (= w sw) (plusp lo)) (logand m1 hmask) m1)))
+          (declare (type (unsigned-byte 64) word m1 m2))
+          (unless (zerop m2)
+            (return-from host-bit-stratum-prev-one
+              (+ (ash w 6)
+                 (%u64-highest-set-bit-32 (ldb (byte 32 0) m2)
+                                          (ldb (byte 32 32) m2)))))))
+      nil)))
+
+(defun host-bit-stratum-fill-ones (stratum start-index end-index)
+  "Set all bits in [START-INDEX, END-INDEX) on private HOST-BIT-STRATUM in 64-bit words."
+  (declare (optimize (speed 3) (safety 1)) (type fixnum start-index end-index))
+  (when (< start-index end-index)
+    (if (= (1+ start-index) end-index)
+        (host-bit-stratum-set-bit! stratum start-index)
+        (let* ((words (%bit-words stratum))
+               (last-bit (1- end-index))
+               (sw (ash start-index -6))
+               (ew (ash last-bit -6))
+               (lo (logand start-index 63))
+               (hi (logand last-bit 63))
+               (fmask (ldb (byte 64 0) (ash #xffffffffffffffff lo)))
+               (lmask (ash #xffffffffffffffff (- hi 63))))
+          (declare (type (simple-array (unsigned-byte 64) (*)) words)
+                   (type fixnum last-bit sw ew) (type (integer 0 63) lo hi)
+                   (type (unsigned-byte 64) fmask lmask))
+          (if (= sw ew)
+              (setf (aref words sw) (logior (aref words sw) (logand fmask lmask)))
+              (progn
+                (setf (aref words sw) (logior (aref words sw) fmask))
+                (loop for w of-type fixnum from (1+ sw) below ew do
+                  (setf (aref words w) #xffffffffffffffff))
+                (setf (aref words ew) (logior (aref words ew) lmask)))))))
+  stratum)
+
+(defun host-bit-stratum-count-ones (stratum start-index end-index)
+  "Count set bits in [START-INDEX, END-INDEX) on HOST-BIT-STRATUM via 64-bit popcount."
+  (declare (optimize (speed 3) (safety 1)) (type fixnum start-index end-index))
+  (when (>= start-index end-index) (return-from host-bit-stratum-count-ones 0))
+  (let* ((words (%bit-words stratum))
+         (last-bit (1- end-index))
+         (sw (ash start-index -6))
+         (ew (ash last-bit -6))
+         (lo (logand start-index 63))
+         (hi (logand last-bit 63))
+         (fmask (ldb (byte 64 0) (ash #xffffffffffffffff lo)))
+         (lmask (ash #xffffffffffffffff (- hi 63)))
+         (sum 0))
+    (declare (type (simple-array (unsigned-byte 64) (*)) words)
+             (type fixnum last-bit sw ew sum) (type (integer 0 63) lo hi)
+             (type (unsigned-byte 64) fmask lmask))
+    (if (= sw ew)
+        (let ((v (logand (aref words sw) (logand fmask lmask))))
+          (declare (type (unsigned-byte 64) v))
+          (+ (logcount (the (unsigned-byte 32) (ldb (byte 32 0) v)))
+             (logcount (the (unsigned-byte 32) (ldb (byte 32 32) v)))))
+        (progn
+          (let ((v (logand (aref words sw) fmask)))
+            (declare (type (unsigned-byte 64) v))
+            (incf sum (+ (logcount (the (unsigned-byte 32) (ldb (byte 32 0) v)))
+                         (logcount (the (unsigned-byte 32) (ldb (byte 32 32) v))))))
+          (loop for w of-type fixnum from (1+ sw) below ew do
+            (let ((v (aref words w)))
+              (declare (type (unsigned-byte 64) v))
+              (incf sum (+ (logcount (the (unsigned-byte 32) (ldb (byte 32 0) v)))
+                           (logcount (the (unsigned-byte 32) (ldb (byte 32 32) v)))))))
+          (let ((v (logand (aref words ew) lmask)))
+            (declare (type (unsigned-byte 64) v))
+            (incf sum (+ (logcount (the (unsigned-byte 32) (ldb (byte 32 0) v)))
+                         (logcount (the (unsigned-byte 32) (ldb (byte 32 32) v))))))
+          sum))))
+
+(defun host-bit-stratum-copy! (dst src)
+  "Copy all 64-bit words from HOST-BIT-STRATUM SRC into DST with zero boxing."
+  (declare (optimize (speed 3) (safety 1)))
+  (let ((dw (%bit-words dst))
+        (sw (%bit-words src)))
+    (declare (type (simple-array (unsigned-byte 64) (*)) dw sw))
+    (replace dw sw))
+  dst)
+
+(defmethod stratum-combine! ((destination host-bit-stratum) (source host-bit-stratum) op)
+  (require-stratum-writable destination)
+  (require-stratum-readable source)
+  (unless (= (stratum-cell-count destination) (stratum-cell-count source))
+    (error 'stratum-contract-error :stratum destination
+           :message "STRATUM-COMBINE! requires matching cell counts"))
+  (let* ((dw (%bit-words destination))
+         (sw (%bit-words source))
+         (n (length dw)))
+    (declare (type (simple-array (unsigned-byte 64) (*)) dw sw)
+             (type fixnum n))
+    (case op
+      (:ior (dotimes (w n) (setf (aref dw w) (logior (aref dw w) (aref sw w)))))
+      (:and (dotimes (w n) (setf (aref dw w) (logand (aref dw w) (aref sw w)))))
+      (:andc2 (dotimes (w n) (setf (aref dw w) (logandc2 (aref dw w) (aref sw w)))))
+      (:xor (dotimes (w n) (setf (aref dw w) (logxor (aref dw w) (aref sw w)))))
+      (otherwise (error 'stratum-contract-error :stratum destination
+                        :message "Unsupported bit-stratum combine op"))))
+  destination)
+
 (defmethod stratum-next-set-cell ((s host-bit-stratum) start-index)
   (declare (type fixnum start-index))
   (require-stratum-iterable s)
-  (let* ((total (stratum-cell-count s))
-         (clamped (max 0 start-index)))
-    (declare (type fixnum total clamped))
-    (when (>= clamped total)
-      (return-from stratum-next-set-cell (values nil nil)))
-    (let* ((words (%bit-words s))
-           (widx (ash clamped -6))
-           (nwords (length words))
-           (first-bit (logand clamped 63)))
-      (declare (type (simple-array (unsigned-byte 64) (*)) words)
-               (type fixnum widx nwords) (type (integer 0 63) first-bit))
-      (loop for w of-type fixnum from widx below nwords do
-        (let ((word (aref words w)))
-          (declare (type (unsigned-byte 64) word))
-          (when (and (= w widx) (plusp first-bit))
-            (setf word (logand word (%u64-high-bits-mask first-bit))))
-          (unless (zerop word)
-            (let ((idx (+ (ash w 6) (%u64-lowest-set-bit word))))
-              (return (if (< idx total) (values idx t) (values nil nil))))))
-        finally (return (values nil nil))))))
+  (let ((idx (host-bit-stratum-next-one s start-index)))
+    (if idx (values idx t) (values nil nil))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 2. Host Byte & 64-Bit Word Strata (Private & Atomic)
@@ -1332,6 +1593,7 @@ Returns the previous bit value (0 or 1)."
     (setf (stratum-edge-ref m r c) value)))
 
 (defmethod stratum-atomic-or ((m shared-bitmatrix-stratum) index mask)
+  (require-stratum-writable m)
   (multiple-value-bind (r c) (floor index (stratum-columns m))
     (if (zerop mask)
         (stratum-edge-ref m r c)
@@ -1653,12 +1915,12 @@ only within INITIAL-BITS (when supplied). Zero heap allocation for N <= 256."
     (when (eq (stratum-phase old-front) :failed)
       (error 'stratum-phase-error :stratum p :phase :failed
              :message "Cannot flip a failed double-buffered stratum pair"))
-    (when (eq (stratum-phase old-front) :open)
-      (seal-stratum old-front))
     (unless (or (eq (stratum-phase old-back) :open)
                 (eq (stratum-phase old-back) :retired))
       (error 'stratum-phase-error :stratum p :phase (stratum-phase old-back)
              :message "Cannot flip into an in-use or failed back stratum"))
+    (when (eq (stratum-phase old-front) :open)
+      (seal-stratum old-front))
     (when (eq (stratum-phase old-back) :retired)
       (stratum-clear old-back))
     (setf (pair-front p) old-back

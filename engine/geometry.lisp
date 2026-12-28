@@ -2,7 +2,7 @@
 
 ;;; ---------------------------------------------------------------------------
 ;;; Geometry Bridge: CONTAINING-OBJECT-START (Concept 3)
-;;; Unifies interior pointer resolution, BOT / start-bitmap backward scan,
+;;; Unifies interior pointer resolution, BOT / start-stratum backward scan,
 ;;; LXR object-coalescing source lookup, and Iso/G1 write-source resolution.
 ;;; ---------------------------------------------------------------------------
 
@@ -22,10 +22,11 @@
          (idx (if (>= shift 0)
                   (ash (- interior-address base) (- shift))
                   (truncate (- interior-address base) stride)))
-         (hit (position 1 (the simple-bit-vector starts)
-                        :from-end t :start 0 :end (min (1+ idx) (length starts)))))
+         (hit (host-bit-stratum-prev-one starts 0 (1+ (the fixnum idx)))))
     (if hit
-        (let ((start (+ base (if (>= shift 0) (ash hit shift) (* hit stride)))))
+        (let ((start (+ base (if (>= shift 0)
+                                 (ash (the fixnum hit) shift)
+                                 (* (the fixnum hit) stride)))))
           (if (%address-within-object-p (allocator-model allocator) start interior-address)
               (values start t)
               (values 0 nil)))
@@ -57,12 +58,12 @@
          (diff (- interior-address base))
          (block-start-idx (ash (ash diff (- bshift)) (- bshift gshift)))
          (idx (ash diff (- gshift)))
-         (starts (slot-value allocator 'starts))
-         (hit (position 1 (the simple-bit-vector starts)
-                        :from-end t :start block-start-idx :end (min (1+ idx) (length starts)))))
+         (starts (slot-value allocator 'starts-stratum))
+         (hit (host-bit-stratum-prev-one starts block-start-idx (1+ (the fixnum idx)))))
     (if hit
-        (let ((start (+ base (ash hit gshift))))
-          (if (%address-within-object-p (allocator-model allocator) start interior-address)
+        (let ((start (+ base (ash (the fixnum hit) gshift))))
+          (if (and (immix-current-start-p allocator start)
+                   (%address-within-object-p (allocator-model allocator) start interior-address))
               (values start t)
               (values 0 nil)))
         (values 0 nil))))

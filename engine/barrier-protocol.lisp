@@ -6,21 +6,25 @@
 ;;; Single READ-BARRIER + WRITE-BARRIER protocol shared by every collector:
 ;;;   Generational, Sticky, GenImmix, G1, Iso+G1, DLG-r, Claimore, C4, LXR.
 ;;;
-;;; Store / CAS Transaction:
-;;;   1. barrier-pre-admit (reserve capacity / join epoch guard)
-;;;   2. [load-reference] iff barrier-needs-old-value-p
-;;;   3. record-reference-pre-store (isolation / Strong DLG publication)
-;;;   4. barrier-transform-store-value -> (VALUES final-value retry-p)
-;;;      (DLG-r stand-in transform, Evha pre-chi retry!)
+;;; Canonical Store / CAS Transaction Order:
+;;;   1. barrier-pre-admit (reserve capacity / join epoch guard) -> token
+;;;   2. [load-reference] iff barrier-needs-old-value-p (store only; CAS has expected)
+;;;   3. barrier-transform-store-value -> (VALUES final-value retry-p)
+;;;      (DLG-r stand-in transform, Evha pre-chi retry; rollback & retry before pre-store!)
+;;;   4. record-reference-pre-store (or record-reference-pre-store-with-source when
+;;;      barrier-needs-source-object-p) with final-value (isolation / Strong DLG / LXR)
 ;;;   5. COMMIT (chi): sole store-reference / cas-reference
-;;;   6. Win: record-reference-post-store
-;;;      Loss / Retry: barrier-rollback-store (+ barrier-post-load-heal on CAS loss)
+;;;      (when a read-barrier is bound on CAS, cas-reference + healing are framed inside
+;;;       barrier-pre-load-admit / barrier-post-load-release)
+;;;   6. Win: record-reference-post-store (+ barrier-post-load-heal on CAS iff barrier-heal-cas-win-p)
+;;;      Loss / Retry / Unwind: barrier-rollback-store (+ barrier-post-load-heal on CAS loss)
 ;;;
 ;;; Load Transaction:
 ;;;   1. barrier-pre-load-admit -> token
-;;;   2. raw load-reference
+;;;   2. raw load-reference-ordered (:acquire)
 ;;;   3. barrier-post-load-validate -> valid-p (NIL => discard & retry!)
 ;;;   4. barrier-post-load-heal -> healed value (C4 LVB / DLG-r foreign trap)
+;;;   5. barrier-post-load-release (in unwind-protect)
 ;;; ---------------------------------------------------------------------------
 
 (defclass read-barrier ()
@@ -99,6 +103,15 @@ before NEW-VALUE can become visible in memory."))
   (declare (ignore location old-value new-value))
   (values))
 
+(defgeneric record-reference-pre-store-with-source (barrier model source-object location old-value new-value)
+  (:documentation "Object-aware pre-store barrier hook receiving SOURCE-OBJECT directly
+(avoiding backward CONTAINING-OBJECT-START scans on object-coalescing barriers like LXR).
+Defaults to RECORD-REFERENCE-PRE-STORE."))
+(defmethod record-reference-pre-store-with-source ((barrier write-barrier) (model object-model)
+                                                   source-object location old-value new-value)
+  (declare (ignore source-object))
+  (record-reference-pre-store barrier model location old-value new-value))
+
 (defgeneric record-reference-post-store (barrier model location old-value new-value)
   (:documentation "Post-store barrier hook invoked AFTER a mutator store or winning CAS commits."))
 (defmethod record-reference-post-store ((barrier write-barrier) (model object-model)
@@ -168,16 +181,13 @@ Return T to accept, or NIL to discard RAW-VALUE and retry the load transaction."
                                       location token)
   (declare (ignore location token)) (values))
 
+(defgeneric barrier-heal-cas-win-p (barrier)
+  (:documentation "True iff a winning CAS must also pass its observed old value through
+BARRIER-POST-LOAD-HEAL (e.g., C4 LVB marking/healing stale-colored overwritten references)."))
+(defmethod barrier-heal-cas-win-p ((barrier read-barrier)) nil)
+
 (defgeneric barrier-read (barrier model location)
   (:documentation "Execute full read-barrier load transaction from LOCATION."))
-(defmethod barrier-read ((barrier read-barrier) (model object-model) location)
-  (loop
-    (let ((token (barrier-pre-load-admit barrier model location)))
-      (unwind-protect
-           (let ((raw (load-reference-ordered model location :acquire)))
-             (when (barrier-post-load-validate barrier model location raw token)
-               (return (barrier-post-load-heal barrier model location raw))))
-        (barrier-post-load-release barrier model location token)))))
 (defmethod barrier-read ((barrier null) (model object-model) location)
   (load-reference model location))
 
@@ -192,6 +202,228 @@ Return T to accept, or NIL to discard RAW-VALUE and retry the load transaction."
   (setf (slot-value model 'read-barrier) barrier))
 
 ;;; ---------------------------------------------------------------------------
+;;; Snowgrave-Closable, Zero-Allocation Barrier Pipelines
+;;;
+;;; A pipeline is a fixed SIMPLE-VECTOR of stages. A lone barrier is executed as
+;;; its own one-stage pipeline, so ONE stack-framed engine below runs every
+;;; store, field store, CAS and load: admissions nest in stage order, rollback
+;;; and release unwind in reverse order, and no token vector is ever consed.
+;;; Pipeline stages are admitted by that engine; BARRIER-PRE-ADMIT is never
+;;; called on the pipeline object itself.
+;;; ---------------------------------------------------------------------------
+(defclass barrier-pipeline (write-barrier)
+  ((stages :type simple-vector :initarg :stages :reader barrier-pipeline-stages)
+   (needs-old :type boolean :initarg :needs-old :reader barrier-needs-old-value-p)
+   (needs-source :type boolean :initarg :needs-source :reader barrier-needs-source-object-p)))
+
+(defclass read-barrier-pipeline (read-barrier)
+  ((stages :type simple-vector :initarg :stages :reader barrier-pipeline-stages)
+   (heal-cas-win :type boolean :initarg :heal-cas-win :reader barrier-heal-cas-win-p)))
+
+(defun %pipeline-stage-vector (barriers type)
+  (unless (and barriers (every (lambda (b) (typep b type)) barriers))
+    (error "A barrier pipeline requires one or more ~S stages" type))
+  (coerce barriers 'simple-vector))
+
+(defun make-barrier-pipeline (&rest barriers)
+  "Compose WRITE-BARRIER stages into a fixed-vector, zero-allocation BARRIER-PIPELINE."
+  (let ((stages (%pipeline-stage-vector barriers 'write-barrier)))
+    (make-instance 'barrier-pipeline
+                   :allocator (barrier-allocator (svref stages 0)) :stages stages
+                   :needs-old (if (some #'barrier-needs-old-value-p barriers) t nil)
+                   :needs-source (if (some #'barrier-needs-source-object-p barriers) t nil))))
+
+(defun make-read-barrier-pipeline (&rest barriers)
+  "Compose READ-BARRIER stages into a fixed-vector, zero-allocation READ-BARRIER-PIPELINE."
+  (let ((stages (%pipeline-stage-vector barriers 'read-barrier)))
+    (make-instance 'read-barrier-pipeline
+                   :allocator (barrier-allocator (svref stages 0)) :stages stages
+                   :heal-cas-win (if (some #'barrier-heal-cas-win-p barriers) t nil))))
+
+(declaim (inline %stage-count %stage))
+(defun %stage-count (barrier)
+  (if (or (typep barrier 'barrier-pipeline) (typep barrier 'read-barrier-pipeline))
+      (length (the simple-vector (barrier-pipeline-stages barrier)))
+      1))
+(defun %stage (barrier index)
+  (declare (type fixnum index))
+  (if (or (typep barrier 'barrier-pipeline) (typep barrier 'read-barrier-pipeline))
+      (svref (the simple-vector (barrier-pipeline-stages barrier)) index)
+      barrier))
+
+;;; Cold proofs and unconditional hooks reduce over the stages in order.
+(defmethod barrier-covers-p ((pipeline barrier-pipeline) (allocator allocator))
+  (every (lambda (b) (eq t (barrier-covers-p b allocator))) (barrier-pipeline-stages pipeline)))
+(defmethod barrier-covers-p ((pipeline read-barrier-pipeline) (allocator allocator))
+  (every (lambda (b) (eq t (barrier-covers-p b allocator))) (barrier-pipeline-stages pipeline)))
+(defmethod barrier-covers-model-p ((pipeline barrier-pipeline) (model object-model))
+  (every (lambda (b) (eq t (barrier-covers-model-p b model))) (barrier-pipeline-stages pipeline)))
+(defmethod read-barrier-covers-model-p ((pipeline read-barrier-pipeline) (model object-model))
+  (every (lambda (b) (eq t (read-barrier-covers-model-p b model))) (barrier-pipeline-stages pipeline)))
+(defmethod initialize-write-barrier ((pipeline barrier-pipeline))
+  (map nil #'initialize-write-barrier (barrier-pipeline-stages pipeline))
+  pipeline)
+
+(defmethod remember-store ((pipeline barrier-pipeline) location-address)
+  (let ((stages (barrier-pipeline-stages pipeline)))
+    (declare (type simple-vector stages))
+    (dotimes (i (length stages) (values))
+      (remember-store (svref stages i) location-address))))
+
+(defmethod barrier-transform-store-value ((pipeline barrier-pipeline) (model object-model)
+                                          location old-value new-value)
+  (let ((stages (barrier-pipeline-stages pipeline)))
+    (declare (type simple-vector stages))
+    (dotimes (i (length stages) (values new-value nil))
+      (multiple-value-bind (next retry-p)
+          (barrier-transform-store-value (svref stages i) model location old-value new-value)
+        (when retry-p (return (values next t)))
+        (setf new-value next)))))
+
+(defmethod record-reference-pre-store ((pipeline barrier-pipeline) (model object-model)
+                                       location old-value new-value)
+  (let ((stages (barrier-pipeline-stages pipeline)))
+    (declare (type simple-vector stages))
+    (dotimes (i (length stages) (values))
+      (record-reference-pre-store (svref stages i) model location old-value new-value))))
+
+(defmethod record-reference-pre-store-with-source ((pipeline barrier-pipeline) (model object-model)
+                                                   source-object location old-value new-value)
+  ;; Stages without a source hook fall back to RECORD-REFERENCE-PRE-STORE by default.
+  (let ((stages (barrier-pipeline-stages pipeline)))
+    (declare (type simple-vector stages))
+    (dotimes (i (length stages) (values))
+      (record-reference-pre-store-with-source (svref stages i) model source-object
+                                              location old-value new-value))))
+
+(defmethod record-reference-post-store ((pipeline barrier-pipeline) (model object-model)
+                                        location old-value new-value)
+  (let ((stages (barrier-pipeline-stages pipeline)))
+    (declare (type simple-vector stages))
+    (dotimes (i (length stages) (values))
+      (record-reference-post-store (svref stages i) model location old-value new-value))))
+
+(defmethod record-reference-init-store ((pipeline barrier-pipeline) (model object-model)
+                                        location new-value)
+  (let ((stages (barrier-pipeline-stages pipeline)))
+    (declare (type simple-vector stages))
+    (dotimes (i (length stages) (values))
+      (record-reference-init-store (svref stages i) model location new-value))))
+
+(defmethod barrier-post-load-heal ((pipeline read-barrier-pipeline) (model object-model)
+                                   location raw-value)
+  (let ((stages (barrier-pipeline-stages pipeline)))
+    (declare (type simple-vector stages))
+    (dotimes (i (length stages) raw-value)
+      (setf raw-value (barrier-post-load-heal (svref stages i) model location raw-value)))))
+
+;;; ---------------------------------------------------------------------------
+;;; The One Stack-Framed Transaction Engine (stores, field stores, CAS, loads)
+;;; ---------------------------------------------------------------------------
+(defun %load-step (rb n index model location)
+  "Admit stage INDEX, run the inner stages (raw load at the bottom), then
+validate and heal on the way out. Returns (VALUES value valid-p)."
+  (declare (type fixnum n index))
+  (if (= index n)
+      (values (load-reference-ordered model location :acquire) t)
+      (let* ((stage (%stage rb index))
+             (token (barrier-pre-load-admit stage model location)))
+        (unwind-protect
+             (multiple-value-bind (raw valid) (%load-step rb n (1+ index) model location)
+               (if (and valid (barrier-post-load-validate stage model location raw token))
+                   (values (barrier-post-load-heal stage model location raw) t)
+                   (values nil nil)))
+          (barrier-post-load-release stage model location token)))))
+
+(defmethod barrier-read ((barrier read-barrier) (model object-model) location)
+  (let ((n (%stage-count barrier)))
+    (loop
+      (multiple-value-bind (value valid) (%load-step barrier n 0 model location)
+        (when valid (return value))))))
+
+(defun %read-cas-step (rb n index model location expected new order heal-win)
+  "Frame the sole CAS-REFERENCE inside every read stage's admit/release; heal
+the observed value on loss, and on win iff HEAL-WIN."
+  (declare (type fixnum n index))
+  (if (= index n)
+      (cas-reference model location expected new order)
+      (let* ((stage (%stage rb index))
+             (token (barrier-pre-load-admit stage model location)))
+        (unwind-protect
+             (multiple-value-bind (old won)
+                 (%read-cas-step rb n (1+ index) model location expected new order heal-win)
+               (values (if (or (not won) heal-win)
+                           (barrier-post-load-heal stage model location old)
+                           old)
+                       won))
+          (barrier-post-load-release stage model location token)))))
+
+(defun %framed-cas (rb model location expected new order)
+  (if rb
+      (%read-cas-step rb (%stage-count rb) 0 model location expected new order
+                      (barrier-heal-cas-win-p rb))
+      (cas-reference model location expected new order)))
+
+(defun %store-step (wb n index model location value source-p source)
+  "Admit stage INDEX, then either recurse or (at the bottom) run
+[old-load] -> transform -> pre-store -> chi -> post-store. Every admitted stage
+rolls back in reverse order unless the store committed. Returns (VALUES result committed-p)."
+  (declare (type fixnum n index))
+  (if (= index n)
+      (let ((old (when (barrier-needs-old-value-p wb) (load-reference model location))))
+        (multiple-value-bind (final retry-p)
+            (barrier-transform-store-value wb model location old value)
+          (if retry-p
+              (values nil nil)
+              (progn
+                (if source-p
+                    (record-reference-pre-store-with-source wb model source location old final)
+                    (record-reference-pre-store wb model location old final))
+                (let ((result (store-reference model location final)))
+                  (record-reference-post-store wb model location old final)
+                  (values result t))))))
+      (let* ((stage (%stage wb index))
+             (token (barrier-pre-admit stage model location))
+             (committed nil))
+        (unwind-protect
+             (multiple-value-bind (result ok)
+                 (%store-step wb n (1+ index) model location value source-p source)
+               (setf committed ok)
+               (values result ok))
+          (unless committed (barrier-rollback-store stage model location token))))))
+
+(defun %run-store (wb model location value source-p source)
+  (let ((n (%stage-count wb)))
+    (loop
+      (multiple-value-bind (result committed)
+          (%store-step wb n 0 model location value source-p source)
+        (when committed (return result))))))
+
+(defun %cas-step (wb n index rb model location expected new order)
+  "Like %STORE-STEP for CAS. Returns (VALUES observed won-p finished-p); a loss
+or transform retry rolls every admitted stage back."
+  (declare (type fixnum n index))
+  (if (= index n)
+      (multiple-value-bind (final retry-p)
+          (barrier-transform-store-value wb model location expected new)
+        (if retry-p
+            (values nil nil nil)
+            (progn
+              (record-reference-pre-store wb model location expected final)
+              (multiple-value-bind (old won) (%framed-cas rb model location expected final order)
+                (when won (record-reference-post-store wb model location old final))
+                (values old won t)))))
+      (let* ((stage (%stage wb index))
+             (token (barrier-pre-admit stage model location))
+             (won-p nil))
+        (unwind-protect
+             (multiple-value-bind (old won finished)
+                 (%cas-step wb n (1+ index) rb model location expected new order)
+               (setf won-p (and finished won))
+               (values old won finished))
+          (unless won-p (barrier-rollback-store stage model location token))))))
+
+;;; ---------------------------------------------------------------------------
 ;;; Mutator Entry Points on REMEMBERING-MODEL
 ;;; ---------------------------------------------------------------------------
 (defmethod mutator-load-reference ((model remembering-model) location)
@@ -203,59 +435,31 @@ Return T to accept, or NIL to discard RAW-VALUE and retry the load transaction."
 
 (defmethod mutator-store-reference ((model remembering-model) location value)
   (require-access (model-domain model) nil)
-  (let ((barrier (slot-value model 'cards)))
-    (if barrier
-        (loop
-          (let ((token (barrier-pre-admit barrier model location))
-                (done nil))
-            (unwind-protect
-                 (let ((old (when (barrier-needs-old-value-p barrier)
-                              (load-reference model location))))
-                   (multiple-value-bind (final retry-p)
-                       (barrier-transform-store-value barrier model location old value)
-                     (unless retry-p
-                       (record-reference-pre-store barrier model location old final)
-                       (let ((result (store-reference model location final)))
-                         (setf done t)
-                         (record-reference-post-store barrier model location old final)
-                         (return result)))))
-              (unless done
-                (barrier-rollback-store barrier model location token)))))
+  (let ((wb (slot-value model 'cards)))
+    (if wb
+        (%run-store wb model location value nil nil)
         (store-reference model location value))))
 
-(defmethod mutator-cas-reference ((model remembering-model) location expected new &optional (order :acq-rel))
+(defmethod mutator-store-field ((model remembering-model) source-object slot-offset value)
   (require-access (model-domain model) nil)
-  (let ((wb (slot-value model 'cards))
-        (rb (slot-value model 'read-barrier)))
+  (let ((location (field-reference-location model source-object slot-offset))
+        (wb (slot-value model 'cards)))
     (if wb
+        (%run-store wb model location value (barrier-needs-source-object-p wb) source-object)
+        (store-reference model location value))))
+
+(defun %run-cas (wb rb model location expected new order)
+  (require-access (model-domain model) nil)
+  (if wb
+      (let ((n (%stage-count wb)))
         (loop
-          (let ((token (barrier-pre-admit wb model location))
-                (done nil))
-            (unwind-protect
-                 (multiple-value-bind (final retry-p)
-                     (barrier-transform-store-value wb model location expected new)
-                   (unless retry-p
-                     (record-reference-pre-store wb model location expected final)
-                     (multiple-value-bind (old won)
-                         (cas-reference model location expected final order)
-                       (cond
-                         (won
-                          (setf done t)
-                          (record-reference-post-store wb model location old final)
-                          (return (values old t)))
-                         (t
-                          (setf done t)
-                          (barrier-rollback-store wb model location token)
-                          (return (values (if rb
-                                              (barrier-post-load-heal rb model location old)
-                                              old)
-                                          nil)))))))
-              (unless done
-                (barrier-rollback-store wb model location token)))))
-        (multiple-value-bind (old won) (cas-reference model location expected new order)
-          (if (and (not won) rb)
-              (values (barrier-post-load-heal rb model location old) nil)
-              (values old won))))))
+          (multiple-value-bind (old won finished)
+              (%cas-step wb n 0 rb model location expected new order)
+            (when finished (return (values old won))))))
+      (%framed-cas rb model location expected new order)))
+
+(defmethod mutator-cas-reference ((model remembering-model) location expected new &optional (order :acq-rel))
+  (%run-cas (slot-value model 'cards) (slot-value model 'read-barrier) model location expected new order))
 
 (defmethod mutator-init-store-reference ((model remembering-model) location value)
   (require-access (model-domain model) nil)

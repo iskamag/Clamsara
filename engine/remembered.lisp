@@ -56,54 +56,93 @@ must be empty; no new evidence may have been recorded."))
         (setf cursor next)
         (set-remembered storage (reference-address model reference) 1)))))
 
+;;; Object cards backed by CLAMSARA.STRATA:DOUBLE-BUFFERED-STRATUM-PAIR over
+;;; two private RADIX-SUMMARY-STRATUM views (FRONT = :ACTIVE, BACK = :INCOMING).
 (defclass object-cards (remembered-storage)
-  ((active :type index-set :initarg :active)
-   (incoming :type index-set :initarg :incoming)))
+  ((pair :type double-buffered-stratum-pair :initarg :pair :reader object-cards-pair)))
+
 (defun make-object-cards (allocator)
   (require-access (allocator-domain allocator) nil)
   (unless (typep allocator 'pool-allocator) (error "Object cards require pool geometry"))
-  (make-instance 'object-cards :allocator allocator
-                 :active (make-index-set (pool-capacity allocator))
-                 :incoming (make-index-set (pool-capacity allocator))))
+  (let ((cap (pool-capacity allocator)))
+    (make-instance 'object-cards
+                   :allocator allocator
+                   :pair (make-double-buffered-stratum-pair
+                          (make-radix-summary-stratum (make-host-bit-stratum cap))
+                          (make-radix-summary-stratum (make-host-bit-stratum cap))))))
+
 (defun card-epoch (storage epoch)
-  (ecase epoch (:active (slot-value storage 'active)) (:incoming (slot-value storage 'incoming))))
+  (let ((pair (slot-value storage 'pair)))
+    (ecase epoch
+      (:active (pair-front pair))
+      (:incoming (pair-back pair)))))
+
 (defun card-index (storage address)
   (let ((allocator (remembered-allocator storage)))
     (exact-stride-index address (allocator-base allocator) (pool-stride allocator))))
+
 (defmethod remembered-covers-p ((storage object-cards) (allocator pool-allocator))
-  (and (eq allocator (remembered-allocator storage))
-       (not (eq (card-epoch storage :active) (card-epoch storage :incoming)))
-       (= (slot-value (card-epoch storage :active) 'capacity) (pool-capacity allocator))
-       (= (slot-value (card-epoch storage :incoming) 'capacity) (pool-capacity allocator))))
+  (let* ((pair (slot-value storage 'pair))
+         (front (pair-front pair))
+         (back (pair-back pair)))
+    (and (eq allocator (remembered-allocator storage))
+         (not (eq front back))
+         (= (stratum-cell-count front) (pool-capacity allocator))
+         (= (stratum-cell-count back) (pool-capacity allocator)))))
+
 (defmethod remembered-p ((storage object-cards) address)
-  (index-present-p (card-epoch storage :active) (card-index storage address)))
+  (= 1 (stratum-ref (card-epoch storage :active) (card-index storage address))))
+
 (defmethod set-remembered ((storage object-cards) address value &optional (epoch :active))
-  (write-index (card-epoch storage epoch) (card-index storage address) value))
+  (setf (stratum-ref (card-epoch storage epoch) (card-index storage address)) value))
+
 (defmethod remembered-empty-p ((storage object-cards) epoch)
-  (index-set-empty-p (card-epoch storage epoch)))
+  (not (nth-value 1 (stratum-next-set-cell (card-epoch storage epoch) 0))))
+
 (defmethod next-remembered ((storage object-cards) epoch)
-  (multiple-value-bind (index present) (pop-first-index (card-epoch storage epoch))
-    (if present
-        (values (+ (allocator-base (remembered-allocator storage))
-                   (* index (pool-stride (remembered-allocator storage)))) t)
-        (values nil nil))))
+  (let ((summary (card-epoch storage epoch)))
+    (multiple-value-bind (index present) (stratum-next-set-cell summary 0)
+      (if present
+          (progn
+            (setf (stratum-ref summary index) 0)
+            (values (+ (allocator-base (remembered-allocator storage))
+                       (* (the fixnum index) (pool-stride (remembered-allocator storage))))
+                    t))
+          (values nil nil)))))
+
 (defmethod clear-remembered ((storage object-cards) epoch)
-  (clear-index-set (card-epoch storage epoch)))
+  (stratum-clear (card-epoch storage epoch))
+  (values))
+
+(defun %reopen-private-summary (summary)
+  ;; Private radix-summary-stratum backings can be reopened cleanly after flip-stratum
+  ;; seals the previous front so destructive NEXT-REMEMBERED / FORGET-REUSED-CARD remain valid.
+  (setf (stratum-phase (summary-backing summary)) :open))
+
 (defmethod rotate-remembered ((storage object-cards))
-  (unless (remembered-empty-p storage :incoming) (error "Remembered epoch is unsettled"))
-  (rotatef (slot-value storage 'active) (slot-value storage 'incoming)))
+  (unless (remembered-empty-p storage :incoming)
+    (error "Remembered epoch is unsettled"))
+  (let ((pair (slot-value storage 'pair)))
+    (flip-stratum pair)
+    (%reopen-private-summary (pair-back pair)))
+  storage)
+
 (defmethod restore-remembered ((storage object-cards))
   (unless (remembered-empty-p storage :active)
     (error "Remembered storage has active evidence"))
-  (rotatef (slot-value storage 'active) (slot-value storage 'incoming)))
+  (let ((pair (slot-value storage 'pair)))
+    (flip-stratum pair)
+    (%reopen-private-summary (pair-back pair)))
+  storage)
+
 (defmethod remember-store ((storage object-cards) address)
   (let ((allocator (remembered-allocator storage)))
     (when (in-allocator-p allocator address)
       (let ((diff (- address (allocator-base allocator)))
             (shift (slot-value allocator 'stride-shift)))
         (declare (type fixnum diff shift))
-        (write-index (card-epoch storage :active)
-                     (if (>= shift 0)
-                         (ash diff (- shift))
-                         (floor diff (pool-stride allocator)))
-                     1)))))
+        (setf (stratum-ref (card-epoch storage :active)
+                           (if (>= shift 0)
+                               (ash diff (- shift))
+                               (floor diff (pool-stride allocator))))
+              1)))))

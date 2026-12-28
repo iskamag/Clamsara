@@ -21,7 +21,13 @@
    #:va-word-stratum #:shared-va-word-stratum #:make-va-word-stratum #:va-word-stratum-required-bytes
    #:va-sparse-word-stratum #:make-va-sparse-word-stratum #:va-sparse-word-committed-pages
    #:pte-dirty-stratum #:make-pte-dirty-stratum
-   #:u64-lowest-set-bit #:u64-clear-lowest-set-bit #:map-set-bits-u64
+   #:u64-lowest-set-bit #:u64-highest-set-bit #:u64-clear-lowest-set-bit
+   #:u64-logcount #:map-set-bits-u64
+   #:host-bit-stratum-words
+   #:host-bit-stratum-ref #:host-bit-stratum-set-bit! #:host-bit-stratum-clear-bit!
+   #:host-bit-stratum-test-and-set! #:host-bit-stratum-atomic-set-bit!
+   #:host-bit-stratum-next-one #:host-bit-stratum-next-zero #:host-bit-stratum-prev-one
+   #:host-bit-stratum-fill-ones #:host-bit-stratum-count-ones #:host-bit-stratum-copy!
    #:bitmatrix-stratum #:shared-bitmatrix-stratum #:make-bitmatrix-stratum
    #:bitmatrix-atomic-set-edge
    #:bitmatrix-diagonal-bit #:bitmatrix-set-diagonal-bit #:bitmatrix-clear-edges-preserving-diagonal

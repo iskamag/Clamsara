@@ -249,6 +249,38 @@
               (check (zerop (memory-copy-count model)))
               (setf old expected))))))))
 
+(defun sticky-pre-chi-root-rollback ()
+  "Root-domain mismatch or failing roots MUST fail BEFORE chi in both minor and major sticky GC,
+preserving :ACTIVE cards, sticky age marks, and unpoisoned collector phase."
+  (multiple-value-bind (domain model allocator cards family) (sticky-fixture :headered)
+    (let* ((old (allocate-node allocator #()))
+           (roots (make-vector-roots domain (vector old)))
+           (foreign-roots (make-vector-roots (make-local-domain) (vector old))))
+      ;; Promote `old` to sticky-old (marked=1).
+      (run-protected family roots)
+      (check (marked-p (mark-storage-of family) (address-of model old)))
+      ;; Allocate a young object (recorded in :ACTIVE cards, unmarked).
+      (let ((young (allocate-node allocator #())))
+        (check (remembered-p cards (address-of model young)))
+        (check (not (marked-p (mark-storage-of family) (address-of model young))))
+        ;; Minor with foreign-domain roots MUST fail pre-chi without draining :ACTIVE!
+        (acquire-protection domain family)
+        (rejects (collect family foreign-roots))
+        (check (eq :complete (collector-phase family)))
+        (check (remembered-p cards (address-of model young)))
+        (check (remembered-empty-p cards :incoming))
+        (check (marked-p (mark-storage-of family) (address-of model old)))
+        ;; Major with foreign-domain roots MUST also fail pre-chi without clearing age marks!
+        (rejects (collect-major family foreign-roots))
+        (check (eq :complete (collector-phase family)))
+        (check (marked-p (mark-storage-of family) (address-of model old)))
+        (check (remembered-p cards (address-of model young)))
+        ;; Valid collection afterwards succeeds cleanly!
+        (collect family roots)
+        (check (eq :complete (collector-phase family)))
+        (check (= (allocated-count allocator) 1))
+        (release-protection domain family)))))
+
 (defun run-sticky ()
   (let ((*checks* 0))
     (dolist (format '(:headered :pair)) (sticky-epochs format))
@@ -256,6 +288,7 @@
     (sticky-pointer-free-birth)
     (sticky-failed-preparation)
     (sticky-admission-and-refusal)
+    (sticky-pre-chi-root-rollback)
     (dolist (format '(:headered :pair))
       (dolist (seed '(73 991)) (sticky-graph-epochs format seed)))
     (report "Clamsara sticky generations")))

@@ -768,6 +768,7 @@ has already coarsened (a coarse region bit cannot clear a single card; use STRAT
       (values (rset-add-card r card-index))))
 (defmethod stratum-atomic-or ((r shared-two-tier-rset-stratum) card-index mask)
   (declare (type fixnum card-index))
+  (require-stratum-writable r)
   (if (zerop mask)
       (stratum-ref r card-index)
       (progn

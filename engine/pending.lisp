@@ -37,66 +37,77 @@ smaller proven frontier may supply its own work storage explicitly."))
                  (every (lambda (allocator) (eq t (pending-covers-p storage allocator))) allocators))
       (error "Pending storage lacks coverage, capacity, or shares another protection domain"))))
 
-(defclass pending-stack (pending-storage)
+;;; Unified fixed-array LIFO work buffer (with fast SIMPLE-VECTOR path and
+;;; compatibility support for rank-one non-simple VECTOR backings).
+(defclass work-buffer (pending-storage)
   ((values :type vector :initarg :values)
    (count :type (and fixnum (integer 0 *)) :initform 0)))
-(defun make-pending-stack (capacity)
-  (unless (and (typep capacity 'fixnum) (<= 0 capacity)) (error "Invalid pending capacity"))
-  (make-instance 'pending-stack :values (make-array capacity :initial-element nil)))
-(defmethod pending-capacity ((stack pending-stack)) (length (slot-value stack 'values)))
-(defmethod pending-covers-p ((stack pending-stack) (allocator allocator)) t)
-(defmethod reset-pending ((stack pending-stack))
-  ;; Discarded native scan references must stop being roots too. A normally
-  ;; drained stack has count zero, so this does no capacity-wide clearing.
-  (dotimes (index (slot-value stack 'count))
-    (setf (aref (slot-value stack 'values) index) nil))
-  (setf (slot-value stack 'count) 0))
-(defmethod push-pending ((stack pending-stack) reference address)
-  (declare (ignore address))
-  (let ((count (slot-value stack 'count)) (values (slot-value stack 'values)))
-    (declare (type fixnum count) (type vector values))
-    (when (= count (pending-capacity stack)) (error "Admitted pending capacity exhausted"))
-    (setf (aref values count) reference
-          (slot-value stack 'count) (1+ count))))
-(defmethod pop-pending ((stack pending-stack))
-  (let ((count (slot-value stack 'count)) (values (slot-value stack 'values)))
-    (declare (type fixnum count) (type vector values))
-    (if (zerop count)
-        (values nil nil)
-        (let* ((index (1- count)) (reference (aref values index)))
-          (setf (slot-value stack 'count) index (aref values index) nil)
-          (values reference t)))))
 
-;;; Fixed simple-vector LIFO work buffer for hot bounded tracing paths.
-;;; Avoids general-vector dispatch and bit-tree overhead on ordinary frontiers;
-;;; overflowing frontiers fall back to packed mark-bit rescans.
-(defclass work-buffer (pending-storage)
-  ((values :type simple-vector :initarg :values)
-   (count :type (and fixnum (integer 0 *)) :initform 0)))
+(defclass pending-stack (work-buffer) ())
+
 (defun make-work-buffer (capacity)
-  (unless (and (typep capacity 'fixnum) (<= 0 capacity)) (error "Invalid work buffer capacity"))
+  (unless (and (typep capacity 'fixnum) (<= 0 capacity))
+    (error "Invalid work buffer capacity"))
   (make-instance 'work-buffer :values (make-array capacity :initial-element nil)))
+
+(defun make-pending-stack (capacity)
+  (unless (and (typep capacity 'fixnum) (<= 0 capacity))
+    (error "Invalid pending capacity"))
+  (make-instance 'pending-stack :values (make-array capacity :initial-element nil)))
+
 (defmethod pending-capacity ((buffer work-buffer))
-  (length (the simple-vector (slot-value buffer 'values))))
+  (let ((values (slot-value buffer 'values)))
+    (if (typep values 'simple-vector)
+        (length (the simple-vector values))
+        (length (the vector values)))))
+
 (defmethod pending-covers-p ((buffer work-buffer) (allocator allocator)) t)
+
 (defmethod reset-pending ((buffer work-buffer))
-  (let ((count (slot-value buffer 'count)) (values (slot-value buffer 'values)))
-    (declare (type fixnum count) (type simple-vector values))
-    (dotimes (index count) (setf (svref values index) nil))
+  ;; Discarded native scan references must stop being roots too. A normally
+  ;; drained buffer has count zero, so this does no capacity-wide clearing.
+  (let ((count (slot-value buffer 'count))
+        (values (slot-value buffer 'values)))
+    (declare (type fixnum count))
+    (if (typep values 'simple-vector)
+        (let ((sv values))
+          (declare (type simple-vector sv))
+          (dotimes (index count) (setf (svref sv index) nil)))
+        (dotimes (index count) (setf (aref values index) nil)))
     (setf (slot-value buffer 'count) 0)))
+
 (defmethod push-pending ((buffer work-buffer) reference address)
   (declare (ignore address))
-  (let ((count (slot-value buffer 'count)) (values (slot-value buffer 'values)))
-    (declare (type fixnum count) (type simple-vector values))
-    (when (= count (length values)) (error "Admitted work buffer capacity exhausted"))
-    (setf (svref values count) reference
-          (slot-value buffer 'count) (1+ count))))
+  (let ((count (slot-value buffer 'count))
+        (values (slot-value buffer 'values)))
+    (declare (type fixnum count))
+    (if (typep values 'simple-vector)
+        (let ((sv values))
+          (declare (type simple-vector sv))
+          (when (= count (length sv)) (error "Admitted work buffer capacity exhausted"))
+          (setf (svref sv count) reference
+                (slot-value buffer 'count) (1+ count)))
+        (progn
+          (when (= count (length values)) (error "Admitted pending capacity exhausted"))
+          (setf (aref values count) reference
+                (slot-value buffer 'count) (1+ count))))))
+
 (defmethod pop-pending ((buffer work-buffer))
-  (let ((count (slot-value buffer 'count)) (values (slot-value buffer 'values)))
-    (declare (type fixnum count) (type simple-vector values))
+  (let ((count (slot-value buffer 'count))
+        (values (slot-value buffer 'values)))
+    (declare (type fixnum count))
     (if (zerop count)
         (values nil nil)
-        (let* ((index (1- count)) (reference (svref values index)))
+        (let ((index (1- count)))
           (declare (type fixnum index))
-          (setf (slot-value buffer 'count) index (svref values index) nil)
-          (values reference t)))))
+          (if (typep values 'simple-vector)
+              (let* ((sv values)
+                     (reference (svref sv index)))
+                (declare (type simple-vector sv))
+                (setf (slot-value buffer 'count) index
+                      (svref sv index) nil)
+                (values reference t))
+              (let ((reference (aref values index)))
+                (setf (slot-value buffer 'count) index
+                      (aref values index) nil)
+                (values reference t)))))))

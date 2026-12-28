@@ -295,25 +295,28 @@
   "Project surviving starts into Immix line occupancy bitmap so dead lines immediately recycle!"
   (let* ((immix (lxr-space lxr))
          (model (collector-model lxr))
-         (starts (slot-value immix 'clamsara::starts))
-         (lines (slot-value immix 'clamsara::lines))
+         (starts (immix-starts-stratum immix))
+         (lines (immix-lines-stratum immix))
+         (counts (immix-line-counts immix))
          (base (allocator-base immix))
-         (gshift (slot-value immix 'clamsara::grain-shift))
-         (lshift (slot-value immix 'clamsara::line-shift)))
-    (fill lines 0)
-    (loop for idx = (position 1 starts) then (position 1 starts :start (1+ idx))
+         (gshift (immix-grain-shift immix))
+         (lshift (immix-line-shift immix))
+         (total (stratum-cell-count starts)))
+    (stratum-clear lines)
+    (when counts (fill counts 0))
+    (loop for idx = (host-bit-stratum-next-one starts 0 total)
+            then (host-bit-stratum-next-one starts (1+ (the fixnum idx)) total)
           while idx do
-      (let* ((addr (+ base (ash idx gshift)))
+      (let* ((addr (+ base (ash (the fixnum idx) gshift)))
              (span (object-span model (reference-at model addr)))
              (first-line (ash (- addr base) (- lshift)))
-             (last-line (ash (- (+ addr span -1) base) (- lshift))))
-        (loop for l from first-line to last-line do
-          (setf (sbit lines l) 1))))
+             (end-line (1+ (ash (- (+ addr span -1) base) (- lshift)))))
+        (host-bit-stratum-fill-ones lines first-line end-line)
+        (when counts
+          (loop for l of-type fixnum from first-line below end-line do
+            (incf (aref counts l))))))
     ;; Reset Immix active bump cursor/hint so recycled holes are discovered immediately!
-    (setf (slot-value immix 'clamsara::cursor) 0
-          (slot-value immix 'clamsara::end) 0
-          (slot-value immix 'clamsara::hole-hint) 0
-          (slot-value immix 'clamsara::hole-hint-bytes) 0)))
+    (clamsara::seal-immix immix)))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 4. Fast Coalescing Deferred RC Pause (LXR-COLLECT-RC)
@@ -328,8 +331,8 @@
                (zerop (stratum-ref pins idx)))
       ;; Cascade -1 decrements to children before clearing start bit!
       (map-object-references model (reference-at model addr) (slot-value lxr 'dec-visitor))
-      (setf (sbit (slot-value immix 'clamsara::starts) idx) 0
-            (stratum-ref (lxr-logged-bits lxr) idx) 0)
+      (host-bit-stratum-clear-bit! (immix-starts-stratum immix) idx)
+      (setf (stratum-ref (lxr-logged-bits lxr) idx) 0)
       (adjust-allocated-count immix -1)
       (incf (slot-value lxr 'rc-reclaimed))
       t)))
@@ -440,15 +443,17 @@
         (unless (slot-value lxr 'zero-overflow)
           (return))
         (setf (slot-value lxr 'zero-overflow) nil)
-        (let ((starts (slot-value immix 'clamsara::starts))
-              (pins (pair-front pins-pair))
-              (base (allocator-base immix))
-              (gshift (slot-value immix 'clamsara::grain-shift)))
-          (loop for idx = (position 1 starts) then (position 1 starts :start (1+ idx))
+        (let* ((starts (immix-starts-stratum immix))
+               (total (stratum-cell-count starts))
+               (pins (pair-front pins-pair))
+               (base (allocator-base immix))
+               (gshift (immix-grain-shift immix)))
+          (loop for idx = (host-bit-stratum-next-one starts 0 total)
+                  then (host-bit-stratum-next-one starts (1+ (the fixnum idx)) total)
                 while idx do
             (when (and (zerop (stratum-ref rc idx))
                        (zerop (stratum-ref pins idx)))
-              (%lxr-push-zero lxr (+ base (ash idx gshift)))))))
+              (%lxr-push-zero lxr (+ base (ash (the fixnum idx) gshift)))))))
       ;; 5b. Clear weak cells & ephemerons whose target/key was just reclaimed by RC!
       (let ((conds (lxr-conditionals lxr)))
         (when (and conds (> (lxr-rc-reclaimed lxr) before))
@@ -683,9 +688,10 @@ Yuasa's SATB invariant holds 100% even for objects whose LOGGED-BIT was already 
          (tvis (slot-value lxr 'trace-visitor))
          (inc-v (slot-value lxr 'inc-visitor))
          (pin-v (slot-value lxr 'pin-visitor))
-         (starts (slot-value immix 'clamsara::starts))
+         (starts (immix-starts-stratum immix))
+         (total (stratum-cell-count starts))
          (base (allocator-base immix))
-         (gshift (slot-value immix 'clamsara::grain-shift)))
+         (gshift (immix-grain-shift immix)))
     (begin-collection-mutation lxr)
     ;; Final root + SATB closure (zero closures!)
     (when roots (map-root-references roots tvis))
@@ -706,16 +712,18 @@ Yuasa's SATB invariant holds 100% even for objects whose LOGGED-BIT was already 
     (when (eq (stratum-phase logged) :open) (seal-stratum logged))
     (stratum-clear logged)
     ;; Sweep unmarked starts (reclaiming cycles & dead stuck objects!)
-    (loop for idx = (position 1 starts) then (position 1 starts :start (1+ idx))
+    (loop for idx = (host-bit-stratum-next-one starts 0 total)
+            then (host-bit-stratum-next-one starts (1+ (the fixnum idx)) total)
           while idx do
       (when (zerop (stratum-ref mb idx))
-        (setf (sbit starts idx) 0)
+        (host-bit-stratum-clear-bit! starts idx)
         (adjust-allocated-count immix -1)
         (incf (slot-value lxr 'cycle-reclaimed))))
     ;; Rebuild exact 2-bit RCs from all surviving objects (unsticking falsely stuck objects!)
-    (loop for idx = (position 1 starts) then (position 1 starts :start (1+ idx))
+    (loop for idx = (host-bit-stratum-next-one starts 0 total)
+            then (host-bit-stratum-next-one starts (1+ (the fixnum idx)) total)
           while idx do
-      (map-object-references model (reference-at model (+ base (ash idx gshift))) inc-v))
+      (map-object-references model (reference-at model (+ base (ash (the fixnum idx) gshift))) inc-v))
     ;; Refresh root-pins & Immix free lines!
     (let ((pins-pair (slot-value lxr 'root-pins)))
       (stratum-clear (pair-front pins-pair))

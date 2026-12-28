@@ -18,8 +18,10 @@
                  :reader shift-indexer-granule-size)
    (shift :type (and fixnum (integer 0 *)) :initarg :shift :reader shift-indexer-shift)
    (mask :type (and fixnum (integer 0 *)) :initarg :mask :reader shift-indexer-mask)
-   (invert-mask :type (unsigned-byte 64) :initarg :invert-mask :reader shift-indexer-invert-mask)
    (count :type (and fixnum (integer 1 *)) :initarg :count :reader indexer-granule-count)))
+
+(defun shift-indexer-invert-mask (idx)
+  (logand #xffffffffffffffff (lognot (shift-indexer-mask idx))))
 
 (defun make-shift-indexer (base limit granule-size)
   (unless (and (typep base '(unsigned-byte 64))
@@ -36,7 +38,6 @@
     (make-instance 'shift-indexer
                    :base base :limit limit :granule-size granule-size
                    :shift shift :mask mask
-                   :invert-mask (logand #xffffffffffffffff (lognot mask))
                    :count count)))
 
 (defmethod indexer-granule-size ((idx shift-indexer)) (shift-indexer-granule-size idx))
@@ -55,9 +56,9 @@
 (defmethod same-granule-p ((idx shift-indexer) a b)
   (and (indexer-contains-p idx a)
        (indexer-contains-p idx b)
-       (zerop (logand (logxor (- a (shift-indexer-base idx))
-                              (- b (shift-indexer-base idx)))
-                      (shift-indexer-invert-mask idx)))))
+       (zerop (logandc2 (logxor (- a (shift-indexer-base idx))
+                                (- b (shift-indexer-base idx)))
+                        (shift-indexer-mask idx)))))
 (defmethod indexer-descriptor ((idx shift-indexer))
   (list :kind :shift
         :base (shift-indexer-base idx)

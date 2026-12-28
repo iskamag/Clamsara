@@ -59,7 +59,6 @@
   ((region-size :type (and fixnum (integer 1 *)) :initarg :region-size :reader region-space-size)
    (region-shift :type (and fixnum (integer 0 *)) :initarg :region-shift :reader region-space-shift)
    (region-mask :type (and fixnum (integer 0 *)) :initarg :region-mask :reader region-space-mask)
-   (region-invert-mask :type (unsigned-byte 64) :initarg :region-invert-mask :reader region-space-invert-mask)
    (grain :type (and fixnum (integer 1 *)) :initarg :grain :reader region-space-grain)
    (grain-shift :type (and fixnum (integer 0 *)) :initarg :grain-shift :reader region-space-grain-shift)
    (grain-mask :type (and fixnum (integer 0 *)) :initarg :grain-mask :reader region-space-grain-mask)
@@ -133,7 +132,6 @@
        (make-instance 'region-space
                       :model model :base base :limit limit :requests requests
                       :region-size region-size :region-shift rshift :region-mask (1- region-size)
-                      :region-invert-mask (logand #xffffffffffffffff (lognot (1- region-size)))
                       :grain grain :grain-shift gshift :grain-mask (1- grain)
                       :card-size card-size :card-shift cshift
                       :cards-per-region (ash region-size (- cshift))
@@ -144,6 +142,9 @@
                       :humongous-threshold hthresh
                       :prev-marks (make-array total-grains :element-type 'bit :initial-element 0)
                       :next-marks (make-array total-grains :element-type 'bit :initial-element 0))))))
+
+(defun region-space-invert-mask (rspace)
+  (logand #xffffffffffffffff (lognot (region-space-mask rspace))))
 
 (defmethod allocated-count ((rspace region-space))
   (memory-fence-primitive :acquire)

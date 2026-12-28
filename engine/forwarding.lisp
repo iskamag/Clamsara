@@ -1,49 +1,20 @@
 (in-package #:clamsara)
 
 ;;; ---------------------------------------------------------------------------
-;;; Pluggable Forwarding Storage & Partial Collection Scopes (Concept 5)
+;;; Off-Heap Forwarding Table & Partial Collection Scopes (Concept 5)
 ;;;
-;;; Forwarding is decoupled from OBJECT-MODEL:
-;;;   - IN-HEADER-FORWARDING      (destructive; 0 extra bytes; STW movers)
+;;; Core FORWARDING-STORAGE protocol and IN-HEADER-FORWARDING live in
+;;; engine/protocol.lisp so moving classic collectors use them directly.
+;;; This file provides:
 ;;;   - OFF-HEAP-FORWARDING-TABLE (nondestructive; atomic CAS over a Stratum;
 ;;;                                safe for C4 concurrent relocation!)
+;;;   - COLLECTION-SCOPE protocol (FULL-HEAP, ALLOCATOR, PREDICATE)
 ;;; ---------------------------------------------------------------------------
 
 ;; Low tag bit 0 marks an installed entry (all object addresses are >= 2-byte aligned,
 ;; preserving full 64-bit canonical x86-64 high-half kernel VAs like #xffff8000... losslessly!).
 (defconstant +forwarding-present-bit+ #x1)
 (defconstant +forwarding-addr-mask+   #xfffffffffffffffe)
-
-(defclass forwarding-storage () ())
-
-(defgeneric forwarding-lookup (storage reference)
-  (:documentation "Return (VALUES target-address T) if REFERENCE is forwarded, else (VALUES NIL NIL)."))
-(defgeneric forwarding-try-install (storage reference destination)
-  (:documentation "Atomically install DESTINATION for REFERENCE.
-Returns (VALUES winner-destination won-p)."))
-(defgeneric forwarding-clear (storage)
-  (:documentation "Reset forwarding table after epoch grace / retirement."))
-(defgeneric forwarding-destructive-p (storage)
-  (:documentation "True iff installing forwarding destroys the source object header."))
-(defgeneric forwarding-charge (storage)
-  (:documentation "Exact physical memory footprint in bytes of this forwarding storage."))
-
-;;; 1. In-Header Forwarding (Destructive, 0 Extra Bytes — Cheney, GenImmix, G1, Iso)
-(defclass in-header-forwarding (forwarding-storage destructive-stratum)
-  ((model :type object-model :initarg :model :reader %in-header-model)))
-
-(defun make-in-header-forwarding (model)
-  (unless (typep model 'object-model)
-    (error "IN-HEADER-FORWARDING requires an OBJECT-MODEL"))
-  (make-instance 'in-header-forwarding :model model))
-
-(defmethod forwarding-destructive-p ((s in-header-forwarding)) t)
-(defmethod forwarding-charge ((s in-header-forwarding)) 0)
-(defmethod forwarding-lookup ((s in-header-forwarding) reference)
-  (forwarded-address (%in-header-model s) reference))
-(defmethod forwarding-try-install ((s in-header-forwarding) reference destination)
-  (try-install-forwarding (%in-header-model s) reference destination))
-(defmethod forwarding-clear ((s in-header-forwarding)) s)
 
 ;;; 2. Off-Heap Forwarding Table (Nondestructive, Atomic CAS over Stratum — C4!)
 (defclass off-heap-forwarding-table (forwarding-storage nondestructive-stratum)

@@ -66,8 +66,8 @@
     (let* ((head nil) (cards (make-object-cards mature))
            (too-short (make-instance 'bit-marks :base (allocator-base eden)
                                       :stride (allocation-quantum model)
-                                      :bits (make-array (allocation-capacity eden)
-                                                        :element-type 'bit :initial-element 0))))
+                                      :stratum (clamsara.strata:make-host-bit-stratum
+                                                (allocation-capacity eden)))))
       (dotimes (index 8)
         (setf head (allocate-node eden (vector head) (vector (- -1 index)))))
       (check (= (address-of model head) 224))

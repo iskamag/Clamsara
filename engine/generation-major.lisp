@@ -52,16 +52,20 @@
       (setf (slot-value marks 'domain) domain))))
 
 (defun make-full-copying-generation (eden survivor spare mature cards
-                                    &key pending marking-work (mature-marks (make-bit-marks mature)))
+                                    &key pending marking-work (mature-marks (make-bit-marks mature))
+                                         forwarding)
   ;; Promotion and full marking have different frontiers. The minor queues
   ;; mature destinations only; the major's gray set spans every physical young
   ;; and mature start, so no discovery overflows it. Explicit legacy PENDING
   ;; remains usable for both phases, serialized.
-  (let* ((work (or marking-work pending (make-generation-pending eden survivor spare mature)))
+  (let* ((model (allocator-model eden))
+         (fwd (or forwarding (make-in-header-forwarding model)))
+         (work (or marking-work pending (make-generation-pending eden survivor spare mature)))
          (family (make-instance 'full-copying-generation :domain (allocator-domain eden)
-                                 :model (allocator-model eden) :eden eden :survivor survivor
+                                 :model model :eden eden :survivor survivor
                                  :spare spare :mature mature :cards cards
-                                 :pending (or pending (make-pool-pending mature)))))
+                                 :pending (or pending (make-pool-pending mature))
+                                 :forwarding fwd)))
     (setf (slot-value family 'marking)
           (make-instance 'generation-marking :family family :work work
                          :eden-marks (make-bit-marks eden)
@@ -82,14 +86,16 @@
          (survivor (generation-survivor family)) (mature (generation-mature family)))
     (multiple-value-bind (address pointer) (reference-address model value)
       (when pointer
-        (let* ((survivor-p (in-used-buffer-p survivor address))
+        (let* ((eden-p (in-used-buffer-p (generation-eden family) address))
+               (survivor-p (in-used-buffer-p survivor address))
                (mature-p (in-allocator-p mature address))
-               (marks (cond ((in-used-buffer-p (generation-eden family) address)
-                            (slot-value marking 'eden-marks))
-                           (survivor-p (generation-survivor-marks marking))
-                           (mature-p
-                            (slot-value marking 'mature-marks)))))
+               (marks (cond (eden-p (slot-value marking 'eden-marks))
+                            (survivor-p (generation-survivor-marks marking))
+                            (mature-p (slot-value marking 'mature-marks)))))
           (when (and marks (first-mark-p marks address))
+            (when (and (or eden-p survivor-p)
+                       (not (evacuation-permitted-p model value)))
+              (error "Pinned young object cannot evacuate from copying generation"))
             ;; A provider can cover several disjoint regions (e.g. one
             ;; model-owned header plane). Its identity does not name a route.
             (cond (mature-p (incf (slot-value marking 'old-live)))
@@ -128,9 +134,12 @@
     ;; rooted reachability may keep an old/young garbage cycle alive.
     (map-root-references roots marking)
     (finish-marking-work marking)
-    (unless (>= (- (pool-capacity (generation-mature family)) (slot-value marking 'old-live))
-                (slot-value marking 'survivor-live))
-      (error "The live mature and promoting populations exceed mature capacity"))
+    (let ((survivor-live (slot-value marking 'survivor-live)))
+      ;; Prove BOTH mature cell capacity AND promotion pending capacity BEFORE chi!
+      (unless (and (>= (- (pool-capacity (generation-mature family)) (slot-value marking 'old-live))
+                       survivor-live)
+                   (>= (pending-capacity (generation-pending family)) survivor-live))
+        (error "The live mature and promoting populations exceed mature or pending capacity")))
     (begin-collection-mutation family)
     (reclaim-unmarked (generation-mature family) (slot-value marking 'mature-marks) family)
     ;; After sweeping, only live old sources can supply incoming roots. The

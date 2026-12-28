@@ -67,9 +67,14 @@
 (defun mature-available (allocator)
   ;; Diagnostic access to stock Immix geometry: free lines plus the still
   ;; usable leased bump suffix. Aggregate capacity is not a contiguous-fit proof.
-  (assert (zerop (count 1 (slot-value allocator 'gc::candidates))))
-  (+ (* (count 0 (slot-value allocator 'gc::lines)) (gc::immix-line-size allocator))
-     (- (slot-value allocator 'gc::end) (slot-value allocator 'gc::cursor))))
+  (let* ((cands (slot-value allocator 'gc::candidates-stratum))
+         (lines (gc:immix-lines-stratum allocator))
+         (nlines (clamsara.strata-protocol:stratum-cell-count lines)))
+    (assert (zerop (clamsara.strata:host-bit-stratum-count-ones
+                    cands 0 (clamsara.strata-protocol:stratum-cell-count cands))))
+    (+ (* (- nlines (clamsara.strata:host-bit-stratum-count-ones lines 0 nlines))
+          (gc:immix-line-size allocator))
+       (- (slot-value allocator 'gc::end) (slot-value allocator 'gc::cursor)))))
 
 (defun measure-reclamation (family major)
   (let* ((*family* family) (record (aref (meter-reclamation *meter*) *pause*))

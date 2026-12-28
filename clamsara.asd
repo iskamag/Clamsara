@@ -111,9 +111,12 @@
   :description "TLAB fast paths, tiered barriers, scoped protection, epochs, raw u64 work packets, and weak/ephemeron/finalizer conditionals"
   :depends-on (#:clamsara #:clamsara/memory-protocol #:clamsara/raw-metadata)
   :serial t
-  :components ((:file "engine/concurrency-core")
-               (:file "engine/conditionals")
-               (:file "engine/concurrency")))
+  :components ((:file "engine/concurrency/conditions")
+               (:file "engine/concurrency/protection")
+               (:file "engine/concurrency/satb")
+               (:file "engine/concurrency/work-packets")
+               (:file "engine/concurrency/conditionals")
+               (:file "engine/concurrency/tlab")))
 
 (asdf:defsystem #:clamsara/regions
   :description "O(1) shift-indexed dynamic equal-size region space with two-tier RSets and dual mark bitmaps"

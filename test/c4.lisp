@@ -26,8 +26,7 @@ CAS heals stale values, off-heap forwarding preserves source headers, epoch grac
   (let* ((domain (make-scoped-protection-domain))
          (vm (make-simulated-memory-space :page-size 4096))
          (rsize 4096) (rcount 8) (total (* rsize rcount))
-         (heap-base #x10000)
-         (fwd-base #x200000))
+         (heap-base #x10000) (fwd-base #x200000))
     (reserve-va-range vm heap-base total)
     (commit-pages vm heap-base total :protection :rw)
     (let* ((model (make-colored-raw-word-model domain vm heap-base (+ heap-base total)))
@@ -41,83 +40,74 @@ CAS heals stale values, off-heap forwarding preserves source headers, epoch grac
                       (make-c4-collector rspace lvb :forwarding fwd :conditionals conds
                                          :reloc-live-percent 95)))
            (roots (make-vector-roots domain (make-array 8 :initial-element +raw-nil+))))
-      ;; Build a sparse region: 2 live nodes + 80 dead garbage nodes!
       (let* ((leaf (c4-alloc-node c4 (vector +raw-nil+) (vector #xdead0001)))
              (holder (c4-alloc-node c4 (vector leaf) (vector #xdead0002)))
              (hidden (c4-alloc-node c4 (vector +raw-nil+) (vector #xdead0003)))
              (dying-fin (c4-alloc-node c4 (vector +raw-nil+) (vector #xf1a10009))))
         (dotimes (i 80) (c4-alloc-node c4 (vector +raw-nil+) (vector i)))
-        ;; Put holder -> leaf in root[0], and a separate hidden object reachable ONLY via holder[0] before mutation!
         (setf (aref (root-values roots) 0) holder)
         (let ((w-fin (register-weak-cell conds dying-fin)))
           (register-finalizer conds dying-fin 77)
           ;; 1. Start concurrent mark -> flips good color (1 -> 2), so existing refs are STALE!
           (let ((new-color (c4-start-mark c4 roots)))
             (check (= new-color +c4-color-marked1+))
-            ;; Mutator loads holder[0] (stale color=1) during :MARKING -> LVB heals slot AND marks leaf via IU!
             (let* ((h-now (aref (root-values roots) 0))
                    (h-slot (+ (reference-address model h-now) 8))
                    (raw-before (load-reference model h-slot)))
               (check (= +c4-color-marked0+ (reference-color model raw-before)))
               (let ((healed (mutator-load-reference model h-slot)))
                 (check (= new-color (reference-color model healed)))
-                ;; Writable slot healed in memory!
                 (check (= new-color (reference-color model (load-reference model h-slot))))
                 (check (plusp (c4-lvb-heals lvb)))
                 (check (plusp (c4-lvb-slot-cas-heals lvb)))))
-            ;; Incremental update through LVB: mutator loads a stale ref to HIDDEN from a temporary slot
-            ;; and stores it into an already-scanned object -> LVB marks HIDDEN so it is NEVER missed!
+            ;; Incremental update through LVB
             (let ((tmp-slot (+ (reference-address model holder) 8)))
-              (store-reference model tmp-slot hidden) ; raw stale ref
+              (store-reference model tmp-slot hidden)
               (let ((h-loaded (mutator-load-reference model tmp-slot)))
                 (check (= new-color (reference-color model h-loaded)))
                 (check (plusp (c4-lvb-iu-marks lvb)))
                 (setf (aref (root-values roots) 1) h-loaded)
-                ;; Restore holder[0] -> leaf
                 (mutator-store-reference model tmp-slot (with-reference-color model leaf new-color)))))
-          ;; 2. Finish mark -> runs L/S conditionals, reclaims dead regions, selects sparse relocation set!
+          ;; 2. Finish mark -> flips good-color to +C4-COLOR-REMAPPED+ (3) & selects relocation set!
           (let ((selected (c4-finish-mark c4 roots)))
             (check (plusp selected))
-            ;; Weak-before-finalizer (L): weak cell to dying-fin cleared even though finalizer resurrected it!
+            (check (= +c4-color-remapped+ (c4-good-color c4)))
             (check (= +raw-nil+ (weak-cell-value conds w-fin)))
             (check (= 1 (pending-finalizer-count conds))))
-          ;; 3. Concurrent relocation: relocate 1 object, then test mutator cooperative load & CAS healing!
+          ;; 3. Concurrent relocation + nondestructive off-heap forwarding + :RO protection + CAS heal!
           (let* ((h-old (aref (root-values roots) 0))
                  (h-old-addr (reference-address model h-old))
                  (h-old-hdr (mem-u64 vm h-old-addr))
                  (l-old (load-reference model (+ h-old-addr 8))))
-            ;; Relocate objects concurrently
             (c4-relocate-step c4 :budget 16)
-            ;; Source header is 100% UNTOUCHED (nondestructive off-heap forwarding)
-            ;; AND relocating source region is :RO page-protected against silent lost updates!
             (check (= h-old-hdr (mem-u64 vm h-old-addr)))
             (rejects (store-reference model (+ h-old-addr 8) +raw-nil+))
-            ;; Test mutator CAS healing on a writable live object holding stale pre-relocation pointer:
             (let* ((probe-obj (c4-alloc-node c4 (vector l-old) (vector #x9999)))
                    (probe-slot (+ (reference-address model probe-obj) 8)))
-              ;; Losing CAS on stale pointer heals observed value via LVB!
               (multiple-value-bind (obs won) (mutator-cas-reference model probe-slot 999 +raw-nil+)
                 (check (not won))
+                (check (= +c4-color-remapped+ (reference-color model obs)))
                 (check (/= (reference-address model obs) (reference-address model l-old)))
                 (check (= #xdead0001 (raw-payload-word model obs 0)))
-                ;; Slot itself was healed to the relocated destination!
                 (check (= (reference-address model obs)
                           (reference-address model (load-reference model probe-slot)))))
+              ;; 1-check fast path: second load of already-remapped ref MUST do 0 extra heals!
+              (let ((heals-before (c4-lvb-heals lvb)))
+                (let ((fast (mutator-load-reference model probe-slot)))
+                  (check (= +c4-color-remapped+ (reference-color model fast)))
+                  (check (= heals-before (c4-lvb-heals lvb)))))
               (store-reference model probe-slot +raw-nil+)))
-          ;; 4. EPOCH GRACE ENFORCEMENT: active reader MUST block source retirement & forwarding clear!
+          ;; 4. Epoch grace enforcement blocks source retirement!
           (enter-epoch domain :reader-1)
           (rejects (c4-finish-relocate c4 roots))
           (check (eq :relocating (c4-cycle-phase c4)))
           (leave-epoch domain :reader-1)
-          ;; Now quiescent: finish-relocate advances epoch, issues cross-core TLB shootdown,
-          ;; retires source regions, and decommits sparse forwarding pages!
           (let ((tlb-before (tlb-epoch vm))
                 (reclaimed (c4-finish-relocate c4 roots)))
             (check (plusp reclaimed))
             (check (> (tlb-epoch vm) tlb-before))
             (check (= 0 (va-sparse-word-committed-pages sparse-fwd)))
             (check (eq :idle (c4-cycle-phase c4)))
-            ;; Verify all live payloads & graph links survived intact after relocation!
             (let* ((h-final (aref (root-values roots) 0))
                    (l-final (mutator-load-reference model (+ (reference-address model h-final) 8)))
                    (hid-final (aref (root-values roots) 1)))
@@ -126,7 +116,7 @@ CAS heals stale values, off-heap forwarding preserves source headers, epoch grac
               (check (= #xdead0003 (raw-payload-word model hid-final 0))))))))))
 
 (defun test-c4-multi-cycle-stress ()
-  "Run 5 back-to-back C4 cycles verifying alternating colors, chain integrity, and zero garbage retention."
+  "Run 5 back-to-back C4 cycles verifying 3-state colors, chain integrity, and zero garbage retention."
   (let* ((domain (make-scoped-protection-domain))
          (rsize 4096) (rcount 10) (total (* rsize rcount))
          (space (make-flat-memory-space total :base 0))
@@ -141,12 +131,9 @@ CAS heals stale values, off-heap forwarding preserves source headers, epoch grac
         (setf head (c4-alloc-node c4 (vector head) (vector (+ #x5000 i)))))
       (setf (aref (root-values roots) 0) head))
     (dotimes (cycle 5)
-      (dotimes (g 60)
-        (c4-alloc-node c4 (vector +raw-nil+) (vector (+ 9000 g))))
+      (dotimes (g 60) (c4-alloc-node c4 (vector +raw-nil+) (vector (+ 9000 g))))
       (c4-collect-cycle c4 roots)
-      ;; Walk entire surviving 25-node chain through LVB!
-      (let ((cur (aref (root-values roots) 0))
-            (expected 24))
+      (let ((cur (aref (root-values roots) 0)) (expected 24))
         (dotimes (i 25)
           (check (= (+ #x5000 expected) (raw-payload-word model cur 0)))
           (setf cur (mutator-load-reference model (+ (reference-address model cur) 8)))
@@ -154,7 +141,6 @@ CAS heals stale values, off-heap forwarding preserves source headers, epoch grac
         (check (= cur +raw-nil+))))
     (check (= 5 (c4-cycles c4)))
     (check (= 25 (collector-live-count c4)))
-    ;; Drop roots -> 1 cycle reclaims all 25 objects -> 0 live!
     (setf (aref (root-values roots) 0) +raw-nil+)
     (c4-collect-cycle c4 roots)
     (check (= 0 (collector-live-count c4)))))
@@ -164,21 +150,18 @@ CAS heals stale values, off-heap forwarding preserves source headers, epoch grac
 
 (defmethod evacuation-permitted-p ((m pinned-test-colored-model) ref)
   (let ((pa (pinned-test-addr m)))
-    (if pa
-        (/= (reference-address m ref) pa)
-        t)))
+    (if pa (/= (reference-address m ref) pa) t)))
 
 (defun test-c4-adversarial-regressions ()
-  "Regression tests for C4 soundness counterexamples:
-  1. Pinned surviving object inside a relocating region has its slots remapped BEFORE source
-     retirement & forwarding clear!
-  2. 100%-dead region in C4-FINISH-MARK enforces reader epoch grace BEFORE release!
-  3. C4-WRITE-BARRIER on flat memory rejects mutator stores into relocating source objects!"
-  ;; 1. Pinned object inside a relocating region pointing to a relocated sibling!
+  "Regression tests for C4 P0 soundness counterexamples:
+  1. Pinned surviving object inside a relocating region remaps safely with NO :RO->:RW->:RO hole,
+     and pinned-only region is excluded from future relocation churn!
+  2. 100%-dead region & conditionals in C4-FINISH-MARK enforce pre-chi epoch grace BEFORE mutation!
+  3. Auto-bound C4-WRITE-BARRIER on flat memory ALWAYS rejects stores into relocating source objects!"
+  ;; 1. Pinned object + pinned-region no-churn
   (let* ((domain (make-scoped-protection-domain))
          (vm (make-simulated-memory-space :page-size 4096))
-         (rsize 4096) (rcount 6) (total (* rsize rcount))
-         (heap-base #x10000))
+         (rsize 4096) (rcount 6) (total (* rsize rcount)) (heap-base #x10000))
     (reserve-va-range vm heap-base total)
     (commit-pages vm heap-base total :protection :rw)
     (let* ((model (make-instance 'pinned-test-colored-model
@@ -192,58 +175,302 @@ CAS heals stale values, off-heap forwarding preserves source headers, epoch grac
       (let* ((sibling (c4-alloc-node c4 (vector +raw-nil+) (vector #x51b1001)))
              (pinned (c4-alloc-node c4 (vector sibling) (vector #x91a0002)))
              (sib-old-addr (reference-address model sibling))
-             (pin-addr (reference-address model pinned)))
-        (setf (pinned-test-addr model) pin-addr
-              (aref (root-values roots) 0) pinned)
-        ;; Run full C4 cycle: region 0 is selected for relocation; sibling relocates to region 1
-        ;; while pinned stays in region 0! Pinned's slot MUST be remapped to sibling's NEW address!
+             (pin-addr (reference-address model pinned))
+             (pin-ridx (region-index-of rspace pin-addr)))
+        (setf (pinned-test-addr model) pin-addr (aref (root-values roots) 0) pinned)
         (c4-collect-cycle c4 roots)
         (let* ((pin-after (aref (root-values roots) 0))
                (raw-sib (load-reference model (+ (reference-address model pin-after) 8))))
           (check (= pin-addr (reference-address model pin-after)))
           (check (/= sib-old-addr (reference-address model raw-sib)))
           (check (= #x51b1001 (raw-payload-word model raw-sib 0)))
-          (check (= #x91a0002 (raw-payload-word model pin-after 0)))))))
-  ;; 2. 100%-dead region in C4-FINISH-MARK enforces reader epoch grace!
+          (check (= #x91a0002 (raw-payload-word model pin-after 0))))
+        ;; Cycle 2: pinned-only region MUST NOT be re-selected into relocating-regions (no churn!)
+        (c4-start-mark c4 roots)
+        (loop until (c4-mark-terminated-p c4) do (c4-mark-step c4 :budget 256))
+        (c4-finish-mark c4 roots)
+        (check (zerop (stratum-ref (c4-relocating-regions c4) pin-ridx)))
+        (c4-finish-relocate c4 roots))))
+  ;; 2. Epoch grace before conditionals/retirement + auto-bound C4-WRITE-BARRIER on flat memory
   (let* ((domain (make-scoped-protection-domain))
          (rsize 4096) (rcount 6) (total (* rsize rcount))
          (space (make-flat-memory-space total :base 0))
          (model (make-colored-raw-word-model domain space 0 total))
          (rspace (make-region-space model 0 total :region-size rsize :grain 16 :card-size 128))
          (lvb (make-c4-lvb-barrier rspace))
-         (wb (make-c4-write-barrier rspace))
+         (conds (make-conditional-registry :nil-word +raw-nil+))
+         ;; Deliberately do NOT bind c4-write-barrier manually: make-c4-collector MUST auto-bind it!
          (c4 (progn (bind-read-barrier model lvb)
-                    (bind-write-barrier model wb)
-                    (make-c4-collector rspace lvb :reloc-live-percent 95)))
+                    (make-c4-collector rspace lvb :conditionals conds :reloc-live-percent 95)))
          (roots (make-vector-roots domain (make-array 4 :initial-element +raw-nil+))))
-    ;; Allocate dead garbage (100% dead region!)
-    (dotimes (i 10) (c4-alloc-node c4 (vector +raw-nil+) (vector i)))
-    (c4-start-mark c4 roots)
-    (loop until (c4-mark-terminated-p c4) do (c4-mark-step c4 :budget 256))
-    ;; Active epoch reader MUST block 100%-dead region release in C4-FINISH-MARK!
-    (enter-epoch domain :active-reader)
-    (rejects (c4-finish-mark c4 roots))
-    (check (eq :marking (c4-cycle-phase c4)))
-    (check (= 10 (collector-live-count c4)))
-    (leave-epoch domain :active-reader)
-    ;; Now quiescent -> C4-FINISH-MARK succeeds and reclaims the dead region!
-    (c4-finish-mark c4 roots)
-    (check (= 0 (collector-live-count c4)))
-    (c4-finish-relocate c4 roots)
-    ;; 3. C4-WRITE-BARRIER on flat memory rejects mutator stores into relocating source objects!
+    (check (typep (model-write-barrier model) 'c4-write-barrier))
+    (let* ((dying (c4-alloc-node c4 (vector +raw-nil+) (vector #xbad0)))
+           (w-dead (register-weak-cell conds dying)))
+      (dotimes (i 9) (c4-alloc-node c4 (vector +raw-nil+) (vector i)))
+      (c4-start-mark c4 roots)
+      (loop until (c4-mark-terminated-p c4) do (c4-mark-step c4 :budget 256))
+      ;; Active reader blocks BEFORE conditionals or dead regions are mutated!
+      (enter-epoch domain :active-reader)
+      (rejects (c4-finish-mark c4 roots))
+      (check (eq :marking (c4-cycle-phase c4)))
+      (check (= 10 (collector-live-count c4)))
+      (check (/= +raw-nil+ (weak-cell-value conds w-dead)))
+      (leave-epoch domain :active-reader)
+      ;; Retry succeeds cleanly!
+      (c4-finish-mark c4 roots)
+      (check (= 0 (collector-live-count c4)))
+      (check (= +raw-nil+ (weak-cell-value conds w-dead)))
+      (c4-finish-relocate c4 roots))
+    ;; Auto-bound write-barrier rejects store into relocating source object on flat memory!
     (let ((live (c4-alloc-node c4 (vector +raw-nil+) (vector #x7777))))
       (setf (aref (root-values roots) 0) live)
       (c4-start-mark c4 roots)
       (loop until (c4-mark-terminated-p c4) do (c4-mark-step c4 :budget 256))
       (check (plusp (c4-finish-mark c4 roots)))
-      ;; Direct mutator store into stale un-healed source slot during :RELOCATING MUST reject!
       (rejects (mutator-store-reference model (+ (reference-address model live) 8) +raw-nil+))
       (c4-finish-relocate c4 roots)
       (check (= #x7777 (raw-payload-word model (aref (root-values roots) 0) 0))))))
+
+(defun test-c4-color-wrap-cas-win-humongous-and-lifecycle ()
+  "Verify C4-P0-5 (3-cycle weak color-wrap), C4-P0-6 (winning CAS heal/IU), C4-P0-8 (lifecycle/abort/humongous/refill)."
+  (let* ((domain (make-scoped-protection-domain))
+         (rsize 4096) (rcount 10) (total (* rsize rcount))
+         (space (make-flat-memory-space total :base 0))
+         (model (make-colored-raw-word-model domain space 0 total))
+         (rspace (make-region-space model 0 total :region-size rsize :grain 16 :card-size 128))
+         (lvb (make-c4-lvb-barrier rspace))
+         (conds (make-conditional-registry :nil-word +raw-nil+))
+         (c4 (progn (bind-read-barrier model lvb)
+                    (make-c4-collector rspace lvb :conditionals conds :reloc-live-percent 95)))
+         (roots (make-vector-roots domain (make-array 6 :initial-element +raw-nil+))))
+    ;; 1. Invalid bytes rejected; humongous (> region-size) allocated, preserved, then reclaimed!
+    (rejects (c4-reserve c4 0))
+    (rejects (c4-reserve c4 13))
+    (check (eq rspace (mutator-route-allocator c4)))
+    (let ((haddr (c4-reserve c4 8192)))
+      (check (not (null haddr)))
+      (format-raw-object model haddr 0 1 8192)
+      (let ((href (c4-alloc-colored-ref c4 haddr)))
+        (setf (raw-payload-word model href 0) #x40404040
+              (aref (root-values roots) 4) href)
+        (c4-collect-cycle c4 roots)
+        (check (= #x40404040 (raw-payload-word model (aref (root-values roots) 4) 0)))
+        (setf (aref (root-values roots) 4) +raw-nil+)
+        (c4-collect-cycle c4 roots)
+        (check (not (collector-contains-start-p c4 haddr)))))
+    ;; 2. 3-cycle weak/ephemeron color-wrap regression (C4-P0-5): surviving weak cells ALWAYS match good-color!
+    (let* ((target (c4-alloc-node c4 (vector +raw-nil+) (vector #xca110001)))
+           (ekey (c4-alloc-node c4 (vector +raw-nil+) (vector #xca110002)))
+           (eval (c4-alloc-node c4 (vector +raw-nil+) (vector #xca110003)))
+           (w-id (register-weak-cell conds target))
+           (e-id (register-ephemeron conds ekey eval)))
+      (setf (aref (root-values roots) 0) target
+            (aref (root-values roots) 1) ekey)
+      (dotimes (k 3)
+        (c4-collect-cycle c4 roots)
+        (check (= (c4-good-color c4) (reference-color model (weak-cell-value conds w-id))))
+        (multiple-value-bind (rk rv act) (ephemeron-entry conds e-id)
+          (check act)
+          (check (= (c4-good-color c4) (reference-color model rk)))
+          (check (= (c4-good-color c4) (reference-color model rv)))))
+      ;; Start next mark, drop strong root[0], recover target from weak cell via LVB -> MUST survive!
+      (let ((mcolor (c4-start-mark c4 roots)))
+        (let* ((box (c4-alloc-node c4 (vector +raw-nil+) (vector #xb000)))
+               (box-slot (+ (reference-address model box) 8))
+               (wval (weak-cell-value conds w-id)))
+          (check (/= mcolor (reference-color model wval)))
+          (setf (aref (root-values roots) 0) +raw-nil+
+                (aref (root-values roots) 2) box)
+          (store-reference model box-slot wval)
+          (let ((healed (mutator-load-reference model box-slot)))
+            (check (= mcolor (reference-color model healed))))
+          (collector-drain-mark-work c4)
+          (c4-finish-mark c4 roots)
+          (c4-finish-relocate c4 roots)
+          (let* ((box-after (aref (root-values roots) 2))
+                 (t-after (mutator-load-reference model (+ (reference-address model box-after) 8))))
+            (check (= #xca110001 (raw-payload-word model t-after 0)))))))
+    ;; 3. Winning CAS heals stale observed old value & IU-marks overwritten object (C4-P0-6)!
+    (let* ((victim (c4-alloc-node c4 (vector +raw-nil+) (vector #xca50001)))
+           (holder (c4-alloc-node c4 (vector victim) (vector #xca50002))))
+      (setf (aref (root-values roots) 0) holder)
+      (let* ((mcolor (c4-start-mark c4 roots))
+             (h-slot (+ (reference-address model (aref (root-values roots) 0)) 8))
+             (raw-victim (load-reference model h-slot)))
+        (check (/= mcolor (reference-color model raw-victim)))
+        (multiple-value-bind (obs won) (mutator-cas-reference model h-slot raw-victim +raw-nil+)
+          (check won)
+          (check (= mcolor (reference-color model obs)))
+          ;; Overwritten victim was IU-marked on winning CAS -> store into root and verify survival!
+          (setf (aref (root-values roots) 3) obs))
+        (collector-drain-mark-work c4)
+        (c4-finish-mark c4 roots)
+        (c4-finish-relocate c4 roots)
+        (check (= #xca50001 (raw-payload-word model (aref (root-values roots) 3) 0)))))
+    ;; 4. Pre-chi abort-collection under RUN-COLLECTION MUST NOT wipe live heap on retry + COLLECTOR-REFILL!
+    (let* ((child (c4-alloc-node c4 (vector +raw-nil+) (vector #xab040002)))
+           (parent (c4-alloc-node c4 (vector child) (vector #xab040001))))
+      (setf (aref (root-values roots) 5) parent)
+      (acquire-protection domain c4)
+      (enter-epoch domain :blocker)
+      (rejects (collect c4 roots))
+      (check (not (eq (collector-phase c4) :failed)))
+      (check (eq :idle (c4-cycle-phase c4)))
+      (leave-epoch domain :blocker)
+      (collect c4 roots)
+      (check (eq (collector-phase c4) :complete))
+      (release-protection domain c4)
+      ;; Retry after abort MUST preserve BOTH parent and child (zero heap wipeout)!
+      (let* ((p-after (aref (root-values roots) 5))
+             (c-after (mutator-load-reference model (+ (reference-address model p-after) 8))))
+        (check (= #xab040001 (raw-payload-word model p-after 0)))
+        (check (= #xab040002 (raw-payload-word model c-after 0)))))
+    (multiple-value-bind (addr ok) (collector-refill c4 32 roots)
+      (check (and ok (integerp addr))))))
+
+#+sb-thread
+(defun test-c4-mt-concurrent-lvb-cas-relocate ()
+  "Real SBCL OS-thread stress: 4 mutators (persistent + dynamic epoch slots) hammering LVB loads,
+CAS heals, and allocations concurrently with 3 full C4 mark->relocate->retire cycles!"
+  (let* ((domain (make-scoped-protection-domain :max-readers 64))
+         (rsize 4096) (rcount 16) (total (* rsize rcount))
+         (space (make-flat-memory-space total :base 0))
+         (model (make-colored-raw-word-model domain space 0 total))
+         (rspace (make-region-space model 0 total :region-size rsize :grain 16 :card-size 128))
+         (lvb (make-c4-lvb-barrier rspace))
+         (c4 (progn (bind-read-barrier model lvb)
+                    (make-c4-collector rspace lvb :reloc-live-percent 95)))
+         (roots (make-vector-roots domain (make-array 8 :initial-element +raw-nil+)))
+         (stop (make-array 1 :element-type '(unsigned-byte 64) :initial-element 0))
+         (err-lock (sb-thread:make-mutex :name "c4-mt-err"))
+         (errors nil))
+    (let* ((n3 (c4-alloc-node c4 (vector +raw-nil+) (vector #x7003)))
+           (n2 (c4-alloc-node c4 (vector n3) (vector #x7002)))
+           (n1 (c4-alloc-node c4 (vector n2) (vector #x7001))))
+      (setf (aref (root-values roots) 0) n1))
+    (let ((threads
+            (loop for tid below 4 collect
+              (let ((id tid))
+                (sb-thread:make-thread
+                 (lambda ()
+                   (handler-case
+                       (flet ((work ()
+                                (loop while (zerop (aref stop 0)) do
+                                  (let ((cur (aref (root-values roots) 0)))
+                                    (when (/= cur +raw-nil+)
+                                      (let* ((addr (reference-address model cur))
+                                             (next (mutator-load-reference model (+ addr 8))))
+                                        (when (/= next +raw-nil+)
+                                          (handler-case
+                                              (multiple-value-bind (obs won)
+                                                  (mutator-cas-reference model (+ (reference-address model next) 8) 999 +raw-nil+)
+                                                (declare (ignore obs won)))
+                                            (clamsara-error ()
+                                              ;; C4-WRITE-BARRIER blocked a stale-register CAS into a relocating
+                                              ;; source object; reload through LVB on next iteration!
+                                              nil))))))
+                                  ;; Also concurrently allocate + store into fresh newborn object (verifies
+                                  ;; C4-FINISH-RELOCATE never releases a region before :IDLE & FORWARDING-CLEAR!).
+                                  (let ((fresh (c4-reserve c4 32)))
+                                    (when fresh
+                                      (format-raw-object model fresh 1 1 32)
+                                      (mutator-store-reference model (+ fresh 8) +raw-nil+)))
+                                  (sb-thread:thread-yield))))
+                         (if (evenp id)
+                             (call-with-c4-epoch-slot c4 #'work id)
+                             (work)))
+                     (error (e)
+                       (sb-thread:with-mutex (err-lock) (push (cons id (princ-to-string e)) errors)))))
+                 :name (format nil "c4-mt-mut-~D" id))))))
+      (unwind-protect
+           (dotimes (cycle 3)
+             (dotimes (g 30) (c4-alloc-node c4 (vector +raw-nil+) (vector (+ (* cycle 100) g))))
+             (c4-start-mark c4 roots)
+             (loop until (c4-mark-terminated-p c4) do (c4-mark-step c4 :budget 64))
+             (c4-finish-mark c4 roots)
+             (loop while (< (slot-value c4 'clamsara.c4::reloc-cursor-region) rcount) do
+               (c4-relocate-step c4 :budget 32))
+             (c4-finish-relocate c4 roots))
+        (setf (aref stop 0) 1)
+        (memory-fence-primitive :seq-cst)
+        (dolist (th threads) (sb-thread:join-thread th))))
+    (when errors (error "C4 MT mutator failure(s): ~S" errors))
+    (let* ((a (aref (root-values roots) 0))
+           (b (mutator-load-reference model (+ (reference-address model a) 8)))
+           (c (mutator-load-reference model (+ (reference-address model b) 8))))
+      (check (= #x7001 (raw-payload-word model a 0)))
+      (check (= #x7002 (raw-payload-word model b 0)))
+      (check (= #x7003 (raw-payload-word model c 0))))))
+
+#+sb-thread
+(defun test-c4-mt-weak-lvb-cas-mark-order ()
+  "Regression for #56 (C4-1): 4 OS threads hammering mutator-load-reference + mutator-cas-reference
+on holder.slot0 -> target across 4 full C4 cycles (repeated 3 trials) must NEVER drop target's mark
+bit or clear its live weak cell wl!"
+  (dotimes (trial 3)
+    (declare (ignorable trial))
+    (let* ((domain (make-scoped-protection-domain :max-readers 64))
+           (rsize 4096) (rcount 16) (total (* rsize rcount))
+           (space (make-flat-memory-space total :base 0))
+           (model (make-colored-raw-word-model domain space 0 total))
+           (rspace (make-region-space model 0 total :region-size rsize :grain 16 :card-size 128))
+           (lvb (make-c4-lvb-barrier rspace))
+           (conds (make-conditional-registry :model model :nil-word +raw-nil+ :shared-p t))
+           (c4 (progn (bind-read-barrier model lvb)
+                      (make-c4-collector rspace lvb :conditionals conds :reloc-live-percent 95)))
+           (roots (make-vector-roots domain (make-array 4 :initial-element +raw-nil+)))
+           (stop (make-array 1 :element-type '(unsigned-byte 64) :initial-element 0))
+           (err-lock (sb-thread:make-mutex :name "c4-w1-err"))
+           (errors nil)
+           (target (c4-alloc-node c4 #() (vector #x9101)))
+           (eph-key (c4-alloc-node c4 #() (vector #x9102)))
+           (eph-val (c4-alloc-node c4 #() (vector #x9103)))
+           (holder (c4-alloc-node c4 (vector target eph-key) (vector #x9100)))
+           (wl (register-weak-cell conds target))
+           (ep (register-ephemeron conds eph-key eph-val)))
+      (setf (aref (root-values roots) 0) holder)
+      (let ((threads
+              (loop for tid below 4 collect
+                (let ((id tid))
+                  (sb-thread:make-thread
+                   (lambda ()
+                     (handler-case
+                         (call-with-c4-epoch-slot
+                          c4
+                          (lambda ()
+                            (loop while (zerop (aref stop 0)) do
+                              (let* ((h (aref (root-values roots) 0))
+                                     (slot0 (+ (reference-address model h) 8))
+                                     (cur (mutator-load-reference model slot0)))
+                                (handler-case
+                                    (mutator-cas-reference model slot0 cur cur)
+                                  (clamsara-error () nil)))))
+                          id)
+                       (error (e)
+                         (sb-thread:with-mutex (err-lock) (push (cons id (princ-to-string e)) errors)))))
+                   :name (format nil "c4-w1-~D" id))))))
+        (unwind-protect
+             (dotimes (cycle 4)
+               (dotimes (g 16) (c4-alloc-node c4 #() (vector (+ (* cycle 100) g))))
+               (c4-collect-cycle c4 roots)
+               (let ((wval (weak-cell-value conds wl)))
+                 (check (/= wval +raw-nil+))
+                 (check (= #x9101 (raw-payload-word model wval 0))))
+               (multiple-value-bind (ek ev act) (ephemeron-entry conds ep)
+                 (check act)
+                 (check (/= ek +raw-nil+))
+                 (check (= #x9103 (raw-payload-word model ev 0)))))
+          (setf (aref stop 0) 1)
+          (memory-fence-primitive :seq-cst)
+          (dolist (th threads) (sb-thread:join-thread th))))
+      (when errors (error "C4-1 MT mutator failure(s): ~S" errors)))))
 
 (defun run ()
   (let ((*checks* 0))
     (test-c4-lvb-healing-incremental-update-and-cas)
     (test-c4-multi-cycle-stress)
     (test-c4-adversarial-regressions)
-    (report "Clamsara C4 (LVB, IU, Off-Heap Forwarding, Concurrent Relocate, Epoch/TLB Grace)")))
+    (test-c4-color-wrap-cas-win-humongous-and-lifecycle)
+    #+sb-thread (test-c4-mt-concurrent-lvb-cas-relocate)
+    #+sb-thread (test-c4-mt-weak-lvb-cas-mark-order)
+    (report "Clamsara C4 (3-State LVB, IU, Off-Heap Forwarding, Concurrent Relocate, MT Epoch/TLB Grace)")))

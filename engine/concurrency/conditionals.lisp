@@ -379,15 +379,23 @@
   (conditionals-repair-forwarded-with-color reg model forwarding nil))
 
 ;;; Zero-Alloc Collector Extensions for RC (LXR / Claimore) & Humongous Pinning (G1)
-(defun %in-heap-p (pred addr)
-  (cond ((null pred) t) ((functionp pred) (funcall pred addr))
-        ((typep pred 'allocator)
-         (and (<= (allocator-base pred) addr) (< addr (allocator-limit pred))))
-        (t (collector-contains-start-p pred addr))))
-(defun %live-p (pred addr)
-  (cond ((null pred) t) ((functionp pred) (funcall pred addr)) (t (collector-word-live-p pred addr))))
-(defun %visit-addr (v addr)
-  (if (functionp v) (funcall v addr) (collector-mark-word v addr)))
+(defgeneric %in-heap-p (pred addr))
+(defmethod %in-heap-p ((pred null) addr) (declare (ignore addr)) t)
+(defmethod %in-heap-p ((pred allocator) addr)
+  (and (<= (allocator-base pred) addr) (< addr (allocator-limit pred))))
+(defmethod %in-heap-p ((pred collector) addr) (collector-contains-start-p pred addr))
+(defmethod %in-heap-p (pred addr) (funcall pred addr))
+
+(defgeneric %live-p (pred addr))
+(defmethod %live-p ((pred null) addr) (declare (ignore addr)) t)
+(defmethod %live-p ((pred collector) addr) (collector-word-live-p pred addr))
+(defmethod %live-p ((pred reference-participant) addr) (collector-word-live-p pred addr))
+(defmethod %live-p (pred addr) (funcall pred addr))
+
+(defgeneric %visit-addr (v addr))
+(defmethod %visit-addr ((v collector) addr) (collector-mark-word v addr))
+(defmethod %visit-addr ((v reference-participant) addr) (collector-mark-word v addr))
+(defmethod %visit-addr (v addr) (funcall v addr))
 
 (defun conditionals-pin-for-rc (reg model in-heap-pred live-pred pin-visitor)
   "Pin pending/active finalizer targets & support roots + live-key ephemeron values."

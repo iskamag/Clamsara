@@ -134,18 +134,72 @@
 
 (defparameter *claimore-roles*
   (append *core-roles*
-          '((clamsara.claimore:claimore-barrier clamsara.claimore::space)
+          '((clamsara.strata:versioned-seal-stratum clamsara.strata::dirty clamsara.strata::seal)
+            (clamsara.claimore:claimore-space clamsara.claimore::block-indexer
+                                              clamsara.claimore::grain-indexer
+                                              clamsara.claimore::starts
+                                              clamsara.claimore::block-rc
+                                              clamsara.claimore::block-cross-mb-out
+                                              clamsara.claimore::block-cross-sb-out
+                                              clamsara.claimore::sb-rc
+                                              clamsara.claimore::seals
+                                              clamsara.claimore::pte-dirty
+                                              clamsara.claimore::block-flags
+                                              clamsara.claimore::mb-dirty
+                                              clamsara.claimore::in-free-stack)
+            (clamsara.claimore:claimore-block clamsara.claimore::space
+                                              clamsara.claimore::occupied-lines)
+            (clamsara.claimore:claimore-metablock clamsara.claimore::space
+                                                  clamsara.claimore::occupied-blocks
+                                                  clamsara.claimore::points-to)
+            (clamsara.claimore:claimore-superblock clamsara.claimore::space
+                                                   clamsara.claimore::occupied-mbs
+                                                   clamsara.claimore::points-to)
+            (clamsara.claimore:claimore-barrier clamsara.claimore::space)
+            (clamsara.claimore::claimore-scratch clamsara.claimore::peel-init
+                                                 clamsara.claimore::peel-roots
+                                                 clamsara.claimore::peel-out
+                                                 clamsara.claimore::peel-scratch
+                                                 clamsara.claimore::ovc-pool)
+            (clamsara.claimore:claimore-nursery clamsara.claimore::owned-block-roots
+                                                clamsara.claimore::scratch
+                                                clamsara.claimore::edge-builder
+                                                clamsara.claimore::rc-dec-visitor
+                                                clamsara.claimore::root-marker
+                                                clamsara.claimore::ovc-visitor
+                                                clamsara.claimore::ovc-driver)
             (clamsara.claimore:claimore-collector clamsara.claimore::space clamsara.claimore::barrier
+                                                  clamsara.claimore::forwarding
+                                                  clamsara.claimore::conditionals
+                                                  clamsara.claimore::scratch
+                                                  clamsara.claimore::mark-bits
+                                                  clamsara.claimore::mark-pool
+                                                  clamsara.claimore::mark-termination
+                                                  clamsara.claimore::evac-failed-bits
+                                                  clamsara.claimore::block-roots
+                                                  clamsara.claimore::mb-roots
+                                                  clamsara.claimore::sb-roots
                                                   clamsara.claimore::edge-builder
                                                   clamsara.claimore::rc-dec-visitor
                                                   clamsara.claimore::root-marker
                                                   clamsara.claimore::mark-visitor
-                                                  clamsara.claimore::ovc-visitor)
+                                                  clamsara.claimore::ovc-visitor
+                                                  clamsara.claimore::ovc-driver
+                                                  clamsara.claimore::remap-fwd
+                                                  clamsara.claimore::remap-visitor)
+            (clamsara.claimore::claimore-ovc-visitor clamsara.claimore::family clamsara.claimore::scratch clamsara.claimore::nursery)
+            (clamsara.claimore::claimore-ovc-driver clamsara.claimore::family clamsara.claimore::scratch clamsara.claimore::nursery clamsara.claimore::visitor)
             (clamsara.claimore::claimore-edge-builder clamsara.claimore::space clamsara.claimore::model)
             (clamsara.claimore::claimore-rc-dec-visitor clamsara.claimore::space clamsara.claimore::model)
-            (clamsara.claimore::claimore-root-marker clamsara.claimore::space clamsara.claimore::model)
+            (clamsara.claimore::claimore-root-marker clamsara.claimore::space clamsara.claimore::model
+                                                     clamsara.claimore::family
+                                                     clamsara.claimore::target-nursery
+                                                     clamsara.claimore::block-roots
+                                                     clamsara.claimore::mb-roots
+                                                     clamsara.claimore::sb-roots)
             (clamsara.claimore::claimore-mark-visitor clamsara.claimore::family)
-            (clamsara.claimore::claimore-ovc-visitor clamsara.claimore::family))))
+            (clamsara.claimore::claimore-remap-forwarding clamsara.claimore::model)
+            (clamsara.claimore::claimore-remap-visitor clamsara.claimore::family clamsara.claimore::fwd))))
 
 (defun call-with-poisoned-selectors (unit thunk)
   "Poison EVERY Snowgrave source-core generic AND slot selector to prove configured
@@ -319,7 +373,15 @@ BIND-ENTRY closures execute with 0 dynamic dispatch and 0 selector calls."
   ;; 3 & 4. Claimore v2 (MGC Peel & OVC Compaction)
   (let ((unit (close-minimal-collector
                :clamsara-claimore-closed
-               '("engine/claimore-package.lisp" "engine/claimore.lisp")
+               '("engine/claimore-package.lisp"
+                 "engine/claimore/geometry.lisp"
+                 "engine/claimore/space-ops.lisp"
+                 "engine/claimore/barriers.lisp"
+                 "engine/claimore/nursery.lisp"
+                 "engine/claimore/mgc.lisp"
+                 "engine/claimore/ovc.lisp"
+                 "engine/claimore/vm-compact.lisp"
+                 "engine/claimore/collector.lisp")
                '(clamsara.closed-suite:make-claimore-case
                  clamsara.closed-suite:refill-claimore-case
                  clamsara.closed-suite:run-claimore-mgc-pause

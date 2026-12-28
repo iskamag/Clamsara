@@ -31,48 +31,49 @@
     (unwind-protect (collect-major lxr roots)
       (release-protection d lxr))))
 
+(defclass retire-counting-raw-model (raw-word-model)
+  ((retire-calls :type fixnum :initform 0 :accessor model-retire-calls)))
+
+(defmethod retire-region ((m retire-counting-raw-model) base limit)
+  (declare (ignore base limit))
+  (incf (model-retire-calls m))
+  (call-next-method))
+
 (defun test-lxr-coalescing-immediate-rc-and-zero-newborn-barrier ()
-  "Verify newborn logged=1 skips barrier, 50 mutations coalesce to 1 snapshot, and acyclic garbage reclaims via RC!"
+  "Verify newborn logged=2 skips barrier, 50 mutations coalesce to 1 snapshot, and acyclic garbage reclaims via RC!"
   (let* ((domain (make-local-domain))
          (total 65536)
          (space (make-flat-memory-space total :base 0))
          (model (make-raw-word-model domain space 0 total))
-         (immix (make-immix-allocator model 0 total :grain 16 :line-size 128 :block-size 4096))
+         (immix (make-immix-allocator model 0 total :grain 16 :line-size 128 :block-size 4096
+                                      :track-line-counts t))
          (barrier (make-lxr-coalescing-barrier immix))
          (lxr (progn (bind-write-barrier model barrier)
                      (make-lxr-collector immix barrier)))
          (roots (make-vector-roots domain (make-array 8 :initial-element +raw-nil+))))
-    ;; Verify object-coalescing barrier contract: needs-source-object = T, needs-old-value = NIL!
     (check (barrier-needs-source-object-p barrier))
     (check (not (barrier-needs-old-value-p barrier)))
-    ;; Allocate 30 dead newborn objects + 1 rooted chain (root -> a -> b -> c)
     (let* ((c (lxr-alloc-node lxr (vector +raw-nil+) (vector #x1003)))
            (b (lxr-alloc-node lxr (vector c) (vector #x1002)))
            (a (lxr-alloc-node lxr (vector b) (vector #x1001))))
       (setf (aref (root-values roots) 0) a)
       (dotimes (i 30) (lxr-alloc-node lxr (vector +raw-nil+) (vector i)))
-      ;; All newborn init stores were skipped (logged-bit = 1 on birth -> 0 snapshots!)
       (check (= 0 (lxr-barrier-snapshots barrier)))
       (check (plusp (lxr-barrier-coalesced-skips barrier)))
-      ;; 1st RC pause: immediately reclaims all 30 dead newborns, preserves a->b->c with exact RCs!
       (rc-pause lxr roots)
       (check (= 3 (collector-live-count lxr)))
       (check (= 30 (lxr-rc-reclaimed lxr)))
-      (check (= 0 (lxr-object-rc lxr a))) ; root-pinned only (heap RC = 0!)
+      (check (= 0 (lxr-object-rc lxr a)))
       (check (= 1 (lxr-object-rc lxr b)))
       (check (= 1 (lxr-object-rc lxr c)))
-      ;; Mutate mature object `a` 50 times in the same epoch -> COALESCES into exactly 1 snapshot!
       (let ((d (lxr-alloc-node lxr (vector +raw-nil+) (vector #x1004))))
         (dotimes (i 50)
           (setf (raw-ref-slot model a 0) (if (evenp i) d b)))
-        ;; Final value of a[0] is b (since i=49 is odd); snapshots rose by EXACTLY 1!
         (check (= 1 (lxr-barrier-snapshots barrier)))
         (rc-pause lxr roots)
-        ;; `d` died cleanly; a->b->c all survived with exact RCs!
         (check (= 3 (collector-live-count lxr)))
         (check (= 1 (lxr-object-rc lxr b)))
         (check (= 1 (lxr-object-rc lxr c))))
-      ;; Drop root[0] -> cascading RC immediately reclaims a -> b -> c (0 live, zero tracing!)
       (setf (aref (root-values roots) 0) +raw-nil+)
       (rc-pause lxr roots)
       (check (= 0 (collector-live-count lxr)))
@@ -85,13 +86,13 @@ via SATB backup trace sharing the SAME coalescing barrier, plus L/S conditionals
          (total 65536)
          (space (make-flat-memory-space total :base 0))
          (model (make-raw-word-model domain space 0 total))
-         (immix (make-immix-allocator model 0 total :grain 16 :line-size 128 :block-size 4096))
+         (immix (make-immix-allocator model 0 total :grain 16 :line-size 128 :block-size 4096
+                                      :track-line-counts t))
          (barrier (make-lxr-coalescing-barrier immix))
          (conds (make-conditional-registry :nil-word +raw-nil+ :weak-policy :weak-before-finalizer))
          (lxr (progn (bind-write-barrier model barrier)
                      (make-lxr-collector immix barrier :conditionals conds)))
          (roots (make-vector-roots domain (make-array 12 :initial-element +raw-nil+))))
-    ;; 1. Unreachable 2-cycle (x <-> y) + 2. Stuck-RC target (3 holders -> target, saturating RC to 3!)
     (let* ((x (lxr-alloc-node lxr (vector +raw-nil+) (vector #xc1c1)))
            (y (lxr-alloc-node lxr (vector x) (vector #xc1c2)))
            (stuck (lxr-alloc-node lxr (vector +raw-nil+) (vector #x570c)))
@@ -103,67 +104,48 @@ via SATB backup trace sharing the SAME coalescing barrier, plus L/S conditionals
            (dying-fin (lxr-alloc-node lxr (vector +raw-nil+) (vector #xf1a1))))
       (setf (raw-ref-slot model x 0) y
             (raw-ref-slot model keep 0) satb-saved)
-      (setf (aref (root-values roots) 0) h1
-            (aref (root-values roots) 1) h2
-            (aref (root-values roots) 2) h3
-            (aref (root-values roots) 3) keep)
+      (setf (aref (root-values roots) 0) h1 (aref (root-values roots) 1) h2
+            (aref (root-values roots) 2) h3 (aref (root-values roots) 3) keep)
       (let ((w-fin (register-weak-cell conds dying-fin)))
         (register-finalizer conds dying-fin 88)
-        ;; 1st RC pause: establishes exact 2-bit RCs; stuck hits +RC-STUCK+ (3)!
         (rc-pause lxr roots)
         (check (= +rc-stuck+ (lxr-object-rc lxr stuck)))
         (check (= 1 (lxr-object-rc lxr x)))
         (check (= 1 (lxr-object-rc lxr y)))
-        ;; Drop h2 and h3 so true RC of `stuck` is now 1 — STILL stays +RC-STUCK+ under pure RC!
         (setf (aref (root-values roots) 1) +raw-nil+
               (aref (root-values roots) 2) +raw-nil+)
         (rc-pause lxr roots)
         (check (= +rc-stuck+ (lxr-object-rc lxr stuck)))
-        ;; Unreachable cycle x<->y is still retained under pure RC (sound!).
         (check (collector-contains-start-p lxr (reference-address model x)))
-        ;; Active finalizer target `dying-fin` was NOT prematurely freed by RC!
         (check (collector-contains-start-p lxr (reference-address model dying-fin)))
         (check (= #xf1a1 (raw-payload-word model dying-fin 0)))
-        ;; Now run Concurrent SATB Backup Trace interleaved with mutator overwriting keep[0]!
         (lxr-start-backup-trace lxr roots)
-        ;; Mutator overwrites keep[0] (satb-saved -> +raw-nil+) during backup trace!
-        ;; LXR's coalescing barrier snapshots satb-saved into SATB so it survives this trace!
         (setf (raw-ref-slot model keep 0) +raw-nil+)
         (lxr-trace-step lxr :budget 64)
         (acquire-protection domain lxr)
-        (unwind-protect (lxr-finish-backup-trace lxr roots)
-          (release-protection domain lxr))
-        ;; Cycle x<->y RECLAIMED!
+        (unwind-protect (lxr-finish-backup-trace lxr roots) (release-protection domain lxr))
         (check (not (collector-contains-start-p lxr (reference-address model x))))
         (check (not (collector-contains-start-p lxr (reference-address model y))))
         (check (>= (lxr-cycle-reclaimed lxr) 2))
-        ;; `stuck` was UNSTUCK back down to exact RC = 1 (only h1 points to it now)!
         (check (= 1 (lxr-object-rc lxr stuck)))
-        ;; SATB preserved `satb-saved` through the concurrent overwrite!
         (check (collector-contains-start-p lxr (reference-address model satb-saved)))
-        ;; Weak-before-finalizer (L): weak cell to dying-fin cleared while finalizer GENUINELY resurrected it!
         (check (= +raw-nil+ (weak-cell-value conds w-fin)))
         (check (= 1 (pending-finalizer-count conds)))
         (check (collector-contains-start-p lxr (reference-address model dying-fin)))
         (check (= #xf1a1 (raw-payload-word model dying-fin 0)))
-        ;; Drop h1 -> now that `stuck` is unstuck (RC=1), next pure RC pause frees BOTH h1 and stuck!
         (setf (aref (root-values roots) 0) +raw-nil+)
         (rc-pause lxr roots)
         (check (not (collector-contains-start-p lxr (reference-address model stuck))))))))
 
 (defun test-lxr-adversarial-regressions ()
-  "Regression tests for LXR soundness counterexamples:
-  1. RC pins active fin-targets, fin-support, pending-support, and live eph-vals, AND clears
-     weak cells & ephemerons whose target/key was reclaimed by RC!
-  2. Pre-logged object (logged-bit=1 BEFORE backup trace) overwritten during backup trace
-     STILL preserves its overwritten target via T0 snapshot!
-  3. Tiny satb-buffer + tiny work-capacity forcing BOTH SATB overflow AND trace-overflow rescan!"
-  ;; 1. RC conditional pinning & dead weak/ephemeron clearing
+  "Regression tests for RC conditional pinning/clearing, T0 pre-logged snapshot, and SATB/work overflow!"
+  ;; 1. RC conditional pinning & dead weak/ephemeron clearing + post-backup-trace conditional drop!
   (let* ((domain (make-local-domain))
          (total 65536)
          (space (make-flat-memory-space total :base 0))
          (model (make-raw-word-model domain space 0 total))
-         (immix (make-immix-allocator model 0 total :grain 16 :line-size 128 :block-size 4096))
+         (immix (make-immix-allocator model 0 total :grain 16 :line-size 128 :block-size 4096
+                                      :track-line-counts t))
          (barrier (make-lxr-coalescing-barrier immix))
          (conds (make-conditional-registry :nil-word +raw-nil+))
          (lxr (progn (bind-write-barrier model barrier)
@@ -174,79 +156,72 @@ via SATB backup trace sharing the SAME coalescing barrier, plus L/S conditionals
            (dead-val (lxr-alloc-node lxr (vector +raw-nil+) (vector #xdead3)))
            (live-key (lxr-alloc-node lxr (vector +raw-nil+) (vector #x1101)))
            (live-val (lxr-alloc-node lxr (vector +raw-nil+) (vector #x1102)))
+           (ext-val (lxr-alloc-node lxr (vector +raw-nil+) (vector #xe701)))
            (fin-tgt (lxr-alloc-node lxr (vector +raw-nil+) (vector #xf1a01)))
            (fin-sup (lxr-alloc-node lxr (vector +raw-nil+) (vector #xf1a02))))
       (setf (aref (root-values roots) 0) live-key)
       (let ((w-dead (register-weak-cell conds dead-weak))
             (e-dead (register-ephemeron conds dead-key dead-val))
-            (e-live (register-ephemeron conds live-key live-val)))
+            (e-live (register-ephemeron conds live-key live-val))
+            ;; External pointer key outside Immix (#xF000001) MUST keep ext-val pinned!
+            (e-ext (register-ephemeron conds #xF000001 ext-val)))
         (register-finalizer conds fin-tgt 66 fin-sup)
-        ;; RC pause reclaims dead-weak & dead-key, clears w-dead & e-dead, and PINS live-val, fin-tgt, fin-sup!
         (rc-pause lxr roots)
         (check (= +raw-nil+ (weak-cell-value conds w-dead)))
         (multiple-value-bind (dk dv dact) (ephemeron-entry conds e-dead)
-          (declare (ignore dk dv))
-          (check (not dact)))
+          (declare (ignore dk dv)) (check (not dact)))
         (check (collector-contains-start-p lxr (reference-address model live-val)))
+        (check (collector-contains-start-p lxr (reference-address model ext-val)))
         (check (collector-contains-start-p lxr (reference-address model fin-tgt)))
         (check (collector-contains-start-p lxr (reference-address model fin-sup)))
-        ;; Next RC pause reclaims now-unpinned dead-val!
         (rc-pause lxr roots)
         (check (not (collector-contains-start-p lxr (reference-address model dead-val))))
-        ;; Backup trace resurrects fin-tgt WITH pending-support fin-sup AND preserves e-live!
+        (check (collector-contains-start-p lxr (reference-address model ext-val)))
         (major-trace lxr roots)
         (multiple-value-bind (lk lv lact) (ephemeron-entry conds e-live)
           (check (and lact (= lk live-key) (= lv live-val))))
+        (multiple-value-bind (ek ev eact) (ephemeron-entry conds e-ext)
+          (check (and eact (= ek #xF000001) (= ev ext-val))))
+        ;; Pop resurrected pending finalizer after backup trace -> NEXT pure RC pause MUST reclaim it!
         (multiple-value-bind (pt tag ok ps) (pop-pending-finalizer conds)
-          (check (and ok (= tag 66) (= pt fin-tgt) (= ps fin-sup)))))))
-  ;; 2. Pre-logged object (logged-bit=1 BEFORE backup trace) overwritten during backup trace!
-  (let* ((domain (make-local-domain))
-         (total 65536)
+          (check (and ok (= tag 66) (= pt fin-tgt) (= ps fin-sup))))
+        (rc-pause lxr roots)
+        (check (not (collector-contains-start-p lxr (reference-address model fin-tgt))))
+        (check (not (collector-contains-start-p lxr (reference-address model fin-sup)))))))
+  ;; 2. Pre-logged object (logged=2 BEFORE backup trace) overwritten during backup trace!
+  (let* ((domain (make-local-domain)) (total 65536)
          (space (make-flat-memory-space total :base 0))
          (model (make-raw-word-model domain space 0 total))
-         (immix (make-immix-allocator model 0 total :grain 16 :line-size 128 :block-size 4096))
+         (immix (make-immix-allocator model 0 total :grain 16 :line-size 128 :block-size 4096
+                                      :track-line-counts t))
          (barrier (make-lxr-coalescing-barrier immix))
-         (lxr (progn (bind-write-barrier model barrier)
-                     (make-lxr-collector immix barrier)))
+         (lxr (progn (bind-write-barrier model barrier) (make-lxr-collector immix barrier)))
          (roots (make-vector-roots domain (make-array 4 :initial-element +raw-nil+))))
     (let* ((target (lxr-alloc-node lxr (vector +raw-nil+) (vector #x5afe01)))
            (holder (lxr-alloc-node lxr (vector +raw-nil+) (vector #x5afe02))))
-      (setf (aref (root-values roots) 0) holder
-            (aref (root-values roots) 1) target)
-      ;; RC pause clears logged-bits -> holder & target become mature unlogged (logged-bit=0).
+      (setf (aref (root-values roots) 0) holder (aref (root-values roots) 1) target)
       (rc-pause lxr roots)
-      ;; Mutate holder BEFORE backup trace starts -> sets logged-bit(holder)=1 and pushes to mod-buffer!
-      (setf (raw-ref-slot model holder 0) target
-            (aref (root-values roots) 1) +raw-nil+)
-      ;; Start backup trace WHILE holder ALREADY has logged-bit=1 (and target is ONLY reachable via holder[0]!)
+      (setf (raw-ref-slot model holder 0) target (aref (root-values roots) 1) +raw-nil+)
       (lxr-start-backup-trace lxr roots)
-      ;; Overwrite holder[0] = nil during backup trace (barrier takes coalesced-skip because logged-bit=1!)
       (setf (raw-ref-slot model holder 0) +raw-nil+)
       (acquire-protection domain lxr)
       (unwind-protect (lxr-finish-backup-trace lxr roots) (release-protection domain lxr))
-      ;; T0 snapshot of mod-buffer MUST have preserved target!
       (check (collector-contains-start-p lxr (reference-address model target)))
       (check (= #x5afe01 (raw-payload-word model target 0)))))
-  ;; 3. SATB buffer overflow + WORK-PACKET-POOL trace-overflow rescan!
-  (let* ((domain (make-local-domain))
-         (total 65536)
+  ;; 3. Tiny SATB buffer (:satb-capacity 2) + tiny work-capacity -> exercises BOTH overflow paths cleanly!
+  (let* ((domain (make-local-domain)) (total 65536)
          (space (make-flat-memory-space total :base 0))
          (model (make-raw-word-model domain space 0 total))
-         (immix (make-immix-allocator model 0 total :grain 16 :line-size 128 :block-size 4096))
-         ;; Tiny buffer-capacity=2 (satb-buffer length 8) + tiny work-capacity=4 -> forces overflow!
-         (barrier (make-lxr-coalescing-barrier immix :buffer-capacity 64))
+         (immix (make-immix-allocator model 0 total :grain 16 :line-size 128 :block-size 4096
+                                      :track-line-counts t))
+         (barrier (make-lxr-coalescing-barrier immix :buffer-capacity 64 :satb-capacity 2))
          (lxr (progn (bind-write-barrier model barrier)
                      (make-lxr-collector immix barrier :buffer-capacity 512 :work-capacity 4)))
          (roots (make-vector-roots domain (make-array 4 :initial-element +raw-nil+))))
-    ;; Build a 300-node deep live chain exceeding the 4*64=256 work-packet-pool capacity!
     (let ((head +raw-nil+))
-      (dotimes (i 300)
-        (setf head (lxr-alloc-node lxr (vector head) (vector (+ #x3000 i)))))
+      (dotimes (i 300) (setf head (lxr-alloc-node lxr (vector head) (vector (+ #x3000 i)))))
       (setf (aref (root-values roots) 0) head)
-      ;; Shrink satb-buffer to 2 slots to also force SATB overflow during backup trace!
       (rc-pause lxr roots)
-      (setf (slot-value barrier 'clamsara.lxr::satb-buffer)
-            (make-array 2 :element-type '(unsigned-byte 64) :initial-element 0))
       (let* ((extra1 (lxr-alloc-node lxr (vector +raw-nil+) (vector #xe1)))
              (extra2 (lxr-alloc-node lxr (vector +raw-nil+) (vector #xe2)))
              (extra3 (lxr-alloc-node lxr (vector +raw-nil+) (vector #xe3)))
@@ -254,13 +229,11 @@ via SATB backup trace sharing the SAME coalescing barrier, plus L/S conditionals
         (setf (aref (root-values roots) 1) box)
         (rc-pause lxr roots)
         (lxr-start-backup-trace lxr roots)
-        ;; Mutating box snapshots 3 refs into a 2-slot satb-buffer -> 3rd ref overflows to direct mark!
         (setf (raw-ref-slot model box 0) +raw-nil+
               (raw-ref-slot model box 1) +raw-nil+
               (raw-ref-slot model box 2) +raw-nil+)
         (acquire-protection domain lxr)
         (unwind-protect (lxr-finish-backup-trace lxr roots) (release-protection domain lxr))
-        ;; All 3 SATB-saved objects AND all 300 chain nodes MUST survive intact!
         (check (collector-contains-start-p lxr (reference-address model extra1)))
         (check (collector-contains-start-p lxr (reference-address model extra2)))
         (check (collector-contains-start-p lxr (reference-address model extra3)))
@@ -271,9 +244,212 @@ via SATB backup trace sharing the SAME coalescing barrier, plus L/S conditionals
             (incf cnt))
           (check (= 300 cnt)))))))
 
+(defun test-lxr-p0-interleaved-rollback-field-and-retire ()
+  "Verify LXR-P0-2 (interleaved RC + active trace + unstarted finish), LXR-P0-3 (buffer overflow rollback),
+LXR-P0-6 (O(object-lines) + retire-region), LXR-P0-7 (abort-collection), LXR-P1-2 (mutator-store-field)."
+  ;; 1. O(object-lines) reclamation calls RETIRE-REGION + recycles lines + mutator-store-field + init-store
+  (let* ((domain (make-local-domain)) (total 16384)
+         (space (make-flat-memory-space total :base 0))
+         (model (make-instance 'retire-counting-raw-model :domain domain :space space :base 0 :limit total))
+         (immix (make-immix-allocator model 0 total :grain 16 :line-size 128 :block-size 4096
+                                      :track-line-counts t))
+         (barrier (make-lxr-coalescing-barrier immix :buffer-capacity 256))
+         (lxr (progn (bind-write-barrier model barrier)
+                     (make-lxr-collector immix barrier :buffer-capacity 256)))
+         (roots (make-vector-roots domain (make-array 8 :initial-element +raw-nil+))))
+    ;; Verify BARRIER-FAST-SPEC uses :STORAGE matching lowering/passes.lisp!
+    (check (not (null (getf (getf (barrier-fast-spec barrier) :logged-spatial-desc) :storage))))
+    (check (eq immix (mutator-route-allocator lxr)))
+    ;; Allocate via mutator-init-store-reference -> 0 snapshots, 0 coalesced skips!
+    (let* ((a1 (lxr-reserve lxr 32))
+           (o1 (format-raw-object model a1 1 1 32)))
+      (mutator-init-store-reference model (+ a1 8) +raw-nil+)
+      (check (= 0 (lxr-barrier-snapshots barrier)))
+      (check (= 0 (lxr-barrier-coalesced-skips barrier)))
+      (setf (aref (root-values roots) 0) o1)
+      (rc-pause lxr roots)
+      ;; Source-aware MUTATOR-STORE-FIELD coalesces 20 stores into 1 snapshot!
+      (let ((child (lxr-alloc-node lxr (vector +raw-nil+) (vector #x4444))))
+        (dotimes (i 20)
+          (mutator-store-field model o1 8 (if (evenp i) child +raw-nil+)))
+        (check (= 1 (lxr-barrier-snapshots barrier)))
+        (rc-pause lxr roots)
+        (check (not (collector-contains-start-p lxr (reference-address model child))))))
+    ;; Allocate & reclaim 10 rounds exceeding total heap bytes -> proves O(object-lines) recycling + RETIRE-REGION!
+    (let ((retires-before (model-retire-calls model)))
+      (dotimes (round 10)
+        (dotimes (i 60) (lxr-alloc-node lxr (vector +raw-nil+) (vector (+ (* round 100) i))))
+        (rc-pause lxr roots))
+      (check (> (model-retire-calls model) retires-before))
+      (check (= 1 (collector-live-count lxr))))
+    ;; 2. Interleaved RC pause DURING active SATB backup trace (LXR-P0-2) + unstarted finish guard!
+    (acquire-protection domain lxr)
+    (rejects (lxr-finish-backup-trace lxr roots))
+    (check (not (eq (collector-phase lxr) :failed)))
+    (release-protection domain lxr)
+    (let* ((satb-child (lxr-alloc-node lxr (vector +raw-nil+) (vector #x5a7bc)))
+           (satb-parent (lxr-alloc-node lxr (vector satb-child) (vector #x5a7b1)))
+           (holder (lxr-alloc-node lxr (vector satb-parent) (vector #x5a7b0))))
+      (setf (aref (root-values roots) 1) holder)
+      (rc-pause lxr roots)
+      (lxr-start-backup-trace lxr roots)
+      (check (lxr-tracing-active-p lxr))
+      ;; Drop holder[0] -> satb-parent captured by SATB, RC drops to 0!
+      (mutator-store-field model holder 8 +raw-nil+)
+      ;; Also allocate dead unmarked garbage (NOT in T0, NOT marked -> safe to reclaim mid-trace?
+      ;; Wait: newborns allocated during tracing are alloc-black; drop an unrooted pre-existing unmarked object?
+      ;; Even better: run RC pause mid-trace and verify satb-parent & satb-child are NOT destroyed!)
+      (rc-pause lxr roots)
+      (check (collector-contains-start-p lxr (reference-address model satb-parent)))
+      (check (collector-contains-start-p lxr (reference-address model satb-child)))
+      (acquire-protection domain lxr)
+      (unwind-protect (lxr-finish-backup-trace lxr roots) (release-protection domain lxr))
+      (check (not (lxr-tracing-active-p lxr)))
+      (check (collector-contains-start-p lxr (reference-address model satb-parent)))
+      (check (collector-contains-start-p lxr (reference-address model satb-child)))
+      (check (= #x5a7bc (raw-payload-word model satb-child 0))))
+    ;; 3. Pre-chi ABORT-COLLECTION on bad roots (wrong domain) leaves collector healthy + COLLECTOR-REFILL!
+    (let ((wrong-roots (make-vector-roots (make-local-domain) (make-array 2 :initial-element +raw-nil+))))
+      (acquire-protection domain lxr)
+      (rejects (collect lxr wrong-roots))
+      (check (not (eq (collector-phase lxr) :failed)))
+      (collect lxr roots)
+      (release-protection domain lxr))
+    (multiple-value-bind (addr ok) (collector-refill lxr 32 roots)
+      (check (and ok (integerp addr)))))
+  ;; 4. Buffer exhaustion transactional rollback (LXR-P0-3): newborn, mod-buffer, AND dec-buffer!
+  (let* ((domain (make-local-domain)) (total 32768)
+         (space (make-flat-memory-space total :base 0))
+         (model (make-raw-word-model domain space 0 total))
+         (immix (make-immix-allocator model 0 total :grain 16 :line-size 128 :block-size 4096
+                                      :track-line-counts t))
+         ;; mod-buffer capacity = 1, dec-buffer capacity = 4!
+         (barrier (make-lxr-coalescing-barrier immix :buffer-capacity 1))
+         (lxr (progn (bind-write-barrier model barrier)
+                     (make-lxr-collector immix barrier :buffer-capacity 2)))
+         (roots (make-vector-roots domain (make-array 8 :initial-element +raw-nil+))))
+    ;; Newborn overflow: capacity 2 -> 3rd reserve MUST reject WITHOUT allocating orphan in Immix!
+    (let* ((t1 (lxr-alloc-node lxr (vector +raw-nil+) (vector 1)))
+           (t2 (lxr-alloc-node lxr (vector +raw-nil+) (vector 2))))
+      (setf (aref (root-values roots) 0) t1 (aref (root-values roots) 1) t2)
+      (check (= 2 (collector-live-count lxr)))
+      (rejects (lxr-reserve lxr 32))
+      (check (= 2 (collector-live-count lxr)))
+      (rc-pause lxr roots)
+      ;; Allocate 6-slot wide object pointing to t1 x 6 (exceeds dec-buffer capacity 4!)
+      (let ((wide (lxr-alloc-node lxr (vector t1 t1 t1 t1 t1 t1) (vector #x9999))))
+        (setf (aref (root-values roots) 2) wide)
+        (rc-pause lxr roots)
+        ;; Mutating wide overflows dec-buffer mid-object -> MUST rollback dec-count & reset logged=0!
+        (rejects (mutator-store-field model wide 8 +raw-nil+))
+        (check (= +lxr-unlogged+ (stratum-ref (lxr-logged-bits lxr)
+                                              (ash (- (reference-address model wide) 0) (- (immix-grain-shift immix))))))
+        ;; Next RC pause MUST NOT underflow t1 (zero orphaned decrements!)
+        (rc-pause lxr roots)
+        (check (collector-contains-start-p lxr (reference-address model t1)))
+        (check (= 1 (raw-payload-word model t1 0))))
+      ;; mod-buffer overflow (capacity = 1): mutate t1 (fills mod-buffer), then mutate t2 -> MUST reject & keep t2 unlogged!
+      (mutator-store-field model t1 8 t2)
+      ;; Already-logged t1 coalesced skip STILL succeeds when mod-buffer is full!
+      (mutator-store-field model t1 8 +raw-nil+)
+      (rejects (mutator-store-field model t2 8 t1))
+      (check (= +lxr-unlogged+ (stratum-ref (lxr-logged-bits lxr)
+                                            (ash (- (reference-address model t2) 0) (- (immix-grain-shift immix))))))
+      (rc-pause lxr roots)
+      ;; After RC drains mod-buffer, retrying t2 store succeeds!
+      (mutator-store-field model t2 8 t1)
+      (rc-pause lxr roots)
+      (check (collector-contains-start-p lxr (reference-address model t1)))
+      (check (collector-contains-start-p lxr (reference-address model t2)))))
+  ;; 5. Overflow of zero-work during active backup trace MUST terminate (no infinite loop!)
+  (let* ((domain (make-local-domain)) (total 32768)
+         (space (make-flat-memory-space total :base 0))
+         (model (make-raw-word-model domain space 0 total))
+         (immix (make-immix-allocator model 0 total :grain 16 :line-size 128 :block-size 4096
+                                      :track-line-counts t))
+         (barrier (make-lxr-coalescing-barrier immix :buffer-capacity 32))
+         ;; buffer-capacity = 4 => zero-work len = 8, while 12 marked objects drop to RC=0!
+         (lxr (progn (bind-write-barrier model barrier)
+                     (make-lxr-collector immix barrier :buffer-capacity 4)))
+         (roots (make-vector-roots domain (make-array 12 :initial-element +raw-nil+))))
+    (dotimes (batch 3)
+      (dotimes (j 4)
+        (setf (aref (root-values roots) (+ (* batch 4) j))
+              (lxr-alloc-node lxr (vector +raw-nil+) (vector (+ 100 (* batch 4) j)))))
+      (rc-pause lxr roots))
+    (check (= 12 (collector-live-count lxr)))
+    (lxr-start-backup-trace lxr roots)
+    ;; Drop all 12 roots (> zero-work capacity 8) while all 12 are marked in mark-bits!
+    (fill (root-values roots) +raw-nil+)
+    (rc-pause lxr roots)
+    (check (= 12 (collector-live-count lxr)))
+    (acquire-protection domain lxr)
+    (unwind-protect (lxr-finish-backup-trace lxr roots) (release-protection domain lxr))
+    (check (= 12 (collector-live-count lxr)))))
+
+#+sb-thread
+(defun test-lxr-mt-coalescing-hammer ()
+  "Real SBCL OS-thread stress reproducing LXR-P0-1: 4 threads racing to overwrite 4 fields of a
+shared mature object M concurrently across 40 epochs + concurrent SATB backup trace!
+With 3-state logging (0->1->2), ZERO live objects C[0..3] can ever suffer RC underflow / UAF!"
+  (let* ((domain (make-scoped-protection-domain))
+         (total 131072)
+         (space (make-flat-memory-space total :base 0))
+         (model (make-raw-word-model domain space 0 total))
+         (immix (make-immix-allocator model 0 total :grain 16 :line-size 128 :block-size 4096
+                                      :track-line-counts t))
+         (barrier (make-lxr-coalescing-barrier immix :buffer-capacity 4096))
+         (lxr (progn (bind-write-barrier model barrier)
+                     (make-lxr-collector immix barrier :buffer-capacity 4096)))
+         (roots (make-vector-roots domain (make-array 12 :initial-element +raw-nil+)))
+         (cs (make-array 4 :initial-element +raw-nil+))
+         (others (make-array 4 :initial-element +raw-nil+)))
+    (let ((m (lxr-alloc-node lxr (vector +raw-nil+ +raw-nil+ +raw-nil+ +raw-nil+) (vector #x4444))))
+      (setf (aref (root-values roots) 0) m)
+      (dotimes (i 4)
+        (let* ((c (lxr-alloc-node lxr (vector +raw-nil+) (vector (+ #xc000 i))))
+               (oth (lxr-alloc-node lxr (vector c) (vector (+ #xa000 i)))))
+          (setf (svref cs i) c (svref others i) oth
+                (aref (root-values roots) (+ 1 i)) oth)))
+      (rc-pause lxr roots)
+      ;; 40 epochs of 4-thread simultaneous coalescing storm on M[0..3]!
+      (dotimes (epoch 40)
+        (let* ((sync (make-array 2 :element-type '(unsigned-byte 64) :initial-element 0))
+               (err-lock (sb-thread:make-mutex :name "lxr-mt-err"))
+               (errors nil)
+               (threads
+                 (loop for tid below 4 collect
+                   (let ((id tid))
+                     (sb-thread:make-thread
+                      (lambda ()
+                        (atomic-inc-u64 sync 0)
+                        (loop until (= 1 (aref sync 1)) do (sb-thread:thread-yield))
+                        (handler-case
+                            (progn
+                              ;; Race: all 4 threads hit M simultaneously on distinct slots!
+                              (mutator-store-field model m (+ 8 (ash id 3)) (svref cs id))
+                              (mutator-store-field model m (+ 8 (ash id 3)) +raw-nil+))
+                          (error (e)
+                            (sb-thread:with-mutex (err-lock) (push (cons id (princ-to-string e)) errors)))))
+                      :name (format nil "lxr-mt-~D-~D" epoch id))))))
+          (loop until (= 4 (aref sync 0)) do (sb-thread:thread-yield))
+          (setf (aref sync 1) 1)
+          (memory-fence-primitive :seq-cst)
+          (dolist (th threads) (sb-thread:join-thread th))
+          (when errors (error "LXR MT hammer failure: ~S" errors)))
+        (rc-pause lxr roots)
+        ;; Every C[i] MUST still be live with exact RC=1 and intact payload (ZERO UAF)!
+        (dotimes (i 4)
+          (let ((c (svref cs i)))
+            (check (collector-contains-start-p lxr (reference-address model c)))
+            (check (= 1 (lxr-object-rc lxr c)))
+            (check (= (+ #xc000 i) (raw-payload-word model c 0)))))))))
+
 (defun run ()
   (let ((*checks* 0))
     (test-lxr-coalescing-immediate-rc-and-zero-newborn-barrier)
     (test-lxr-stuck-rc-cycles-satb-backup-and-conditionals)
     (test-lxr-adversarial-regressions)
-    (report "Clamsara LXR (2-Bit Saturating Coalescing RC + Immix + SATB Backup Trace)")))
+    (test-lxr-p0-interleaved-rollback-field-and-retire)
+    #+sb-thread (test-lxr-mt-coalescing-hammer)
+    (report "Clamsara LXR (3-State Coalescing 2-Bit RC + O(Object-Lines) Immix + SATB Backup Trace + MT)")))

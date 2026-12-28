@@ -2,7 +2,8 @@
   (:use #:cl #:clamsara #:clamsara.strata-protocol #:clamsara.strata
         #:clamsara.memory-protocol #:clamsara.regions #:clamsara.concurrency)
   (:export
-   #:+c4-color-marked0+ #:+c4-color-marked1+
+   #:+c4-color-marked0+ #:+c4-color-marked1+ #:+c4-color-remapped+
+   #:*c4-epoch-slot* #:call-with-c4-epoch-slot
    #:c4-lvb-barrier #:make-c4-lvb-barrier #:c4-lvb-reader-actor
    #:c4-write-barrier #:make-c4-write-barrier
    #:c4-lvb-heals #:c4-lvb-slot-cas-heals #:c4-lvb-coop-relocations #:c4-lvb-iu-marks

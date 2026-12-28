@@ -151,10 +151,18 @@
 
 (asdf:defsystem #:clamsara/claimore
   :description "Claimore v2 collector: exact 256x256 bitmatrices, 64-bit external RC, Fine certificates, MGC descending peel + OVC compaction"
-  :depends-on (#:clamsara #:clamsara/concurrency)
+  :depends-on (#:clamsara #:clamsara/strata #:clamsara/concurrency)
   :serial t
   :components ((:file "engine/claimore-package")
-               (:file "engine/claimore"))
+               (:file "engine/claimore/geometry")
+               (:file "engine/claimore/space-ops")
+               (:file "engine/claimore/barriers")
+               (:file "engine/claimore/nursery")
+               (:file "engine/claimore/mgc")
+               (:file "engine/claimore/ovc")
+               (:file "engine/claimore/vm-compact")
+               (:file "engine/claimore/collector")
+               (:file "engine/claimore/verify"))
   :in-order-to ((asdf:test-op (asdf:test-op #:clamsara/claimore/tests))))
 
 (asdf:defsystem #:clamsara/claimore/tests

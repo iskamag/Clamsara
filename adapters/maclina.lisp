@@ -40,16 +40,8 @@
   ((clients :initform nil :accessor domain-clients)))
 
 (defun make-scoped-lisp-domain (&key (max-stops 16) (max-readers 64))
-  (admit-protection-domain
-   (make-instance 'scoped-lisp-domain
-                  :epoch-words (make-array 2 :element-type '(unsigned-byte 64) :initial-element 0)
-                  :stop-lock (make-array 1 :element-type '(unsigned-byte 64) :initial-element 0)
-                  :stop-owners (make-array max-stops :initial-element nil)
-                  :stop-scopes (make-array max-stops :initial-element nil)
-                  :stop-continues (make-array max-stops :initial-element nil)
-                  :reader-actors (make-array max-readers :initial-element nil)
-                  :reader-epochs (make-array max-readers :element-type '(unsigned-byte 64) :initial-element 0)
-                  :reader-depths (make-array max-readers :element-type '(unsigned-byte 64) :initial-element 0))))
+  (make-scoped-protection-domain :max-stops max-stops :max-readers max-readers
+                                 :class 'scoped-lisp-domain))
 
 (defclass client-root-source ()
   ((client :initarg :client :reader root-source-client)))

@@ -1,138 +1,112 @@
 (in-package #:clamsara.lowering)
 
-;;; ---------------------------------------------------------------------------
-;;; Effect-Annotated Reflective Lowering IR (Inspired by Sethrho's Sea-of-Nodes)
-;;;
-;;; Cold compile-time IR for Strata and Barrier Transaction fusion.
-;;; Every node declares explicit READS, WRITES, and CHI-P (commitment boundary),
-;;; enabling sound Stratum evaporation, GVN/CSE fusion, and dead-op elision.
-;;; ---------------------------------------------------------------------------
+;;; Effect-Annotated Reflective Lowering IR (O(1) append, O(1) ID lookup).
 
-(defstruct (ir-node (:copier %copy-ir-node))
-  (id 0 :type fixnum)
-  (op :nop :type keyword)
-  (inputs nil :type list)      ; list of node-id (integer) or (:lit val)
-  (attrs nil :type list)       ; plist of compile-time attributes / descriptors
-  (reads nil :type list)       ; resource tags read
-  (writes nil :type list)      ; resource tags written (NIL => pure!)
-  (chi-p nil :type boolean)    ; T => commitment boundary (irreversible!)
-  (dead-p nil :type boolean))
+(defstruct (ir-node (:copier nil))
+  (id 0 :type fixnum) (op :nop :type keyword)
+  (inputs nil :type list) (attrs nil :type list)
+  (reads nil :type list) (writes nil :type list)
+  (chi-p nil :type boolean) (dead-p nil :type boolean))
 
 (defstruct (ir-graph (:constructor %make-ir-graph) (:copier nil))
-  (name :anonymous)
-  (params nil :type list)
-  (nodes nil :type list)       ; stored in forward order after finish, built via tail or vector
-  (next-id 0 :type fixnum)
-  (result-id nil :type (or null fixnum)))
+  (name :anonymous) (params nil :type list)
+  (nodes nil :type list) (tail nil :type list)
+  (id-table (make-array 16 :adjustable t :fill-pointer 0) :type vector)
+  (next-id 0 :type fixnum) (result-id nil :type (or null fixnum)))
 
-(defun make-ir-graph (name params)
-  (let ((g (%make-ir-graph :name name :params (copy-list params) :nodes nil :next-id 0)))
-    (dolist (p params)
-      (ir-add-node g :param nil :attrs (list :name p)))
-    g))
-
-(defun copy-ir-graph (graph)
-  (%make-ir-graph
-   :name (ir-graph-name graph)
-   :params (copy-list (ir-graph-params graph))
-   :nodes (mapcar (lambda (n)
-                    (%copy-ir-node
-                     (make-ir-node :id (ir-node-id n)
-                                   :op (ir-node-op n)
-                                   :inputs (copy-list (ir-node-inputs n))
-                                   :attrs (copy-list (ir-node-attrs n))
-                                   :reads (copy-list (ir-node-reads n))
-                                   :writes (copy-list (ir-node-writes n))
-                                   :chi-p (ir-node-chi-p n)
-                                   :dead-p (ir-node-dead-p n))))
-                  (ir-graph-nodes graph))
-   :next-id (ir-graph-next-id graph)
-   :result-id (ir-graph-result-id graph)))
-
-(defun ir-add-node (graph op inputs &key attrs reads writes chi-p)
+(defun %register-node (graph op inputs &key attrs reads writes chi-p)
   (let* ((id (ir-graph-next-id graph))
          (node (make-ir-node :id id :op op :inputs inputs :attrs attrs
                              :reads reads :writes writes :chi-p (not (null chi-p)))))
     (incf (ir-graph-next-id graph))
-    (setf (ir-graph-nodes graph) (nconc (ir-graph-nodes graph) (list node)))
-    id))
+    (vector-push-extend node (ir-graph-id-table graph))
+    node))
 
-(defun ir-find-node (graph id)
-  (find id (ir-graph-nodes graph) :key #'ir-node-id :test #'eql))
-
-(defun ir-set-result (graph id)
-  (setf (ir-graph-result-id graph) id)
-  id)
-
-(defun ir-graph-live-nodes (graph)
-  (remove-if #'ir-node-dead-p (ir-graph-nodes graph)))
-
-(defun ir-param (graph name)
-  (let ((node (find-if (lambda (n)
-                         (and (eq (ir-node-op n) :param)
-                              (eq (getf (ir-node-attrs n) :name) name)))
-                       (ir-graph-nodes graph))))
-    (unless node (error "Unknown IR parameter ~S" name))
+(defun ir-add-node (graph op inputs &key attrs reads writes chi-p)
+  "Append a new node to GRAPH in O(1) time and return its ID."
+  (let* ((node (%register-node graph op inputs :attrs attrs
+                               :reads reads :writes writes :chi-p chi-p))
+         (cell (list node)) (tail (ir-graph-tail graph)))
+    (if tail (setf (cdr tail) cell (ir-graph-tail graph) cell)
+        (setf (ir-graph-nodes graph) cell (ir-graph-tail graph) cell))
     (ir-node-id node)))
 
-(defun ir-const (graph value)
-  (ir-add-node graph :const nil :attrs (list :value value)))
+(defun %graph-set-nodes (graph nodes)
+  (setf (ir-graph-nodes graph) nodes (ir-graph-tail graph) (last nodes))
+  graph)
 
-(defun ir-op (graph op inputs &key attrs reads writes chi-p)
-  (ir-add-node graph op inputs :attrs attrs :reads reads :writes writes :chi-p chi-p))
+(defun make-ir-graph (name params)
+  (let ((g (%make-ir-graph :name name :params (copy-list params))))
+    (dolist (p params g) (ir-add-node g :param nil :attrs (list :name p)))))
 
-(defun ir-indexer-index (graph indexer-descriptor addr-id)
-  (ir-add-node graph :indexer-index (list addr-id)
-               :attrs (list :descriptor indexer-descriptor)))
+(defun copy-ir-graph (graph)
+  "Deep-copy GRAPH in O(N) time while preserving exact O(1) ID lookup."
+  (let* ((n (ir-graph-next-id graph))
+         (tbl (make-array (max 16 n) :adjustable t :fill-pointer n :initial-element nil))
+         (head nil) (tail nil))
+    (dolist (src (ir-graph-nodes graph))
+      (let* ((copy (make-ir-node :id (ir-node-id src) :op (ir-node-op src)
+                                 :inputs (copy-list (ir-node-inputs src))
+                                 :attrs (copy-list (ir-node-attrs src))
+                                 :reads (copy-list (ir-node-reads src))
+                                 :writes (copy-list (ir-node-writes src))
+                                 :chi-p (ir-node-chi-p src) :dead-p (ir-node-dead-p src)))
+             (cell (list copy)))
+        (setf (aref tbl (ir-node-id copy)) copy)
+        (if tail (setf (cdr tail) cell tail cell) (setf head cell tail cell))))
+    (%make-ir-graph :name (ir-graph-name graph) :params (copy-list (ir-graph-params graph))
+                    :nodes head :tail tail :id-table tbl :next-id n
+                    :result-id (ir-graph-result-id graph))))
 
-(defun ir-same-granule-p (graph indexer-descriptor a-id b-id)
-  (ir-add-node graph :same-granule-p (list a-id b-id)
-               :attrs (list :descriptor indexer-descriptor)))
+(defun ir-find-node (graph id)
+  (let ((tbl (ir-graph-id-table graph)))
+    (when (and (integerp id) (<= 0 id) (< id (length tbl))) (aref tbl id))))
 
-(defun ir-stratum-ref (graph stratum-descriptor key-id &key (resource :stratum))
-  (ir-add-node graph :stratum-ref (list key-id)
-               :attrs (list :descriptor stratum-descriptor)
-               :reads (list resource)))
+(defun ir-set-result (graph id) (setf (ir-graph-result-id graph) id))
+(defun ir-graph-live-nodes (graph) (remove-if #'ir-node-dead-p (ir-graph-nodes graph)))
 
-(defun ir-stratum-set (graph stratum-descriptor key-id val-id &key (resource :stratum))
-  (ir-add-node graph :stratum-set (list key-id val-id)
-               :attrs (list :descriptor stratum-descriptor)
-               :writes (list resource)))
+(defun ir-param (graph name)
+  (dolist (n (ir-graph-nodes graph))
+    (when (and (eq (ir-node-op n) :param) (eq (getf (ir-node-attrs n) :name) name))
+      (return-from ir-param (ir-node-id n))))
+  (error "Unknown IR parameter ~S" name))
 
-(defun ir-stratum-atomic-or (graph stratum-descriptor key-id mask-id &key (resource :stratum))
-  (ir-add-node graph :stratum-atomic-or (list key-id mask-id)
-               :attrs (list :descriptor stratum-descriptor)
-               :reads (list resource)
-               :writes (list resource)))
-
-(defun ir-old-load (graph model-id loc-id)
-  "Speculative pre-store old-value load. Elided automatically if no surviving rule reads it."
-  (ir-add-node graph :old-load (list model-id loc-id)
-               :attrs (list :speculative-old-load t)
-               :reads (list :heap)))
-
-(defun ir-raw-store (graph model-id loc-id val-id)
+(defun ir-const (g value) (ir-add-node g :const nil :attrs (list :value value)))
+(defun ir-op (g op inputs &key attrs reads writes chi-p)
+  (ir-add-node g op inputs :attrs attrs :reads reads :writes writes :chi-p chi-p))
+(defun ir-indexer-index (g desc addr)
+  (ir-add-node g :indexer-index (list addr) :attrs (list :descriptor desc)))
+(defun ir-indexer-contains-p (g desc addr)
+  (ir-add-node g :indexer-contains-p (list addr) :attrs (list :descriptor desc)))
+(defun ir-same-granule-p (g desc a b)
+  (ir-add-node g :same-granule-p (list a b) :attrs (list :descriptor desc)))
+(defun ir-stratum-ref (g desc key &key (resource :stratum))
+  (ir-add-node g :stratum-ref (list key) :attrs (list :descriptor desc) :reads (list resource)))
+(defun ir-stratum-set (g desc key val &key (resource :stratum))
+  (ir-add-node g :stratum-set (list key val) :attrs (list :descriptor desc) :writes (list resource)))
+(defun ir-stratum-atomic-or (g desc key mask &key (resource :stratum))
+  (ir-add-node g :stratum-atomic-or (list key mask) :attrs (list :descriptor desc)
+               :reads (list resource) :writes (list resource)))
+(defun ir-stratum-cas (g desc key exp new &key (resource :stratum))
+  (ir-add-node g :stratum-cas (list key exp new) :attrs (list :descriptor desc)
+               :reads (list resource) :writes (list resource)))
+(defun ir-old-load (g model loc)
+  "Speculative pre-store old-value load; elided automatically if unused."
+  (ir-add-node g :old-load (list model loc) :attrs '(:speculative-old-load t) :reads '(:heap)))
+(defun ir-raw-load (g model loc)
+  (ir-add-node g :raw-load (list model loc) :reads '(:heap)))
+(defun ir-raw-store (g model loc val)
   "Commitment boundary (chi): sole raw store to location."
-  (ir-add-node graph :raw-store (list model-id loc-id val-id)
-               :writes (list :heap)
-               :chi-p t))
-
-(defun ir-raw-cas (graph model-id loc-id expected-id new-id)
+  (ir-add-node g :raw-store (list model loc val) :writes '(:heap) :chi-p t))
+(defun ir-raw-cas (g model loc exp new)
   "Commitment boundary (chi): sole raw CAS to location."
-  (ir-add-node graph :raw-cas (list model-id loc-id expected-id new-id)
-               :reads (list :heap)
-               :writes (list :heap)
-               :chi-p t))
-
-(defun ir-guard-effect (graph cond-id effect-fn-key args &key (writes '(:barrier-effect)) chi-p)
-  "Guarded cold/slow-path barrier effect. Elided if COND-ID folds to constant NIL."
-  (ir-add-node graph :when-guard (cons cond-id args)
-               :attrs (list :hook effect-fn-key)
-               :reads (list :heap :stratum)
-               :writes writes
-               :chi-p chi-p))
-
-(defun ir-hook (graph hook-key args &key reads (writes '(:hook)) chi-p)
-  (ir-add-node graph :call-hook args
-               :attrs (list :hook hook-key)
+  (ir-add-node g :raw-cas (list model loc exp new) :reads '(:heap) :writes '(:heap) :chi-p t))
+(defun ir-guard-effect (g cond hook-key args &key (writes '(:barrier-effect)) chi-p)
+  (ir-add-node g :when-guard (cons cond args) :attrs (list :hook hook-key)
+               :reads '(:heap :stratum) :writes writes :chi-p chi-p))
+(defun ir-if-hook (g cond fallback hook-key args &key (writes '(:barrier-effect)))
+  (ir-add-node g :if-hook (list* cond fallback args) :attrs (list :hook hook-key)
+               :reads '(:heap :stratum) :writes writes))
+(defun ir-hook (g hook-key args &key reads (writes '(:hook)) chi-p)
+  (ir-add-node g :call-hook args :attrs (list :hook hook-key)
                :reads reads :writes writes :chi-p chi-p))

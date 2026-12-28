@@ -250,25 +250,38 @@ STRATUM-CONTRACT-ERROR if WORD is 0."
            (ew (ash last-bit -6))
            (lo (logand start-index 63))
            (hi (logand last-bit 63))
-           (fmask (%u64-high-bits-mask lo))
-           (lmask (%u64-upto-bit-mask hi))
            (shared (stratum-shared-p s)))
+      (declare (type (simple-array (unsigned-byte 64) (*)) words)
+               (type fixnum last-bit sw ew lo hi))
       (if (= sw ew)
-          (let ((cmask (logand fmask lmask)))
-            (if shared
-                (%u64-words-atomic-andc2 words sw cmask)
-                (setf (aref words sw) (logandc2 (aref words sw) cmask))))
+          (unless (zerop (aref words sw))
+            (let ((cmask (logand (ldb (byte 64 0) (ash #xffffffffffffffff lo))
+                                 (ash #xffffffffffffffff (- hi 63)))))
+              (if shared
+                  (loop (let* ((old (aref words sw)) (new (logandc2 old cmask)))
+                          (when (or (= old new) (= (cas-u64-vector words sw old new) old)) (return))))
+                  (setf (aref words sw) (logandc2 (aref words sw) cmask)))))
           (if shared
               (progn
-                (%u64-words-atomic-andc2 words sw fmask)
+                (unless (zerop (aref words sw))
+                  (let ((fmask (ldb (byte 64 0) (ash #xffffffffffffffff lo))))
+                    (loop (let* ((old (aref words sw)) (new (logandc2 old fmask)))
+                            (when (or (= old new) (= (cas-u64-vector words sw old new) old)) (return))))))
                 (loop for w of-type fixnum from (1+ sw) below ew do
-                  (%u64-words-atomic-andc2 words w +u64-all-ones+))
-                (%u64-words-atomic-andc2 words ew lmask))
+                  (unless (zerop (aref words w))
+                    (loop (let ((old (aref words w)))
+                            (when (or (zerop old) (= (cas-u64-vector words w old 0) old)) (return))))))
+                (unless (zerop (aref words ew))
+                  (let ((lmask (ash #xffffffffffffffff (- hi 63))))
+                    (loop (let* ((old (aref words ew)) (new (logandc2 old lmask)))
+                            (when (or (= old new) (= (cas-u64-vector words ew old new) old)) (return)))))))
               (progn
-                (setf (aref words sw) (logandc2 (aref words sw) fmask))
+                (unless (zerop (aref words sw))
+                  (setf (aref words sw) (logandc2 (aref words sw) (ldb (byte 64 0) (ash #xffffffffffffffff lo)))))
                 (loop for w of-type fixnum from (1+ sw) below ew do
                   (setf (aref words w) 0))
-                (setf (aref words ew) (logandc2 (aref words ew) lmask)))))))
+                (unless (zerop (aref words ew))
+                  (setf (aref words ew) (logandc2 (aref words ew) (ash #xffffffffffffffff (- hi 63))))))))))
   s)
 
 (declaim (inline host-bit-stratum-ref host-bit-stratum-set-bit!

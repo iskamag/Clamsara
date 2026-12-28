@@ -70,15 +70,31 @@
     (clamsara.concurrency:termination-coordinator clamsara.concurrency::pool)
     (clamsara.raw-word-model:raw-word-model clamsara.raw-word-model::space)))
 
+(defparameter *region-roles*
+  '((clamsara.strata:double-buffered-stratum-pair (clamsara.strata::front clamsara.strata::back))
+    (clamsara.strata:two-tier-rset-stratum clamsara.strata::coarse)
+    (clamsara.regions:heap-region clamsara.regions::starts clamsara.regions::public-bits
+                                  clamsara.regions::rset)
+    (clamsara.regions:region-space clamsara.regions::regions
+                                   clamsara.regions::region-indexer clamsara.regions::card-indexer
+                                   clamsara.regions::grain-indexer clamsara.regions::in-free-stack
+                                   clamsara.regions::mark-pair)))
+
 (defparameter *g1-roles*
-  (append *core-roles*
+  (append *core-roles* *region-roles*
           '((clamsara.g1:g1-barrier clamsara.g1::space clamsara.g1::dirty-cards
+                                    clamsara.g1::satb-buffer clamsara.g1::rset-builder
                                     clamsara.g1::owner-collector)
             (clamsara.g1:g1-collector clamsara.g1::space clamsara.g1::barrier
+                                      clamsara.g1::forwarding clamsara.g1::conditionals
                                       clamsara.g1::rset-builder clamsara.g1::mark-visitor
+                                      clamsara.g1::satb-visitor clamsara.g1::humongous-pinner
+                                      clamsara.g1::evac-failed-bits clamsara.g1::humongous-referenced
                                       clamsara.g1::mark-pool clamsara.g1::mark-termination)
             (clamsara.g1::g1-rset-builder clamsara.g1::rspace clamsara.g1::model)
-            (clamsara.g1::g1-mark-visitor clamsara.g1::family))))
+            (clamsara.g1::g1-mark-visitor clamsara.g1::family)
+            (clamsara.g1::g1-satb-visitor clamsara.g1::family)
+            (clamsara.g1::g1-humongous-pin-visitor clamsara.g1::rspace clamsara.g1::href))))
 
 (defparameter *iso-roles*
   (append *g1-roles*
@@ -86,20 +102,20 @@
             (clamsara.iso::iso-publish-visitor clamsara.iso::rspace clamsara.iso::model
                                                clamsara.iso::barrier)
             (clamsara.iso::iso-local-gc-visitor clamsara.iso::family clamsara.iso::actor)
-            (clamsara.iso:iso-actor clamsara.iso::local-visitor)
-            (clamsara.iso:iso-g1-collector clamsara.iso::dlg-verifier clamsara.iso::dlg-r-roots
-                                           clamsara.iso::in-header-fwd))))
+            (clamsara.iso:iso-actor clamsara.iso::local-visitor clamsara.iso::evac-failed-bits)
+            (clamsara.iso:iso-g1-collector clamsara.iso::dlg-verifier clamsara.iso::dlg-r-roots))))
 
 (defparameter *dlgr-roles*
   (append *iso-roles*
-          '((clamsara.iso:dlg-r-write-barrier clamsara.iso::space clamsara.iso::published-roots)
+          '((clamsara.iso:dlg-r-published-roots clamsara.iso::active)
+            (clamsara.iso:dlg-r-write-barrier clamsara.iso::space clamsara.iso::published-roots)
             (clamsara.iso:dlg-r-read-barrier clamsara.iso::space clamsara.iso::published-roots
                                              clamsara.iso::child-visitor)
             (clamsara.iso::dlg-r-child-guard-visitor clamsara.iso::rspace clamsara.iso::model
                                                      clamsara.iso::table))))
 
 (defparameter *c4-roles*
-  (append *core-roles*
+  (append *core-roles* *region-roles*
           '((clamsara:read-barrier clamsara::allocator)
             (clamsara.c4:c4-lvb-barrier clamsara.c4::space clamsara.c4::owner-collector)
             (clamsara.c4:c4-collector clamsara.c4::space clamsara.c4::barrier
@@ -275,7 +291,9 @@ BIND-ENTRY closures execute with 0 dynamic dispatch and 0 selector calls."
   (let ((unit (close-minimal-collector
                :clamsara-g1-closed
                '("engine/regions-package.lisp" "engine/regions.lisp"
-                 "engine/g1-package.lisp" "engine/g1.lisp")
+                 "engine/g1-package.lisp" "engine/g1/barriers.lisp"
+                 "engine/g1/evacuation.lisp" "engine/g1/marking.lisp"
+                 "engine/g1/full-gc.lisp")
                '(clamsara.closed-suite:make-g1-case
                  clamsara.closed-suite:refill-g1-case
                  clamsara.closed-suite:run-g1-pause)
@@ -324,8 +342,12 @@ BIND-ENTRY closures execute with 0 dynamic dispatch and 0 selector calls."
   (let ((unit (close-minimal-collector
                :clamsara-iso-closed
                '("engine/regions-package.lisp" "engine/regions.lisp"
-                 "engine/g1-package.lisp" "engine/g1.lisp"
-                 "engine/iso-package.lisp" "engine/iso.lisp")
+                 "engine/g1-package.lisp" "engine/g1/barriers.lisp"
+                 "engine/g1/evacuation.lisp" "engine/g1/marking.lisp"
+                 "engine/g1/full-gc.lisp"
+                 "engine/iso-package.lisp" "engine/iso/publication.lisp"
+                 "engine/iso/actor.lisp" "engine/iso/local-gc.lisp"
+                 "engine/iso/verify.lisp")
                '(clamsara.closed-suite:make-iso-case
                  clamsara.closed-suite:refill-iso-case
                  clamsara.closed-suite:run-iso-pause)
@@ -435,9 +457,12 @@ BIND-ENTRY closures execute with 0 dynamic dispatch and 0 selector calls."
   (let ((unit (close-minimal-collector
                :clamsara-dlgr-closed
                '("engine/regions-package.lisp" "engine/regions.lisp"
-                 "engine/g1-package.lisp" "engine/g1.lisp"
-                 "engine/iso-package.lisp" "engine/iso.lisp"
-                 "engine/dlg-r.lisp")
+                 "engine/g1-package.lisp" "engine/g1/barriers.lisp"
+                 "engine/g1/evacuation.lisp" "engine/g1/marking.lisp"
+                 "engine/g1/full-gc.lisp"
+                 "engine/iso-package.lisp" "engine/iso/publication.lisp"
+                 "engine/iso/actor.lisp" "engine/iso/local-gc.lisp"
+                 "engine/iso/dlg-r.lisp" "engine/iso/verify.lisp")
                '(clamsara.closed-suite:make-dlgr-case
                  clamsara.closed-suite:refill-dlgr-case
                  clamsara.closed-suite:run-dlgr-pause)

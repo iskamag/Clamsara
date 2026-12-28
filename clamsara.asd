@@ -55,7 +55,7 @@
   :description "Effect-annotated IR, Stratum evaporation, GVN barrier fusion, and Level-1/Level-0 differential validator"
   :version "20.0.0"
   :license "MIT"
-  :depends-on (#:clamsara/strata-protocol)
+  :depends-on (#:clamsara/strata-protocol #:clamsara/memory-protocol)
   :serial t
   :components ((:file "lowering/package")
                (:file "lowering/ir")
@@ -64,7 +64,10 @@
   :in-order-to ((asdf:test-op (asdf:test-op #:clamsara/lowering/tests))))
 
 (asdf:defsystem #:clamsara/lowering/tests
-  :depends-on (#:clamsara/lowering #:clamsara/strata #:clamsara/memory-sim #:clamsara/test-harness)
+  :depends-on (#:clamsara/lowering #:clamsara/strata #:clamsara/memory-sim
+               #:clamsara/raw-word-model #:clamsara/raw-metadata
+               #:clamsara/iso #:clamsara/claimore #:clamsara/c4 #:clamsara/lxr
+               #:clamsara/test-harness)
   :serial t
   :components ((:file "test/lowering"))
   :perform (asdf:test-op (op system)
@@ -120,7 +123,7 @@
 
 (asdf:defsystem #:clamsara/regions
   :description "O(1) shift-indexed dynamic equal-size region space with two-tier RSets and dual mark bitmaps"
-  :depends-on (#:clamsara)
+  :depends-on (#:clamsara #:clamsara/strata-protocol #:clamsara/strata)
   :serial t
   :components ((:file "engine/regions-package")
                (:file "engine/regions")))
@@ -130,15 +133,21 @@
   :depends-on (#:clamsara #:clamsara/regions #:clamsara/concurrency)
   :serial t
   :components ((:file "engine/g1-package")
-               (:file "engine/g1")))
+               (:file "engine/g1/barriers")
+               (:file "engine/g1/evacuation")
+               (:file "engine/g1/marking")
+               (:file "engine/g1/full-gc")))
 
 (asdf:defsystem #:clamsara/iso
   :description "Iso actor-isolated heaps with Strong DLG eager publication and DLG-r lazy guarded publication composed over G1"
   :depends-on (#:clamsara #:clamsara/regions #:clamsara/concurrency #:clamsara/g1)
   :serial t
   :components ((:file "engine/iso-package")
-               (:file "engine/iso")
-               (:file "engine/dlg-r"))
+               (:file "engine/iso/publication")
+               (:file "engine/iso/actor")
+               (:file "engine/iso/local-gc")
+               (:file "engine/iso/dlg-r")
+               (:file "engine/iso/verify"))
   :in-order-to ((asdf:test-op (asdf:test-op #:clamsara/iso/tests))))
 
 (asdf:defsystem #:clamsara/iso/tests

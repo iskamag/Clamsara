@@ -459,7 +459,8 @@
            (let* ((starts (region-starts r)) (rbase (region-base r))
                   (base-gidx (ash (- rbase base) (- gshift))) (live 0))
              (declare (type fixnum base-gidx live))
-             (loop for idx = (position 1 starts) then (position 1 starts :start (1+ idx)) while idx do
+             (loop for idx = (host-bit-stratum-next-one starts 0)
+                     then (host-bit-stratum-next-one starts (1+ (the fixnum idx))) while idx do
                (let ((addr (+ rbase (ash idx gshift))))
                  (if (= 1 (host-bit-stratum-ref mb (+ base-gidx idx)))
                      (incf live (object-span model (reference-at model addr)))
@@ -531,7 +532,7 @@
     (loop while (and (< ri (length regions)) (< moved budget)) do
       (if (= 1 (host-bit-stratum-ref reloc-regs ri))
           (let* ((r (region-at regions ri)) (starts (region-starts r))
-                 (hit (position 1 starts :start gi)))
+                 (hit (host-bit-stratum-next-one starts gi)))
             (if hit
                 (let ((addr (+ (region-base r) (ash hit gshift))))
                   (%c4-relocate-object c4 (reference-at model addr) addr)
@@ -575,7 +576,8 @@
     (dotimes (i (length regions) any-pinned-global)
       (when (= 1 (host-bit-stratum-ref reloc-regs i))
         (let* ((r (region-at regions i)) (starts (region-starts r)) (rbase (region-base r)) (any-pinned nil))
-          (loop for idx = (position 1 starts) then (position 1 starts :start (1+ idx)) while idx do
+          (loop for idx = (host-bit-stratum-next-one starts 0)
+                  then (host-bit-stratum-next-one starts (1+ (the fixnum idx))) while idx do
             (let* ((addr (+ rbase (ash idx gshift))) (ref (reference-at model addr)))
               (if (nth-value 1 (forwarding-lookup fwd ref))
                   (region-clear-start rspace r addr)

@@ -38,12 +38,13 @@
     (memory-fence-primitive :acquire)
     val))
 
-(defun make-scoped-protection-domain (&key (max-stops 16) (max-readers 64))
+(defun make-scoped-protection-domain (&key (max-stops 16) (max-readers 64)
+                                           (class 'scoped-protection-domain))
   (unless (and (typep max-stops 'fixnum) (plusp max-stops)
                (typep max-readers 'fixnum) (plusp max-readers))
     (error 'clamsara-error :message "Scoped domain capacities must be positive fixnums"))
   (admit-protection-domain
-   (make-instance 'scoped-protection-domain
+   (make-instance class
                   :epoch-words (make-array 1 :element-type '(unsigned-byte 64) :initial-element 0)
                   :slot-lock (make-array 1 :element-type '(unsigned-byte 64) :initial-element 0)
                   :stop-lock (make-array 1 :element-type '(unsigned-byte 64) :initial-element 0)

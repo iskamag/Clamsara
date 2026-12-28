@@ -5,11 +5,8 @@
 ;;; Zero hash tables, zero allocation on hot lookup paths.
 ;;; ---------------------------------------------------------------------------
 
-(defun %power-of-two-p (n)
-  (and (integerp n) (plusp n) (zerop (logand n (1- n)))))
-
 (defun %power-of-two-shift (n)
-  (unless (%power-of-two-p n)
+  (unless (power-of-two-p n)
     (error 'stratum-contract-error :message "Expected positive power-of-two size"))
   (1- (integer-length n)))
 
@@ -28,7 +25,7 @@
   (unless (and (typep base '(unsigned-byte 64))
                (typep limit '(integer 1 #x10000000000000000))
                (< base limit)
-               (%power-of-two-p granule-size)
+               (power-of-two-p granule-size)
                (zerop (logand (- limit base) (1- granule-size))))
     (error 'stratum-contract-error :message "Invalid shift-indexer geometry"))
   (let* ((shift (%power-of-two-shift granule-size))
@@ -145,7 +142,7 @@
                (unless (and (typep base '(unsigned-byte 64))
                             (typep limit '(integer 1 #x10000000000000000))
                             (< base limit)
-                            (%power-of-two-p gsize)
+                            (power-of-two-p gsize)
                             (zerop (logand (- limit base) (1- gsize))))
                  (error 'stratum-contract-error :message "Invalid segment geometry"))
                (when (and (plusp i) (<= base (aref lasts (1- i))))

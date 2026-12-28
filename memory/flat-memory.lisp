@@ -28,9 +28,6 @@
   (unless (zerop (logand address (1- alignment)))
     (error 'unaligned-access-error :space space :address address :kind kind :alignment alignment)))
 
-(defun power-of-two-p (n)
-  (and (integerp n) (plusp n) (zerop (logand n (1- n)))))
-
 ;;; ---------------------------------------------------------------------------
 ;;; 1. FLAT-MEMORY-SPACE (contiguous UB64 arena, arbitrary 64-bit VA base)
 ;;; ---------------------------------------------------------------------------
@@ -207,12 +204,9 @@
          (words (flat-space-words space))
          (idx (ash off -3)))
     (declare (type (simple-array (unsigned-byte 64) (*)) words) (type fixnum idx))
-    (loop
-      (let* ((old (aref words idx))
-             (new (logand (+ old delta) +u64-mask+))
-             (prev (cas-u64-vector words idx old new)))
-        (when (= prev old)
-          (return old))))))
+    (multiple-value-bind (new old) (atomic-add-u64 words idx delta)
+      (declare (ignore new))
+      old)))
 
 (defmethod mem-atomic-or-u8 ((space flat-memory-space) address mask order)
   (check-memory-order space order)

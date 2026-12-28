@@ -49,10 +49,10 @@
 (defun reference-index (address)
   (declare (type fixnum address)) (ash address -4))
 
-(defun make-guest-memory (domain bytes)
+(defun make-guest-memory (domain bytes &key (class 'guest-memory))
   (unless (and (typep bytes '(integer 16)) (zerop (mod bytes 16)))
     (error "Guest arena size must be a positive multiple of 16"))
-  (let ((memory (make-instance 'guest-memory :domain domain
+  (let ((memory (make-instance class :domain domain
                   :words (make-array (word-index bytes) :element-type '(unsigned-byte 64)
                                                         :initial-element 0))))
     (setf (references memory) (make-array (reference-index bytes)))
@@ -107,11 +107,14 @@
 (defun (setf field) (value memory reference byte-offset)
   (mutator-store-reference memory (+ (reference-offset reference) byte-offset) value))
 
-;;; Layout: kind, byte span, then payload. Vectors have an untagged element
-;;; count at +16. Symbols/functions have an infrastructure identity at +16;
-;;; all following words are managed fields. Strings and numeric limbs are raw.
+;;; Layout: kind (+0), byte span (+8), then payload.
+;;; - Vectors: untagged length at +16, traced elements at +24..
+;;; - Records: untagged slot length at +16, traced tag at +24, traced slots at +32..
+;;; - Hash tables (48 B): untagged count (+16), test code (+24), copy-epoch (+32), traced buckets (+40).
+;;; - Symbols/functions (48 B): infrastructure identity at +16; remaining words are managed fields.
+;;; - Strings and numeric limbs are raw.
 (defun initialize-object (memory address kind bytes)
-  (let ((minimum (if (or (= kind +symbol+) (= kind +function+)) 48 32)))
+  (let ((minimum (if (or (= kind +symbol+) (= kind +function+) (= kind +hash-table+)) 48 32)))
     (unless (and (<= minimum bytes) (zerop (mod bytes 16)))
       (error "Invalid object extent")))
   (unless (<= +cons+ kind +hash-table+)
@@ -126,10 +129,11 @@
     (multiple-value-bind (start end)
         (case kind
           ((#.+cons+ #.+ratio+ #.+complex+) (values 16 32))
-          ((#.+cell+ #.+module+ #.+package+ #.+record+) (values 16 span))
+          ((#.+cell+ #.+module+ #.+package+) (values 16 span))
           ((#.+symbol+ #.+function+) (values 24 span))
-          (#.+hash-table+ (values 32 40))
+          (#.+hash-table+ (values 40 48))
           (#.+vector+ (values 24 (+ 24 (* 8 (word-at memory (+ base 16))))))
+          (#.+record+ (values 24 (+ 32 (* 8 (word-at memory (+ base 16))))))
           ((#.+string+ #.+bignum+ #.+single-float+ #.+double-float+ #.+control+) (values 0 0))
           (otherwise (error "Unknown guest object kind ~D" kind)))
       (loop for offset from start below end by 8

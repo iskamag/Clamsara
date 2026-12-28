@@ -6,7 +6,10 @@
                     (#:regions #:clamsara.regions)
                     (#:g1 #:clamsara.g1)
                     (#:iso #:clamsara.iso)
-                    (#:gm #:clamsara.guest-memory))
+                    (#:gm #:clamsara.guest-memory)
+                    (#:mem #:clamsara.memory-protocol)
+                    (#:msim #:clamsara.memory-sim)
+                    (#:raw #:clamsara.raw-word-model))
   (:export #:run))
 (in-package #:clamsara.maclina-iso-g1-tests)
 
@@ -204,7 +207,7 @@ and Iso+G1 foreign-send rejection (M1) + post-Full-GC privacy preservation (H1).
   (dolist (collector '(:genimmix :g1 :iso-g1 :claimore))
     (let ((client (guest:make-guest-runtime :collector collector :region-size 16384 :region-count 24)))
       (adapter:evaluate client '(defun churn-ht () (dotimes (i 2500) (cons i (cons i nil)))))
-      (adapter:evaluate client '(defvar *ht* (make-hash-table)))
+      (adapter:evaluate client '(defvar *ht* (make-hash-table :test 'equal)))
       (adapter:evaluate client '(defvar *rec-key* (guest:make-record 'key-rec 2 42)))
       ;; Structural cons key EQUAL lookup
       (adapter:evaluate client '(setf (gethash (cons 10 (cons 20 "hi")) *ht*) 'cons-ok))
@@ -246,10 +249,89 @@ and Iso+G1 foreign-send rejection (M1) + post-Full-GC privacy preservation (H1).
       (check (not (iso:iso-object-public-p family (adapter:evaluate a '*a-only*))))
       (check (zerop (iso:iso-verify-strong-dlg family))))))
 
+(defun test-maclina-livelock-free-rehash-across-collectors ()
+  "Regression (P0-3): 2,000-entry record-key hash table survives moving GCs across all
+collectors (:genimmix, :g1, :iso-g1, :claimore) with 0-alloc in-place rehash (no livelock)."
+  (dolist (collector '(:genimmix :g1 :iso-g1 :claimore))
+    (let ((client (guest:make-guest-runtime :collector collector
+                                            :nursery-bytes 32768 :mature-bytes (* 32 32768)
+                                            :region-size 32768 :region-count 48)))
+      (check (adapter:evaluate client
+               '(let ((ht (make-hash-table :test 'eq :size 16))
+                      (keys (make-array 2000 :initial-element nil)))
+                  (dotimes (i 2000)
+                    (let ((rec (guest:make-record 'rk 2 i)))
+                      (setf (aref keys i) rec
+                            (gethash rec ht) (+ i 50000))))
+                  ;; Force multiple moving GCs while 2,000 identity-hashed keys are live!
+                  (dotimes (i 5000) (cons i nil))
+                  (let ((ok (= 2000 (hash-table-count ht))))
+                    (dotimes (i 2000 ok)
+                      (unless (eql (gethash (aref keys i) ht) (+ i 50000))
+                        (setq ok nil))))))))))
+
+(defun test-colored-raw-word-model-high-half-va ()
+  "Regression (P1-4): colored-raw-word-model supports canonical Mezzano/x86-64 high-half
+virtual addresses (#xFFFF800000000000), shares object-model methods with raw-word-model
+via reference-address, returns destination consistently from copy-object, and rejects
+non-canonical extents."
+  (let* ((domain (clamsara:make-local-domain))
+         (vm (msim:make-simulated-memory-space :page-size 4096))
+         (base #xffff800000000000)
+         (bytes (* 4 4096))
+         (limit (+ base bytes)))
+    (mem:reserve-va-range vm base bytes)
+    (mem:commit-pages vm base bytes :protection :rw)
+    (let* ((model (raw:make-colored-raw-word-model domain vm base limit))
+           (alloc (clamsara:make-bump-allocator model base limit))
+           (obj (raw:allocate-raw-object alloc (vector raw:+raw-nil+) (vector #x1122334455667788)))
+           (dst (clamsara:reserve alloc 32)))
+      ;; Fresh reference starts at color 0 and decodes back to exact canonical high-half VA!
+      (check (= 0 (clamsara:reference-color model obj)))
+      (multiple-value-bind (addr ptr) (clamsara:reference-address model obj)
+        (check ptr)
+        (check (= addr base)))
+      ;; Every color 0..7 round-trips cleanly without corrupting canonical high-half address!
+      (dotimes (c 8)
+        (let ((colored (clamsara:with-reference-color model obj c)))
+          (check (= c (clamsara:reference-color model colored)))
+          (multiple-value-bind (addr ptr) (clamsara:reference-address model colored)
+            (check ptr)
+            (check (= addr base)))
+          (check (= 24 (clamsara:object-span model colored)))
+          (check (= 1 (raw:raw-ref-count model colored)))
+          (check (= #x1122334455667788 (raw:raw-payload-word model colored 0)))
+          (let ((rebuilt (clamsara:rebuild-reference model colored dst)))
+            (check (= c (clamsara:reference-color model rebuilt)))
+            (check (= dst (clamsara:reference-address model rebuilt))))))
+      ;; copy-object returns destination consistently and copies full payload!
+      (let* ((colored (clamsara:with-reference-color model obj 6))
+             (ret (clamsara:copy-object model colored dst)))
+        (check (= ret dst))
+        (check (= #x1122334455667788 (raw:raw-payload-word model (clamsara:reference-at model dst) 0)))
+        ;; Atomic forwarding on colored high-half reference returns canonical high-half dst!
+        (multiple-value-bind (win won) (raw:try-install-forwarding model colored dst)
+          (check (and won (= win dst))))
+        (multiple-value-bind (found ok) (clamsara:forwarded-address model colored)
+          (check (and ok (= found dst))))))
+    ;; Non-canonical & hole-crossing extents must be rejected!
+    (rejects (raw:make-colored-raw-word-model domain vm #x0200000000000000 #x0200000000001000))
+    (rejects (raw:make-colored-raw-word-model domain vm #x0100000000000000 #x0100000000001000))
+    (rejects (raw:make-colored-raw-word-model domain vm #x00fffffffffff000 #xff00000000001000))
+    ;; Uncolored raw-word-model copy-object also returns destination consistently!
+    (let* ((flat (msim:make-flat-memory-space 4096 :base 0))
+           (plain (raw:make-raw-word-model domain flat 0 4096))
+           (alloc (clamsara:make-bump-allocator plain 0 4096))
+           (obj (raw:allocate-raw-object alloc (vector raw:+raw-nil+) (vector #xabcdef)))
+           (dst (clamsara:reserve alloc 32)))
+      (check (= dst (clamsara:copy-object plain obj dst))))))
+
 (defun run ()
   (let ((*checks* 0))
     (test-maclina-g1-hash-tables-satb-and-humongous)
     (test-maclina-iso-g1-multi-actor-cluster)
     (test-maclina-gabriel-on-g1-and-iso)
     (test-maclina-adversarial-regressions)
+    (test-maclina-livelock-free-rehash-across-collectors)
+    (test-colored-raw-word-model-high-half-va)
     (report "Maclina real-workload simulator on G1 and Iso+G1")))

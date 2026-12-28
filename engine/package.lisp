@@ -1,5 +1,6 @@
 (defpackage #:clamsara
   (:use #:cl #:clamsara.strata-protocol #:clamsara.strata)
+  (:import-from #:clamsara.memory-protocol #:power-of-two-p)
   (:export
    ;; Cold construction and explicit host protection.
    #:protection-domain #:make-local-domain #:admit-protection-domain #:domain-owner

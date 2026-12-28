@@ -21,9 +21,11 @@
    #:va-word-stratum #:shared-va-word-stratum #:make-va-word-stratum #:va-word-stratum-required-bytes
    #:va-sparse-word-stratum #:make-va-sparse-word-stratum #:va-sparse-word-committed-pages
    #:pte-dirty-stratum #:make-pte-dirty-stratum
-   #:bitmatrix-stratum #:make-bitmatrix-stratum
+   #:u64-lowest-set-bit #:u64-clear-lowest-set-bit #:map-set-bits-u64
+   #:bitmatrix-stratum #:shared-bitmatrix-stratum #:make-bitmatrix-stratum
+   #:bitmatrix-atomic-set-edge
    #:bitmatrix-diagonal-bit #:bitmatrix-set-diagonal-bit #:bitmatrix-clear-edges-preserving-diagonal
-   #:bitmatrix-peel-live-set!
+   #:bitmatrix-peel-live-set! #:bitmatrix-reach-live-set!
    #:double-buffered-stratum-pair #:make-double-buffered-stratum-pair
    #:pair-front #:pair-back
    #:versioned-seal-stratum #:make-versioned-seal-stratum
@@ -33,6 +35,7 @@
    #:count-summary-total #:count-summary-subtree-count
    #:bounded-active-stratum #:make-bounded-active-stratum
    #:bounded-active-count #:bounded-active-capacity
-   #:two-tier-rset-stratum #:make-two-tier-rset-stratum
-   #:rset-coarse-p #:rset-sparse-count #:rset-add-card #:rset-contains-card-p
+   #:two-tier-rset-stratum #:shared-two-tier-rset-stratum #:make-two-tier-rset-stratum
+   #:rset-coarse-p #:rset-sparse-count #:rset-sparse-card #:rset-count #:rset-empty-p
+   #:rset-add-card #:rset-remove-card #:rset-contains-card-p
    #:rset-map-cards #:rset-coarse-regions))

@@ -165,6 +165,14 @@
 (defmethod fail-stratum ((stratum stratum))
   (setf (stratum-phase stratum) :failed))
 
+(defgeneric release-stratum (stratum)
+  (:documentation "Release OS/VM backing resources owned by STRATUM (e.g. reserved VA ranges)
+and transition STRATUM to :RETIRED unless already :FAILED. Idempotent."))
+(defmethod release-stratum ((stratum stratum))
+  (unless (eq (stratum-phase stratum) :failed)
+    (setf (stratum-phase stratum) :retired))
+  stratum)
+
 (defgeneric flip-stratum (stratum)
   (:documentation "Swap active/incoming (or prev/next) generations on a DOUBLE-BUFFERED-STRATUM."))
 
@@ -188,8 +196,9 @@
   (:documentation "Write logical cell VALUE at INDEX."))
 
 (defgeneric stratum-cas (stratum index expected new)
-  (:documentation "Atomic compare-and-swap cell INDEX from EXPECTED to NEW.
-Returns (VALUES observed-value won-p). Requires ATOMIC-STRATUM."))
+  (:documentation "Compare-and-swap cell INDEX from EXPECTED to NEW.
+Returns (VALUES observed-value won-p). Uses hardware atomic CAS on ATOMIC-STRATUM
+backings and single-owner CAS on private byte/word backings."))
 (defmethod stratum-cas ((stratum stratum) index expected new)
   (declare (ignore index expected new))
   (error 'stratum-contract-error :stratum stratum
@@ -376,9 +385,17 @@ OP is one of :IOR, :AND, :ANDC2, :XOR, :ADD, :SAT-ADD."))
 (defmethod stratum-word-count ((view stratum-slice-view))
   (ash (+ (stratum-cell-count view) 63) -6))
 (defmethod stratum-word ((view stratum-slice-view) word-index)
+  (declare (type fixnum word-index))
+  (unless (and (<= 0 word-index) (< word-index (stratum-word-count view)))
+    (error 'stratum-bounds-error :stratum view :index word-index
+           :message "Slice view word index out of bounds"))
   (stratum-word (stratum-slice-source view)
                 (+ (stratum-slice-word-offset view) word-index)))
 (defmethod (setf stratum-word) (value (view stratum-slice-view) word-index)
+  (declare (type fixnum word-index))
+  (unless (and (<= 0 word-index) (< word-index (stratum-word-count view)))
+    (error 'stratum-bounds-error :stratum view :index word-index
+           :message "Slice view word index out of bounds"))
   (setf (stratum-word (stratum-slice-source view)
                       (+ (stratum-slice-word-offset view) word-index))
         value))
@@ -499,6 +516,8 @@ OP is one of :IOR, :AND, :ANDC2, :XOR, :ADD, :SAT-ADD."))
   (retire-stratum (spatial-stratum-storage spatial)))
 (defmethod fail-stratum ((spatial spatial-stratum))
   (fail-stratum (spatial-stratum-storage spatial)))
+(defmethod release-stratum ((spatial spatial-stratum))
+  (release-stratum (spatial-stratum-storage spatial)))
 (defmethod stratum-clear ((spatial spatial-stratum))
   (stratum-clear (spatial-stratum-storage spatial)))
 (defmethod stratum-backing-descriptor ((spatial spatial-stratum))

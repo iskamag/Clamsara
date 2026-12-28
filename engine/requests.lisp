@@ -25,9 +25,6 @@ request geometry, independently of free bytes/cells or pending capacity."))
 (defmethod requests-cover-p ((destination request-language) (source request-language) span-bound)
   (declare (ignore span-bound)) nil)
 
-(defun power-of-two-p (n)
-  (and (integerp n) (plusp n) (zerop (logand n (1- n)))))
-
 (defun quantized-request-geometry-p (quantum minimum maximum)
   (and (typep quantum 'fixnum) (power-of-two-p quantum)
        (typep minimum 'fixnum) (plusp minimum)

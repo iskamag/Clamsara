@@ -249,17 +249,21 @@
   :description "Public execution/root bridge and portable Lisp client integration"
   :depends-on (#:clamsara/threst-hosted #:clamsara/concurrency #:maclina/compile #:maclina/vm-cross #:clostrum-basic #:clamsara/lisp-client)
   :serial t
-  :components ((:file "adapters/maclina-memory") (:file "adapters/maclina")))
+  :components ((:file "adapters/maclina")))
 
 (asdf:defsystem #:clamsara/maclina
   :description "Maclina execution with Clamsara-owned guest objects (GenImmix, G1, Iso+G1, and Claimore v2)"
   :depends-on (#:clamsara/maclina/base #:clamsara/guest-memory #:clamsara/regions #:clamsara/g1 #:clamsara/iso #:clamsara/claimore)
   :serial t
-  :components ((:file "adapters/guest-objects") (:file "adapters/maclina-guest"))
+  :components ((:file "adapters/guest-objects")
+               (:file "adapters/guest-numbers")
+               (:file "adapters/guest-hash-table")
+               (:file "adapters/maclina-primitives")
+               (:file "adapters/maclina-runtime"))
   :in-order-to ((asdf:test-op (asdf:test-op #:clamsara/maclina/tests))))
 
 (asdf:defsystem #:clamsara/maclina/tests
-  :depends-on (#:clamsara/maclina #:clamsara/test-harness)
+  :depends-on (#:clamsara/maclina #:clamsara/raw-word-model #:clamsara/memory-sim #:clamsara/test-harness)
   :serial t
   :components ((:file "test/lisp-client") (:file "test/guest-runtime") (:file "test/maclina-iso-g1"))
   :perform (asdf:test-op (operation component)

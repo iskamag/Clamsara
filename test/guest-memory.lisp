@@ -18,14 +18,26 @@
                (if major (collect-major family roots) (collect family roots))
                (release-protection domain family)))
       (let ((pair (allocate +cons+ 32)) (vector (allocate +vector+ 64))
-            (string (allocate +string+ 48)) (function (allocate +function+ 48)))
+            (string (allocate +string+ 48)) (function (allocate +function+ 48))
+            (record (allocate +record+ 48)) (ht (allocate +hash-table+ 48)))
         (setf (aref (root-values roots) 0) function
               (aref (root-values roots) 1) string
+              (aref (root-values roots) 2) ht
               (field memory pair 16) pair
               (field memory pair 24) -113
-              (word-at memory (+ (reference-offset vector) 16)) 3
+              (word-at memory (+ (reference-offset vector) 16)) 4
               (field memory vector 24) pair (field memory vector 32) function
-              (field memory vector 40) #\X
+              (field memory vector 40) #\X (field memory vector 48) record
+              ;; Record of length 1: +16=1, +24=tag(pair), +32=slot0(string), +40=untraced padding
+              (word-at memory (+ (reference-offset record) 16)) 1
+              (field memory record 24) pair
+              (field memory record 32) string
+              (word-at memory (+ (reference-offset record) 40)) 4093
+              ;; Hash table: +16=count, +24=test, +32=epoch, +40=buckets(vector)
+              (word-at memory (+ (reference-offset ht) 16)) 5
+              (word-at memory (+ (reference-offset ht) 24)) 2
+              (word-at memory (+ (reference-offset ht) 32)) 9
+              (field memory ht 40) vector
               (word-at memory (+ (reference-offset function) 16)) 17
               (field memory function 24) vector
               (field memory function 32) string
@@ -37,12 +49,21 @@
                     (error () t))))
         (collection nil)
         (let* ((function (aref (root-values roots) 0))
-               (vector (field memory function 24)) (pair (field memory vector 24)))
+               (vector (field memory function 24)) (pair (field memory vector 24))
+               (record (field memory vector 48)) (ht (aref (root-values roots) 2)))
           (assert (= 17 (word-at memory (+ (reference-offset function) 16))))
           (assert (eq function (field memory vector 32)))
           (assert (eq pair (field memory pair 16)))
           (assert (= -113 (field memory pair 24)))
           (assert (char= #\X (field memory vector 40)))
+          (assert (= 1 (word-at memory (+ (reference-offset record) 16))))
+          (assert (eq pair (field memory record 24)))
+          (assert (eq (aref (root-values roots) 1) (field memory record 32)))
+          (assert (= 4093 (word-at memory (+ (reference-offset record) 40))))
+          (assert (= 5 (word-at memory (+ (reference-offset ht) 16))))
+          (assert (= 2 (word-at memory (+ (reference-offset ht) 24))))
+          (assert (= 9 (word-at memory (+ (reference-offset ht) 32))))
+          (assert (eq vector (field memory ht 40)))
           (assert (= 4093 (word-at memory (+ (reference-offset (field memory function 32)) 24))))
           ;; A mature function/array edge must remember a young cell.
           (let ((cell (allocate +cell+ 32)))
@@ -50,6 +71,8 @@
         (collection nil)
         (collection t)
         (assert (= 77 (field memory (field memory (field memory (aref (root-values roots) 0) 24) 40) 16)))
+        (assert (eq (field memory (aref (root-values roots) 0) 24)
+                    (field memory (aref (root-values roots) 2) 40)))
         (fill (root-values roots) nil)
         (collection t)
         (assert (zerop (allocated-count nursery)))

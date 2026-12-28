@@ -23,7 +23,7 @@
    #:require-stratum-writable #:require-stratum-readable
    #:require-stratum-iterable #:require-stratum-clearable
    #:seal-stratum #:begin-stratum-use #:retire-stratum #:fail-stratum
-   #:flip-stratum
+   #:release-stratum #:flip-stratum
    #:stratum-dirty-version #:stratum-seal-version
    #:stratum-mark-dirty #:stratum-seal-version! #:stratum-fine-p
    ;; Cell operations

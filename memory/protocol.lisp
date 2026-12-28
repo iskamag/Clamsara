@@ -8,6 +8,78 @@
 (deftype memory-order () '(member :relaxed :acquire :release :acq-rel :seq-cst))
 (deftype page-protection () '(member :none :ro :rw))
 
+;;; Portable bit-geometry and lock/atomic helpers built strictly over the
+;;; 2-primitive seam (CAS-U64-VECTOR, MEMORY-FENCE-PRIMITIVE) so Snowgrave
+;;; closes them cleanly into every unit with zero extra external operations.
+(declaim (inline power-of-two-p spin-loop-hint
+                 atomic-add-u64 atomic-inc-u64 atomic-dec-u64
+                 spin-lock-u64 spin-unlock-u64))
+
+(defun power-of-two-p (n)
+  "Return true iff N is a positive integer power of two."
+  (and (integerp n) (plusp n) (zerop (logand n (1- n)))))
+
+(defun spin-loop-hint ()
+  "Emit a CPU pause / backoff hint inside a spin-wait loop."
+  (memory-fence-primitive :pause)
+  (values))
+
+(defun atomic-add-u64 (word-vec index delta)
+  "Atomically add signed or unsigned integer DELTA modulo 2^64 to WORD-VEC[INDEX].
+Returns (VALUES new-value previous-value)."
+  (declare (optimize (speed 3) (safety 1))
+           (type (simple-array (unsigned-byte 64) (*)) word-vec)
+           (type fixnum index)
+           (type integer delta))
+  (loop
+    (let* ((old (aref word-vec index))
+           (new (ldb (byte 64 0) (+ old delta))))
+      (declare (type (unsigned-byte 64) old new))
+      (when (= (cas-u64-vector word-vec index old new) old)
+        (return (values new old))))))
+
+(defun atomic-inc-u64 (word-vec index)
+  "Atomically increment WORD-VEC[INDEX] modulo 2^64.
+Returns (VALUES new-value previous-value)."
+  (declare (optimize (speed 3) (safety 1))
+           (type (simple-array (unsigned-byte 64) (*)) word-vec)
+           (type fixnum index))
+  (atomic-add-u64 word-vec index 1))
+
+(defun atomic-dec-u64 (word-vec index)
+  "Atomically decrement WORD-VEC[INDEX] modulo 2^64.
+Returns (VALUES new-value previous-value)."
+  (declare (optimize (speed 3) (safety 1))
+           (type (simple-array (unsigned-byte 64) (*)) word-vec)
+           (type fixnum index))
+  (atomic-add-u64 word-vec index -1))
+
+(defun spin-lock-u64 (word-vec index)
+  "Acquire the 64-bit word spinlock at WORD-VEC[INDEX] (0=unlocked, 1=locked).
+Mezzano supervisor IRQ-safe contract: callers executing in ring-0 / supervisor
+mode MUST hold interrupts disabled before calling SPIN-LOCK-U64 (to prevent
+single-CPU IRQ/preemption self-deadlock), MUST NOT allocate or invoke open CLOS
+while holding the lock, and MUST maintain a strict acyclic lock order."
+  (declare (optimize (speed 3) (safety 1))
+           (type (simple-array (unsigned-byte 64) (*)) word-vec)
+           (type fixnum index))
+  (loop
+    (when (and (zerop (aref word-vec index))
+               (zerop (cas-u64-vector word-vec index 0 1)))
+      (memory-fence-primitive :acquire)
+      (return))
+    (spin-loop-hint))
+  (values))
+
+(defun spin-unlock-u64 (word-vec index)
+  "Release the 64-bit word spinlock at WORD-VEC[INDEX] with release ordering."
+  (declare (optimize (speed 3) (safety 1))
+           (type (simple-array (unsigned-byte 64) (*)) word-vec)
+           (type fixnum index))
+  (memory-fence-primitive :release)
+  (cas-u64-vector word-vec index 1 0)
+  (values))
+
 ;;; Structured Common Lisp condition hierarchy.
 ;;; In Snowgrave-closed Mezzano supervisor units, cold proofs eliminate
 ;;; impossible contract checks and unrecoverable faults lower to a target trap.

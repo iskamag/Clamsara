@@ -460,10 +460,10 @@ monotonically and verify strictly monotonic CURRENT-EPOCH with zero slot corrupt
          (let ((cell (mod k 16)))
            (stratum-atomic-add sparse cell 1)
            (stratum-atomic-or sparse (+ 512 cell) (ash 1 tid))))
-       ;; Concurrent radix & count summary bit sets (disjoint slices)!
+       ;; Concurrent radix summary sets & direct shared backing sets for count summary!
        (dotimes (k 128)
          (stratum-atomic-or rad (+ (* tid 128) k) 1)
-         (stratum-atomic-or cnt (+ (* tid 128) k) 1))))
+         (stratum-atomic-or cnt-backing (+ (* tid 128) k) 1))))
     ;; Verify zero byte tearing on both host & VA byte strata!
     (dotimes (w nwords)
       (dotimes (tid nthreads)
@@ -476,8 +476,10 @@ monotonically and verify strictly monotonic CURRENT-EPOCH with zero slot corrupt
       (let ((per-thread (+ (floor 100 16) (if (< cell (mod 100 16)) 1 0))))
         (check (= (* nthreads per-thread) (stratum-ref sparse cell)))
         (check (= #xff (stratum-ref sparse (+ 512 cell))))))
-    ;; Verify exact radix & count summary totals (sealing shared radix summary before iteration)!
+    ;; Verify exact radix & count summary totals (sealing shared summaries before reading/iteration)!
+    (seal-stratum cnt)
     (check (= (* nthreads 128) (count-summary-total cnt)))
+    (check (= (* nthreads 64) (count-summary-subtree-count cnt 0 (* nthreads 64))))
     (seal-stratum rad)
     (let ((rad-count 0) (cursor 0))
       (loop

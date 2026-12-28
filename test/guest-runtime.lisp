@@ -140,6 +140,119 @@
     (assert (handler-case
                 (progn (language:export-value client (adapter:evaluate client '(list 1 2))) nil)
               (error () t)))
+    ;; Regression 1 (P0-4): exact record-length for lengths 0..5 + strict OOB rejection!
+    (dotimes (len 6)
+      (assert (= len (adapter:evaluate client
+                       `(let ((r (guest:make-record 'rec-tag ,len 99)))
+                          (churn)
+                          (unless (eq (guest:record-tag r) 'rec-tag)
+                            (error "wrong record tag"))
+                          (dotimes (i ,len)
+                            (unless (= 99 (guest:record-ref r i))
+                              (error "wrong initial record slot"))
+                            (setf (guest:record-ref r i) (+ i 100)))
+                          (churn)
+                          (dotimes (i ,len)
+                            (unless (= (+ i 100) (guest:record-ref r i))
+                              (error "wrong updated record slot")))
+                          (guest:record-length r)))))
+      ;; Out-of-bounds reads and writes (including exact length for even sizes 0, 2, 4!) must error.
+      (dolist (bad-idx (list -1 len (1+ len)))
+        (assert (handler-case
+                    (progn (adapter:evaluate client
+                             `(let ((r (guest:make-record 'rec-tag ,len 0)))
+                                (guest:record-ref r ,bad-idx)))
+                           nil)
+                  (error () t)))
+        (assert (handler-case
+                    (progn (adapter:evaluate client
+                             `(let ((r (guest:make-record 'rec-tag ,len 0)))
+                                (setf (guest:record-ref r ,bad-idx) 1)))
+                           nil)
+                  (error () t)))))
+    ;; Regression 2 (P0-5): make-hash-table :test 'eq / 'eql / 'equal (and #'eq/#'eql/#'equal + default=eql)
+    (assert (adapter:evaluate client
+              '(let* ((h-def (make-hash-table))
+                      (h-eq  (make-hash-table :test 'eq))
+                      (h-eql (make-hash-table :test 'eql))
+                      (h-eql-fn (make-hash-table :test #'eql))
+                      (h-eq-fn  (make-hash-table :test #'eq))
+                      (h-equal  (make-hash-table :test 'equal))
+                      (h-equal-fn (make-hash-table :test #'equal))
+                      (c1 (cons 1 2))
+                      (c2 (cons 1 2))
+                      (s1 (make-string 3 :initial-element #\a))
+                      (s2 (make-string 3 :initial-element #\a))
+                      (b1 (+ (expt 2 70) 1))
+                      (b2 (+ (expt 2 70) 1)))
+                 (setf (gethash c1 h-def) 10
+                       (gethash b1 h-def) 11
+                       (gethash c1 h-eq) 20
+                       (gethash s1 h-eq) 21
+                       (gethash b1 h-eq) 22
+                       (gethash c1 h-eql) 30
+                       (gethash s1 h-eql) 31
+                       (gethash b1 h-eql) 32
+                       (gethash c1 h-equal) 40
+                       (gethash s1 h-equal) 41
+                       (gethash b1 h-equal) 42)
+                 (churn)
+                 (and (eq (hash-table-test h-def) 'eql)
+                      (eq (hash-table-test h-eq) 'eq)
+                      (eq (hash-table-test h-eql) 'eql)
+                      (eq (hash-table-test h-eq-fn) 'eq)
+                      (eq (hash-table-test h-eql-fn) 'eql)
+                      (eq (hash-table-test h-equal) 'equal)
+                      (eq (hash-table-test h-equal-fn) 'equal)
+                      ;; Default (EQL): distinct cons fails, equal bignum succeeds
+                      (eql (gethash c1 h-def) 10)
+                      (null (gethash c2 h-def))
+                      (eql (gethash b2 h-def) 11)
+                      ;; EQ: distinct cons, distinct string, distinct bignum all miss; identical keys hit
+                      (eql (gethash c1 h-eq) 20)
+                      (null (gethash c2 h-eq))
+                      (eql (gethash s1 h-eq) 21)
+                      (null (gethash s2 h-eq))
+                      (eql (gethash b1 h-eq) 22)
+                      (null (gethash b2 h-eq))
+                      ;; EQL: distinct cons & string miss; equal bignum hits
+                      (eql (gethash c1 h-eql) 30)
+                      (null (gethash c2 h-eql))
+                      (eql (gethash s1 h-eql) 31)
+                      (null (gethash s2 h-eql))
+                      (eql (gethash b2 h-eql) 32)
+                      ;; EQUAL: distinct equal cons, string, bignum all hit!
+                      (eql (gethash c2 h-equal) 40)
+                      (eql (gethash s2 h-equal) 41)
+                      (eql (gethash b2 h-equal) 42)))))
+    ;; Reject unsupported :test designators
+    (dolist (bad '((make-hash-table :test 'equalp) (make-hash-table :test nil) (make-hash-table :test 123)))
+      (assert (handler-case (progn (adapter:evaluate client bad) nil) (error () t))))
+    ;; Iterative guest-equal handles deep lists & deep left-nested trees without host stack overflow!
+    (assert (adapter:evaluate client
+              '(let ((l1 nil) (l2 nil) (t1 1) (t2 1))
+                 (dotimes (i 2500)
+                   (setq l1 (cons i l1) l2 (cons i l2)
+                         t1 (cons t1 nil) t2 (cons t2 nil)))
+                 (and (equal l1 l2) (equal t1 t2)
+                      (not (equal t1 (cons t2 1)))))))
+    ;; Regression 3 (P0-3): 2,000-entry record-key hash table surviving moving GCs without livelock!
+    (let ((big-client (guest:make-guest-runtime :nursery-bytes 32768 :mature-bytes (* 32 32768))))
+      (assert (adapter:evaluate big-client
+                '(let ((ht (make-hash-table :test 'eq :size 16))
+                       (keys (make-array 2000 :initial-element nil)))
+                   (dotimes (i 2000)
+                     (let ((rec (guest:make-record 'k 2 i)))
+                       (setf (aref keys i) rec
+                             (gethash rec ht) (+ i 10000))))
+                   ;; Heavy moving GC churn exceeding multiple 32 KiB nurseries
+                   (dotimes (i 6000) (cons i nil))
+                   (let ((ok (= 2000 (hash-table-count ht))))
+                     (dotimes (i 2000 ok)
+                       (unless (eql (gethash (aref keys i) ht) (+ i 10000))
+                         (setq ok nil)))))))
+      (adapter:release-results big-client)
+      (adapter:collect-runtime big-client))
     (adapter:release-results client)
     (adapter:collect-runtime client)
     (flet ((live-count ()

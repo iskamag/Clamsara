@@ -80,7 +80,8 @@ Keep other scheduler and heap operations out of the call.
 ## Tests
 
 Run `(asdf:test-system :clamsara/threst-hosted-allocation)`. Tests cover moving
-roots, aliasing, refill, OOM, and injected failures.
+roots, aliasing, refill, OOM, and injected failures, isolated cleanly via
+`threst:with-isolated-model-state` without mutating caller scheduler state.
 
 ## Workload
 

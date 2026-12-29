@@ -2,18 +2,23 @@
   (:use #:cl #:clamsara.strata-protocol #:clamsara.strata)
   (:import-from #:clamsara.memory-protocol
                 #:power-of-two-p #:cas-u64-vector #:memory-fence-primitive #:spin-loop-hint
-                #:spin-lock-u64 #:spin-unlock-u64
-                #:atomic-inc-u64 #:atomic-dec-u64 #:atomic-add-u64)
+                #:spin-lock-u64 #:spin-unlock-u64 #:with-spin-lock
+                #:atomic-inc-u64 #:atomic-dec-u64 #:atomic-add-u64
+                #:define-atomic-counters)
   (:export
    ;; Cold construction and explicit host protection.
    #:protection-domain #:make-local-domain #:admit-protection-domain #:domain-owner
    #:acquire-protection #:release-protection #:abandon-protection
-   #:domain-protection-held-p #:domain-access-permitted-p
+   #:domain-protection-held-p #:domain-access-permitted-p #:domain-idle-p
+   #:call-with-protection #:with-protection #:with-spin-lock #:define-atomic-counters
+   #:with-heap-reference #:do-set-bits #:reset-shared-stratum
    #:require-protection #:require-access
    #:power-of-two-p #:power-of-two-shift #:exact-shift-index #:shift-start-p
    #:collector #:precise-collector #:collector-model #:collector-domain #:collector-phase
    #:collector-contains-start-p #:collector-live-count #:collector-forwarding
-   #:collector-reserve #:collector-refill
+   #:collector-admits-size-p #:collector-reserve #:collector-reserve-shared
+   #:collector-format-reference #:collector-refill #:collector-publish-shared
+   #:collector-minor-count #:collector-major-count #:collector-make-mutator-context
    #:validate-binding #:run-collection #:collect #:collect-body #:collect-major #:collect-major-body
    #:check-admitted-allocator #:bind-collection-user #:bind-collection-users
    #:major-collection-supported-p #:begin-collection-mutation #:abort-collection
@@ -46,7 +51,7 @@
    #:predicate-scope #:make-predicate-scope
    ;; An allocator owns its inventory and free storage (Concept 3 Geometry).
    #:allocator #:allocator-model #:allocator-domain #:allocator-base
-   #:allocator-limit #:allocated-count #:adjust-allocated-count #:admit-allocator #:allocation-capacity
+   #:allocator-limit #:in-allocator-p #:allocated-count #:adjust-allocated-count #:admit-allocator #:allocation-capacity
    #:containing-object-start #:allocator-indexer
    #:request-language #:quantized-requests #:make-quantized-requests
    #:request-minimum #:request-maximum #:request-quantum

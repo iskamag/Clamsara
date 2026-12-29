@@ -47,12 +47,24 @@
          (metadata (snowgrave:unit-metadata unit))
          (key (getf (first (getf metadata :entries)) :code-key)))
     (assert (= expected (funcall closed)))
-    ;; Poison all original engine/model generic bindings before replaying.
-    (dolist (form forms)
-      (when (eq (first form) 'defgeneric)
-        (setf (fdefinition (second form)) (lambda (&rest args) (declare (ignore args))
-                                          (error "Original generic reached")))))
-    (assert (= expected (funcall closed)))
+    ;; Poison all original engine/model generic bindings before replaying,
+    ;; restoring every host definition via UNWIND-PROTECT so the image stays clean.
+    (let* ((generics (remove-duplicates
+                      (loop for form in forms
+                            when (eq (first form) 'defgeneric) collect (second form))
+                      :test #'equal))
+           (originals (mapcar (lambda (name) (cons name (fdefinition name))) generics)))
+      (unwind-protect
+           (progn
+             (dolist (name generics)
+               (let ((gf-name name))
+                 (setf (fdefinition gf-name)
+                       (lambda (&rest args)
+                         (declare (ignore args))
+                         (error "Original generic ~S reached" gf-name)))))
+             (assert (= expected (funcall closed))))
+        (dolist (pair originals)
+          (setf (fdefinition (car pair)) (cdr pair)))))
     (with-open-file (out "/tmp/clamsara-current-closed.lisp" :direction :output :if-exists :supersede)
       (snowgrave:write-unit-source unit out))
     (with-open-file (out "/tmp/clamsara-current-replay.lisp" :direction :output :if-exists :supersede)

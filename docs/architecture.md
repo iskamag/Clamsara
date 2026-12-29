@@ -264,3 +264,11 @@ Iso stationary public objects, and evacuation failure.
   (3) hardware coherency (`mem-fence` + `shootdown-tlb` before VA reuse).
 - **External Seams:** `clamsara/threst-hosted` remains an optional adapter;
   Clamsara core has zero dependency on Threst, Wonderworld, or Capabara.
+- **AMOP Collector-Mutator Protocol (`clamsara`):** Runtimes (such as
+  `clamsara/maclina` or native supervisors) interact with any collector through
+  one uniform, open CLOS protocol without collector-specific `ecase`/`typep`
+  branching: `domain-idle-p`, `call-with-protection` / `with-protection`,
+  `collector-admits-size-p`, `collector-reserve`, `collector-reserve-shared`,
+  `collector-format-reference`, `collector-refill`, `collector-publish-shared`,
+  `collector-minor-count`, `collector-major-count`, and
+  `collector-make-mutator-context`.

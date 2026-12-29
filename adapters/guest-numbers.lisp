@@ -22,24 +22,63 @@
 (defun guest-number-p (client value)
   (or (guest-real-p client value) (guest-complex-p client value)))
 
+(defun ieee-float-to-bits (f exp-bits frac-bits bias)
+  "Portable ANSI Common Lisp IEEE-754 encoder (handles normal, subnormal, and signed zero)."
+  (let ((sign-bit (if (minusp (float-sign f)) (ash 1 (+ exp-bits frac-bits)) 0)))
+    (when (zerop f) (return-from ieee-float-to-bits sign-bit))
+    (multiple-value-bind (sig exp sign) (integer-decode-float (abs f))
+      (declare (ignore sign))
+      (let* ((prec (1+ frac-bits))
+             (len (integer-length sig))
+             (norm-sig (ash sig (- prec len)))
+             (norm-exp (+ exp (- len 1) bias)))
+        (cond
+          ((plusp norm-exp)
+           (logior sign-bit
+                   (ash (logand norm-exp (1- (ash 1 exp-bits))) frac-bits)
+                   (logand norm-sig (1- (ash 1 frac-bits)))))
+          (t
+           ;; Subnormal
+           (let ((sub-sig (ash norm-sig (1- norm-exp))))
+             (logior sign-bit (logand sub-sig (1- (ash 1 frac-bits)))))))))))
+
+(defun ieee-bits-to-float (bits exp-bits frac-bits bias proto)
+  "Portable ANSI Common Lisp IEEE-754 decoder."
+  (let* ((sign (if (logbitp (+ exp-bits frac-bits) bits) -1 1))
+         (exp-field (ldb (byte exp-bits frac-bits) bits))
+         (frac-field (ldb (byte frac-bits 0) bits)))
+    (cond
+      ((and (zerop exp-field) (zerop frac-field))
+       (if (minusp sign) (- (float 0 proto)) (float 0 proto)))
+      ((zerop exp-field)
+       (* sign (scale-float (float frac-field proto) (- 1 bias frac-bits))))
+      (t
+       (let ((mantissa (logior (ash 1 frac-bits) frac-field)))
+         (* sign (scale-float (float mantissa proto) (- exp-field bias frac-bits))))))))
+
 (defun single-float-to-u32 (f)
   #+sbcl (ldb (byte 32 0) (sb-kernel:single-float-bits f))
-  #-sbcl (error "Portable IEEE single-float bits not implemented"))
+  #+ccl (ldb (byte 32 0) (ccl::single-float-bits f))
+  #-(or sbcl ccl) (ieee-float-to-bits (coerce f 'single-float) 8 23 127))
 (defun u32-to-single-float (bits)
   #+sbcl (let ((signed (if (logbitp 31 bits) (- bits #x100000000) bits)))
            (sb-kernel:make-single-float signed))
-  #-sbcl (error "Portable IEEE single-float bits not implemented"))
+  #+ccl (ccl::host-single-float-from-unsigned-byte-32 bits)
+  #-(or sbcl ccl) (ieee-bits-to-float bits 8 23 127 0.0f0))
 
 (defun double-float-to-u64 (f)
   #+sbcl (logior (ash (ldb (byte 32 0) (sb-kernel:double-float-high-bits f)) 32)
                  (ldb (byte 32 0) (sb-kernel:double-float-low-bits f)))
-  #-sbcl (error "Portable IEEE double-float bits not implemented"))
+  #+ccl (multiple-value-bind (hi lo) (ccl::double-float-bits f)
+          (logior (ash (ldb (byte 32 0) hi) 32) (ldb (byte 32 0) lo)))
+  #-(or sbcl ccl) (ieee-float-to-bits (coerce f 'double-float) 11 52 1023))
 (defun u64-to-double-float (bits)
   #+sbcl (let* ((hi32 (ldb (byte 32 32) bits))
                 (hi (if (logbitp 31 hi32) (- hi32 #x100000000) hi32))
                 (lo (ldb (byte 32 0) bits)))
            (sb-kernel:make-double-float hi lo))
-  #-sbcl (error "Portable IEEE double-float bits not implemented"))
+  #+ccl (ccl::double-float-from-bits (ldb (byte 32 32) bits) (ldb (byte 32 0) bits))
+  #-(or sbcl ccl) (ieee-bits-to-float bits 11 52 1023 0.0d0))
 
 (defun make-guest-bignum (client integer)
   (when (guest-fixnum-p integer)

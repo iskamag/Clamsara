@@ -224,7 +224,7 @@ and ZERO host allocation. Because no GC can occur, cannot livelock."
              (cap (vector-length client b))
              (next-bytes (round-object (+ 24 (* (* cap 2) 8)))))
         (when (and (>= (* (1+ cnt) 4) (* cap 3))
-                   (guest-collector-can-allocate-p (adapter:runtime-family client) client next-bytes))
+                   (collector-admits-size-p (adapter:runtime-family client) next-bytes))
           (setf h (guest-rehash client h :grow t))))
       (setf ent (language:cons-value client k v)
             node (language:cons-value client ent nil))

@@ -33,8 +33,8 @@
    #:claimore-collector #:make-claimore-collector #:claimore-space-of #:claimore-barrier-of
    #:claimore-conditionals #:claimore-query-mode #:claimore-forwarding
    #:claimore-register-nursery #:claimore-nurseries
-   #:claimore-reserve #:%claimore-reserve
-   #:claimore-collect-nursery #:%claimore-collect-nursery
+   #:claimore-reserve
+   #:claimore-collect-nursery
    #:claimore-collect-mature #:claimore-promote-block
    #:claimore-remap-mature-block #:claimore-sync-pte-dirty-blocks
    #:claimore-mgc-pauses #:claimore-ovc-pauses #:claimore-mature-pauses #:claimore-full-collections

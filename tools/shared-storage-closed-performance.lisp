@@ -20,14 +20,18 @@
                :external-domains '((clamsara.shared-entry::make-case (boolean))
                                    (clamsara.shared-entry::run-case (clamsara:mark-sweep clamsara:vector-roots boolean))
                                    (clamsara.shared-entry::verify-case (clamsara:mark-sweep clamsara:vector-roots)))))
-       (roles (append *roles* '((clamsara:mark-sweep clamsara::allocator clamsara::marks clamsara::pending)
-                               (clamsara:sticky-mark-sweep clamsara::cards)
-                               (clamsara:object-cards clamsara::active clamsara::incoming)))))
+       (roles (append *roles*
+                      '((clamsara:mark-sweep clamsara::allocator clamsara::marks clamsara::work)
+                        (clamsara:sticky-mark-sweep clamsara::cards clamsara::root-validator)
+                        (clamsara::sticky-root-validator clamsara::family)
+                        (clamsara:object-cards clamsara::pair)
+                        (clamsara.strata:double-buffered-stratum-pair
+                         (clamsara.strata::front clamsara.strata::back))))))
   (dolist (sticky '(nil t))
     (multiple-value-bind (family roots)
         (funcall (snowgrave:unit-function unit 'clamsara.shared-entry::make-case) sticky)
       (let ((run (snowgrave:bind-entry unit 'clamsara.shared-entry::run-case (list family roots sticky) :roles roles))
             (verify (snowgrave:bind-entry unit 'clamsara.shared-entry::verify-case (list family roots) :roles roles)))
         (format t "~&CASE ~A~%" (if sticky "sticky" "sweep"))
-        (call-with-poisoned-selectors unit
+        (snowgrave:call-with-poisoned-selectors unit
           (lambda () (bench run verify "configured" 1048576 4096 t nil)))))))

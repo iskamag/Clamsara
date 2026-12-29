@@ -1,11 +1,19 @@
 # Managed Maclina client
 
-`clamsara/maclina` runs Lisp programs with Clamsara-owned guest objects: conses,
-strings, symbols, packages, vectors, functions, captures, lexical cells, and
-literal modules. The objects live in an unsigned 64-bit word arena; GenImmix
-collects them under a serialized Threst stop.
+`clamsara/maclina` runs Common Lisp programs with Clamsara-owned guest objects:
+conses, strings, symbols (with traced property lists), packages, vectors,
+records (`defstruct`), `:test` (`eq`/`eql`/`equal`) hash tables, boxed numbers
+(bignums, IEEE-754 single/double floats, ratios, complex numbers), functions,
+closures, lexical cells, control handles, and literal modules.
 
-The language layer follows SICL's client-protocol approach.
+All objects live in an unsigned 64-bit word arena (`clamsara/guest-memory`)
+supporting colored edge metadata (bits 61..63), atomic CAS, and unified
+read/write barriers. Any of Clamsara's **7 collectors** can back a guest
+runtime through the open EQL-specialized `make-guest-collector-heap` and AMOP
+collector-mutator protocols (`:genimmix`, `:g1`, `:iso-g1`, `:iso-dlg-r`,
+`:claimore`, `:c4`, `:lxr`).
+
+The language layer (`clamsara/lisp-client`) follows SICL's client-protocol approach.
 
 ## Run
 
@@ -17,52 +25,70 @@ Threst with ASDF.
 ```lisp
 (asdf:load-system :clamsara/maclina)
 (defparameter *runtime*
-  (clamsara.maclina:make-runtime :nursery-bytes 32768 :mature-bytes 131072))
+  (clamsara.maclina:make-runtime :collector :genimmix
+                                 :nursery-bytes 32768 :mature-bytes 131072))
+;; Also supports :g1, :iso-g1, :iso-dlg-r, :claimore, :c4, :lxr:
+;; (clamsara.maclina:make-runtime :collector :c4 :region-size 16384 :region-count 32)
 (clamsara.maclina:load-program *runtime*
   (asdf:system-relative-pathname :clamsara "bench/gabriel/reference/div2.cl"))
 (clamsara.maclina:evaluate *runtime* '(testdiv2))
 (asdf:test-system :clamsara/maclina)
 (asdf:test-system :clamsara/maclina/gabriel)
 (asdf:test-system :clamsara/guest-memory)
-(asdf:test-system :maclina/execution-roots/test)
 ```
 
 When calling loaded definitions, read and evaluate forms in the same package.
-The default constructor uses GenImmix.
+The default constructor uses `:genimmix` under a serialized Threst stop. Multi-actor
+clusters are constructed via `make-iso-maclina-cluster` in either `:strong-dlg`
+(Iso+G1 eager publication) or `:dlg-r` (Iso+DLG-r lazy guarded publication) mode.
 
 ## Object model
 
-- Guest values are tagged 64-bit words. Fixnums, characters, NIL, and T are
-  immediate.
-- Host code sees a guest reference as an arena and an offset. It keeps the
-  object alive only while stored in a visited root.
+- Guest values are tagged 64-bit words. Fixnums (`signed-byte 61`), characters,
+  `NIL`, and `T` are immediate. Pointer words carry 3-bit edge color metadata in
+  bits 61..63 (used by C4 LVB and Iso+DLG-r guarded stand-ins).
+- Host code sees a guest reference as a preallocated `(memory, offset, color)`
+  handle. It keeps the object alive only while stored in a visited root.
+- Field reads execute through `mutator-load-reference` (activating C4 LVB and
+  Iso+DLG-r read barriers with zero overhead when unbound) and field stores
+  execute through `mutator-store-field` (passing the source object directly to
+  LXR's coalescing barrier).
 - Compiler, interpreter, and VM bookkeeping stay on the host.
-- APPLY borrows argument locations. List code that allocates runs in the guest
+- `APPLY` borrows argument locations. List code that allocates runs in the guest
   with repairable locals.
 
 `clamsara/lisp-client` runs independently of the collector and Maclina. Its
-portable list routines compile into the guest environment. The adapter uses
-public Maclina and Clostrum protocols.
+portable list routines (`lisp/cons.lisp`) compile into the guest environment.
+The adapter uses public Maclina, Clostrum, and Clamsara protocols.
 
 The adapter runs on host CLOS, outside the Mezzano supervisor.
 
 ## What works
 
-- Eight of the nineteen bundled Gabriel programs run.
-- Strings, one-dimensional vectors, symbols, packages, captured cells, and
-  shared or cyclic literals.
-- Keyword arguments, PROGV, cleanup, non-local exits, and expired control
-  targets.
-- Guest PRINT through a diagnostic printer from managed fields.
+- **14 of the 19 bundled Gabriel programs** run unmodified (`tak`, `takr`,
+  `takl`, `ctak`, `stak`, `div2`, `destru`, `deriv`, `dderiv`, `boyer`,
+  `browse`, `triang`, `frpoly`, `traverse`).
+- Full managed boxed numeric tower (bignums, portable IEEE-754 single/double
+  floats, ratios, complex numbers, bitwise ops, `sin`/`cos`/`pi`).
+- Strings, one-dimensional vectors (`:initial-element`, `:initial-contents`),
+  symbols with traced property lists (`symbol-plist`/`get`/`(setf get)`),
+  `gensym`/`gentemp`, packages, guest records & `defstruct`, `:test`
+  (`eq`/`eql`/`equal`) hash tables with zero-allocation in-place GC rehashing,
+  closures, captured lexical cells, and shared or cyclic literals.
+- `defmacro`, `defconstant`, backquote/quasiquote, keyword arguments, `PROGV`,
+  `UNWIND-PROTECT`, non-local exits, and expired control targets.
+- Multi-actor Iso+G1 and Iso+DLG-r clusters with independent actor-local GCs,
+  foreign-actor isolation checks, and global G1 pauses.
+- Guest `PRINT`/`PRINC` through a diagnostic printer from managed fields.
 
 ## Limits
 
-- Arithmetic uses immediate integers only.
-- Boxed numbers, structures, specialized or multidimensional arrays, general
-  sequence libraries, property lists, and guest macro definitions are
-  unimplemented; unsupported operations signal errors.
-- Strings have a managed representation; arrays are one-dimensional general
-  vectors.
+- Multidimensional/bit-specialized arrays, full `FORMAT`, file streams/I/O
+  (`fprint`, `fread`, `tprint`, `puzzle`), and `fft` (whose 1988 source lacks a
+  non-Excl/Lucid/KCL `:element-type` read-time branch on SBCL) are outside this
+  minimal guest subset; unsupported operations signal errors.
+- Arrays are one-dimensional general vectors (with CLHS-conformant element-type
+  upgrading to `T`); strings have a compact 32-bit-codepoint managed layout.
 
 ## Caller rules
 
@@ -95,11 +121,16 @@ protection and refuses execution.
 
 ## Verification
 
-The runner loads unchanged files from `bench/gabriel/reference` and calls the
-original TEST* entries: **TAK, TAKR, TAKL, CTAK, STAK, DIV2, DESTRU, DERIV**.
-Results must match native Lisp and an independent Maclina client backed by host
-conses. Cons construction and CAR/CDR event counts and digests must also match;
-that client is the differential oracle.
+The `:clamsara/maclina/gabriel` runner loads unchanged files from
+`bench/gabriel/reference` and calls the original `TEST*` entries across **14
+Gabriel benchmarks**: **TAK, TAKR, TAKL, CTAK, STAK, DIV2, DESTRU, DERIV**
+(differential-audited against native Lisp AND an independent host-backed Maclina
+oracle matching exact cons construction and CAR/CDR event digests) plus
+**DDERIV, BOYER, BROWSE, TRIANG, FRPOLY, TRAVERSE** (matched against native
+Lisp). `:clamsara/maclina` additionally runs Gabriel benchmarks, hash-table
+GC-rehash regressions, deep C4/LXR workloads, and Iso+G1 / Iso+DLG-r
+multi-actor clusters across **all 7 collectors** (`:genimmix`, `:g1`, `:iso-g1`,
+`:iso-dlg-r`, `:claimore`, `:c4`, `:lxr`).
 
 Tests cover repeated locations, cycles, foreign custody, interrupted walks,
 visitor-failure recovery, and more than 131,072 roots. `test/stream-roots.lisp`

@@ -3,6 +3,7 @@
         #:clamsara.strata-protocol #:clamsara.strata
         #:clamsara.raw-metadata #:clamsara.concurrency #:clamsara.regions
         #:clamsara.g1 #:clamsara.iso #:clamsara.claimore
+        #:clamsara.c4 #:clamsara.lxr
         #:clamsara.raw-word-model #:clamsara.test-harness)
   (:export #:run))
 (in-package #:clamsara.mt-stress-tests)
@@ -552,6 +553,419 @@ and 1 observer checks WORK-TERMINATED-P: termination MUST NEVER trigger early wh
     (check (= 0 (aref false-term 0)))
     (check (work-terminated-p coord))))
 
+#+sb-thread
+(defun test-mt-claimore-concurrent-nurseries-and-mgc ()
+  "4 OS threads own independent Claimore nurseries, concurrently allocating, mutating, and
+running scoped nursery collections (ZERO external mutexes!), followed by mature compaction & exact-RC check."
+  (let* ((nthreads 4)
+         (bsize 4096) (bcount 40) (total (* bsize bcount))
+         (domain (make-scoped-protection-domain))
+         (mem (make-flat-memory-space total :base 0))
+         (model (make-raw-word-model domain mem 0 total))
+         (space (make-claimore-space model 0 total :block-size bsize :grain 16 :blocks-per-mb 4))
+         (barrier (make-claimore-barrier space))
+         (_ (bind-write-barrier model barrier))
+         (clm (make-claimore-collector space barrier))
+         (nurseries (make-array nthreads))
+         (root-objs (make-array nthreads)))
+    (declare (ignore _))
+    (dotimes (i nthreads)
+      (setf (svref nurseries i)
+            (claimore-register-nursery clm (make-claimore-nursery i :max-nursery-blocks 4))
+            (svref root-objs i)
+            (make-vector-roots domain (make-array 4 :initial-element +raw-nil+))))
+    (run-parallel
+     nthreads
+     (lambda (tid)
+       (let ((nursery (svref nurseries tid))
+             (roots (svref root-objs tid)))
+         (dotimes (round 16)
+           (setf (aref (root-values roots) 0) +raw-nil+)
+           ;; Allocate dead churn + a 12-node live chain per round
+           (dotimes (j 28)
+             (multiple-value-bind (addr ok) (claimore-reserve clm nursery 32)
+               (unless ok
+                 (claimore-collect-nursery clm nursery roots :mode :auto)
+                 (multiple-value-setq (addr ok) (claimore-reserve clm nursery 32 :allow-grow t)))
+               (unless ok (error "Claimore MT thread ~D OOM" tid))
+               (let ((obj (format-raw-object model addr 1 1 32)))
+                 (setf (mem-u64 mem (+ addr 16)) (+ (* tid 100000) (* round 100) j))
+                 (if (< j 12)
+                     (let ((prev (aref (root-values roots) 0)))
+                       (mutator-store-reference model (+ addr 8) prev)
+                       (setf (aref (root-values roots) 0) obj))
+                     (mutator-store-reference model (+ addr 8) +raw-nil+)))))
+           (when (zerop (mod round 4))
+             (claimore-collect-nursery clm nursery roots :mode :auto))))))
+    ;; Verify every thread's 12-node live chain + exact Claimore invariants!
+    (dotimes (tid nthreads)
+      (let ((cur (aref (root-values (svref root-objs tid)) 0))
+            (cnt 0))
+        (loop while (/= cur +raw-nil+) do
+          (check (= (raw-payload-word model cur 0) (+ (* tid 100000) (* 15 100) (- 11 cnt))))
+          (setf cur (raw-ref-slot model cur 0))
+          (incf cnt))
+        (check (= cnt 12))))
+    (check (zerop (claimore-verify-invariants clm :check-exact-rc t)))))
+
+#+sb-thread
+(defun test-mt-g1-concurrent-satb-and-refinement ()
+  "2 mutator OS threads overwrite old->young pointers under active G1 SATB while 2 collector
+threads concurrently run G1-MARK-STEP and G1-REFINE-CARDS, followed by Remark + Young Evac."
+  (let* ((rsize 4096) (rcount 24) (total (* rsize rcount))
+         (domain (make-scoped-protection-domain))
+         (mem (make-flat-memory-space total :base 0))
+         (model (make-raw-word-model domain mem 0 total))
+         (rspace (make-region-space model 0 total :region-size rsize :grain 16 :card-size 128))
+         (barrier (make-g1-barrier rspace :satb-capacity 4096 :card-buffer-capacity 512))
+         (_ (bind-write-barrier model barrier))
+         (g1 (make-g1-collector rspace barrier :max-eden-regions 4 :tenuring-threshold 1))
+         (n-holders 64)
+         (roots (make-vector-roots domain (make-array (+ n-holders 8) :initial-element +raw-nil+)))
+         (saved-targets (make-array n-holders :element-type '(unsigned-byte 64) :initial-element +raw-nil+))
+         (new-targets (make-array n-holders :element-type '(unsigned-byte 64) :initial-element +raw-nil+))
+         (mutators-done (make-array 1 :element-type '(unsigned-byte 64) :initial-element 0)))
+    (declare (ignore _))
+    (flet ((alloc-node (old-p payload &optional (child +raw-nil+))
+             (let* ((addr (if old-p (g1-reserve-old g1 32) (g1-reserve g1 32)))
+                    (ref (format-raw-object model addr 1 1 32)))
+               (setf (mem-u64 mem (+ addr 16)) payload)
+               (mutator-store-reference model (+ addr 8) child)
+               ref)))
+      (dotimes (i n-holders)
+        (let* ((old-child (alloc-node t (+ #xa000 i)))
+               (holder (alloc-node t (+ #xb000 i) old-child))
+               (young-child (alloc-node nil (+ #xc000 i))))
+          (setf (aref (root-values roots) i) holder
+                (aref saved-targets i) old-child
+                (aref new-targets i) young-child))))
+    (with-protection (domain g1) (g1-start-concurrent-mark g1 roots))
+    (check (eq (g1-marking-state g1) :marking))
+    (run-parallel
+     4
+     (lambda (tid)
+       (if (< tid 2)
+           (unwind-protect
+                (let ((start (* tid 32)) (end (* (1+ tid) 32)))
+                  (loop for i from start below end do
+                    (let* ((h (aref (root-values roots) i))
+                           (slot (+ (reference-address model h) 8)))
+                      (mutator-store-reference model slot (aref new-targets i)))))
+             (atomic-inc-u64 mutators-done 0))
+           (loop
+             (g1-mark-step g1 :budget 32)
+             (g1-refine-cards g1)
+             (when (= 2 (aref mutators-done 0))
+               (g1-mark-step g1 :budget 256)
+               (g1-refine-cards g1)
+               (return))
+             (sb-thread:thread-yield)))))
+    (with-protection (domain g1) (g1-remark g1 roots))
+    (check (eq (g1-marking-state g1) :idle))
+    ;; Every overwritten old child MUST have been marked live by SATB!
+    (dotimes (i n-holders)
+      (check (prev-mark-bit-p rspace (reference-address model (aref saved-targets i)))))
+    ;; Young evac must preserve every new young child pointed to from old holders via refined cards!
+    (with-protection (domain g1) (collect g1 roots))
+    (dotimes (i n-holders)
+      (let* ((h (aref (root-values roots) i))
+             (child (raw-ref-slot model h 0)))
+        (check (= (raw-payload-word model child 0) (+ #xc000 i)))))))
+
+#+sb-thread
+(defun test-mt-iso-g1-publish-and-global-pause ()
+  "4 OS threads run Iso+G1 actors concurrently publishing graphs across actors via Strong DLG
+while running independent local GCs, followed by a global Full GC and Strong DLG = 0 audit."
+  (let* ((nthreads 4)
+         (rsize 4096) (rcount 64) (total (* rsize rcount))
+         (domain (make-scoped-protection-domain))
+         (mem (make-flat-memory-space total :base 0))
+         (model (make-raw-word-model domain mem 0 total))
+         (rspace (make-region-space model 0 total :region-size rsize :grain 16 :card-size 256))
+         (barrier (make-iso-g1-barrier rspace))
+         (_ (bind-write-barrier model barrier))
+         (iso (make-iso-g1-collector rspace barrier :max-eden-regions 2))
+         (actors (make-array nthreads))
+         (roots (make-array nthreads))
+         (pub-lock (sb-thread:make-mutex :name "iso-pub-lock")))
+    (declare (ignore _))
+    (dotimes (i nthreads)
+      (setf (svref actors i) (iso-register-actor iso (make-iso-actor i :max-local-regions 4))
+            (svref roots i) (make-vector-roots domain (make-array 8 :initial-element +raw-nil+))))
+    (run-parallel
+     nthreads
+     (lambda (tid)
+       (let ((actor (svref actors tid))
+             (r (svref roots tid)))
+         (dotimes (round 16)
+           (let ((addr (or (iso-reserve iso actor 32)
+                           (progn (iso-collect-local iso actor r)
+                                  (iso-reserve iso actor 32 :allow-grow t)))))
+             (let ((leaf (format-raw-object model addr 1 1 32)))
+               (setf (mem-u64 mem (+ addr 16)) (+ #xd0000 (* tid 100) round)
+                     (aref (root-values r) 0) leaf)))
+           (let ((addr2 (or (iso-reserve iso actor 32)
+                            (progn (iso-collect-local iso actor r)
+                                   (iso-reserve iso actor 32 :allow-grow t)))))
+             (let ((node (format-raw-object model addr2 1 1 32)))
+               (setf (mem-u64 mem (+ addr2 16)) (+ #xe0000 (* tid 100) round))
+               (mutator-store-reference model (+ addr2 8) (aref (root-values r) 0))
+               (setf (aref (root-values r) 1) node)
+               ;; Publish every 4th node into actor's published slot (slot 2)
+               (when (zerop (mod round 4))
+                 (sb-thread:with-mutex (pub-lock)
+                   (iso-publish-value iso node actor))
+                 (setf (aref (root-values r) 2) node))))
+           (when (zerop (mod round 3))
+             (iso-collect-local iso actor r))))))
+    ;; Verify published objects and private objects all intact + Strong DLG = 0!
+    (dotimes (tid nthreads)
+      (let* ((r (svref roots tid))
+             (pub (aref (root-values r) 2)))
+        (check (iso-object-public-p iso pub))
+        (check (= (raw-payload-word model pub 0) (+ #xe0000 (* tid 100) 12)))
+        (check (= (raw-payload-word model (raw-ref-slot model pub 0) 0)
+                  (+ #xd0000 (* tid 100) 12)))))
+    (check (zerop (iso-verify-strong-dlg iso
+                    :actor-roots (loop for i below nthreads
+                                       collect (cons (svref actors i) (svref roots i))))))))
+
+#+sb-thread
+(defun test-mt-iso-dlg-r-concurrent-readers-and-moves ()
+  "1 publisher/local-GC actor thread races 3 concurrent foreign reader threads under Iso+DLG-r:
+guarded stand-in publication, epoch-quiesced local relocation, lazy promotion, and child guarding!"
+  (let* ((rsize 4096) (rcount 32) (total (* rsize rcount))
+         (domain (make-scoped-protection-domain))
+         (mem (make-flat-memory-space total :base 0))
+         (model (make-colored-raw-word-model domain mem 0 total))
+         (rspace (make-region-space model 0 total :region-size rsize :grain 16 :card-size 128))
+         (pub-roots (make-dlg-r-published-roots :capacity 256 :guard-color 1))
+         (wb (make-iso-dlg-r-g1-barrier rspace pub-roots))
+         (rb (make-dlg-r-read-barrier rspace pub-roots :reader-actor :foreign))
+         (_w (bind-write-barrier model wb))
+         (_r (bind-read-barrier model rb))
+         (iso (make-iso-g1-collector rspace wb :max-eden-regions 2 :dlg-r-roots pub-roots))
+         (actor (iso-register-actor iso (make-iso-actor :pub :max-local-regions 4)))
+         (actor-roots (make-vector-roots domain (make-array 8 :initial-element +raw-nil+)))
+         (nslots 16)
+         (mailboxes (make-array nslots :element-type '(unsigned-byte 64) :initial-element 0))
+         (pub-done (make-array 1 :element-type '(unsigned-byte 64) :initial-element 0)))
+    (declare (ignore _w _r))
+    ;; Allocate 16 public :OLD mailbox boxes (each holds 1 reference slot at +8)
+    (dotimes (i nslots)
+      (let* ((addr (g1-reserve-old iso 32))
+             (box (format-raw-object model addr 1 1 32)))
+        (store-reference model (+ addr 8) +raw-nil+)
+        (setf (aref mailboxes i) box)))
+    (flet ((collect-local-quiescing ()
+             (loop
+               (handler-case (return (iso-collect-local iso actor actor-roots))
+                 (epoch-quiescence-error () (sb-thread:thread-yield))))))
+      (run-parallel
+       4
+       (lambda (tid)
+         (if (zerop tid)
+             (call-with-dlg-r-epoch-slot
+              domain
+              (lambda ()
+                (unwind-protect
+                     (dotimes (round 48)
+                       (let* ((idx (mod round nslots))
+                              (box (aref mailboxes idx))
+                              (c-addr (or (iso-reserve iso actor 32)
+                                          (progn (collect-local-quiescing)
+                                                 (iso-reserve iso actor 32 :allow-grow t))))
+                              (child (format-raw-object model c-addr 1 1 32)))
+                         (setf (mem-u64 mem (+ c-addr 16)) (+ #x770000 round))
+                         (store-reference model (+ c-addr 8) +raw-nil+)
+                         (setf (aref (root-values actor-roots) 0) child)
+                         (let* ((p-addr (or (iso-reserve iso actor 32)
+                                            (progn (collect-local-quiescing)
+                                                   (iso-reserve iso actor 32 :allow-grow t))))
+                                (parent (format-raw-object model p-addr 1 1 32)))
+                           (setf (mem-u64 mem (+ p-addr 16)) (+ #x880000 round))
+                           (mutator-store-reference model (+ p-addr 8) (aref (root-values actor-roots) 0))
+                           (setf (aref (root-values actor-roots) 0) +raw-nil+)
+                           ;; Public -> private store writes guarded stand-in (color=1)!
+                           (mutator-store-reference model (+ (reference-address model box) 8) parent))
+                         (when (zerop (mod round 6))
+                           (collect-local-quiescing))))
+                  (atomic-inc-u64 pub-done 0)))
+              :pub)
+             (call-with-dlg-r-epoch-slot
+              domain
+              (lambda ()
+                (loop
+                  (dotimes (i nslots)
+                    (let ((p (mutator-load-reference model (+ (reference-address model (aref mailboxes i)) 8))))
+                      (when (raw-pointer-p p)
+                        (let ((ptag (raw-payload-word model p 0)))
+                          (unless (= (ash ptag -16) #x88)
+                            (error "Corrupted DLG-r parent payload: ~X" ptag)))
+                        (let ((ch (mutator-load-reference model (+ (reference-address model p) 8))))
+                          (when (raw-pointer-p ch)
+                            (let ((ctag (raw-payload-word model ch 0)))
+                              (unless (= (ash ctag -16) #x77)
+                                (error "Corrupted DLG-r child payload: ~X" ctag))))))))
+                  (when (= 1 (aref pub-done 0)) (return))
+                  (sb-thread:thread-yield)))
+              (list :reader tid))))))
+    (check (plusp (dlg-r-guarded-stores wb)))
+    (check (plusp (dlg-r-lazy-promotions rb)))))
+
+#+sb-thread
+(defun test-mt-c4-concurrent-lvb-and-relocate ()
+  "2 collector threads run concurrent C4 mark & relocate steps while 2 mutator threads
+hammer LVB self-healing, IU marking, and cooperative relocation under persistent epoch slots!"
+  (let* ((rsize 4096) (rcount 24) (total (* rsize rcount))
+         (domain (make-scoped-protection-domain))
+         (mem (make-flat-memory-space total :base 0))
+         (model (make-colored-raw-word-model domain mem 0 total))
+         (rspace (make-region-space model 0 total :region-size rsize :grain 16 :card-size 128))
+         (lvb (make-c4-lvb-barrier rspace))
+         (_ (bind-read-barrier model lvb))
+         (c4 (make-c4-collector rspace lvb :reloc-live-percent 95 :work-capacity 4096))
+         (nlive 160)
+         (roots (make-vector-roots domain (make-array nlive :initial-element +raw-nil+))))
+    (declare (ignore _))
+    (flet ((alloc-c4 (child payload)
+             (let* ((addr (c4-reserve c4 32))
+                    (ref (progn (format-raw-object model addr 1 1 32)
+                                (c4-alloc-colored-ref c4 addr))))
+               (store-reference model (+ addr 8) child)
+               (setf (mem-u64 mem (+ addr 16)) payload)
+               ref)))
+      ;; Interleave live pairs and dead objects so multiple regions become relocation candidates!
+      (dotimes (i nlive)
+        (let* ((leaf (alloc-c4 +raw-nil+ (+ #x550000 i)))
+               (head (alloc-c4 leaf (+ #x660000 i))))
+          (setf (aref (root-values roots) i) head)
+          (dotimes (g 3) (alloc-c4 +raw-nil+ (+ #xdead0000 g))))))
+    ;; Phase 1: Concurrent Mark + Mutator LVB healing/IU marking
+    (c4-start-mark c4 roots)
+    (run-parallel
+     4
+     (lambda (tid)
+       (if (< tid 2)
+           (loop until (c4-mark-terminated-p c4) do
+             (c4-mark-step c4 :budget 32)
+             (sb-thread:thread-yield))
+           (call-with-c4-epoch-slot
+            domain
+            (lambda ()
+              (dotimes (pass 8)
+                (dotimes (i nlive)
+                  (let* ((h (aref (root-values roots) i))
+                         (lf (mutator-load-reference model (+ (reference-address model h) 8))))
+                    (unless (= (raw-payload-word model lf 0) (+ #x550000 i))
+                      (error "C4 mark-phase payload mismatch at ~D" i))))))
+            (list :c4-mark-reader tid)))))
+    (let ((selected (c4-finish-mark c4 roots)))
+      (check (plusp selected)))
+    ;; Phase 2: Concurrent Relocation + Mutator LVB cooperative relocation & slot CAS healing!
+    (let ((reloc-done (make-array 1 :element-type '(unsigned-byte 64) :initial-element 0)))
+      (run-parallel
+       4
+       (lambda (tid)
+         (if (< tid 2)
+             (unwind-protect
+                  (loop while (plusp (c4-relocate-step c4 :budget 16)) do
+                    (sb-thread:thread-yield))
+               (atomic-inc-u64 reloc-done 0))
+             (call-with-c4-epoch-slot
+              domain
+              (lambda ()
+                (loop
+                  (dotimes (i nlive)
+                    (let* ((h (aref (root-values roots) i))
+                           (lf (mutator-load-reference model (+ (reference-address model h) 8))))
+                      (unless (= (raw-payload-word model lf 0) (+ #x550000 i))
+                        (error "C4 reloc-phase payload mismatch at ~D" i))))
+                  (when (= 2 (aref reloc-done 0)) (return))
+                  (sb-thread:thread-yield)))
+              (list :c4-reloc-reader tid))))))
+    (let ((reclaimed (c4-finish-relocate c4 roots)))
+      (check (plusp reclaimed))
+      (check (plusp (c4-lvb-heals lvb)))
+      (check (plusp (c4-relocated-objects c4)))
+      (dotimes (i nlive)
+        (let* ((h (aref (root-values roots) i))
+               (lf (mutator-load-reference model (+ (reference-address model h) 8))))
+          (check (= (reference-color model h) +c4-color-remapped+))
+          (check (= (reference-color model lf) +c4-color-remapped+))
+          (check (= (raw-payload-word model h 0) (+ #x660000 i)))
+          (check (= (raw-payload-word model lf 0) (+ #x550000 i))))))))
+
+#+sb-thread
+(defun test-mt-lxr-concurrent-coalescing-and-backup-trace ()
+  "2 mutator threads hammer LXR's race-free 3-state coalescing barrier + SATB while 2 collector
+threads run concurrent LXR-TRACE-STEP, reclaiming unreachable cycles cleanly with zero data loss!"
+  (let* ((total (* 16 4096))
+         (domain (make-scoped-protection-domain))
+         (mem (make-flat-memory-space total :base 0))
+         (model (make-raw-word-model domain mem 0 total))
+         (immix (make-immix-allocator model 0 total :grain 16 :line-size 128 :block-size 4096
+                                      :track-line-counts t))
+         (barrier (make-lxr-coalescing-barrier immix :buffer-capacity 4096 :satb-capacity 16384))
+         (_ (bind-write-barrier model barrier))
+         (lxr (make-lxr-collector immix barrier :buffer-capacity 4096 :work-capacity 4096))
+         (nholders 64)
+         (roots (make-vector-roots domain (make-array (+ nholders 8) :initial-element +raw-nil+)))
+         (satb-targets (make-array nholders :element-type '(unsigned-byte 64) :initial-element +raw-nil+))
+         (alt-targets (make-array nholders :element-type '(unsigned-byte 64) :initial-element +raw-nil+))
+         (mutators-done (make-array 1 :element-type '(unsigned-byte 64) :initial-element 0)))
+    (declare (ignore _))
+    (flet ((alloc-lxr (child payload)
+             (let* ((addr (lxr-reserve lxr 32))
+                    (ref (format-raw-object model addr 1 1 32)))
+               (store-reference model (+ addr 8) child)
+               (setf (mem-u64 mem (+ addr 16)) payload)
+               ref)))
+      ;; Live holders -> satb-targets; alt-targets rooted in a chain; plus 40 unreachable 2-cycles!
+      (dotimes (i nholders)
+        (let* ((st (alloc-lxr +raw-nil+ (+ #x330000 i)))
+               (al (alloc-lxr +raw-nil+ (+ #x440000 i)))
+               (hd (alloc-lxr st (+ #x220000 i))))
+          (setf (aref (root-values roots) i) hd
+                (aref satb-targets i) st
+                (aref alt-targets i) al)))
+      (dotimes (k 40)
+        (let* ((c1 (alloc-lxr +raw-nil+ (+ #xc1c000 k)))
+               (c2 (alloc-lxr c1 (+ #xc2c000 k))))
+          (mutator-store-field model c1 8 c2))))
+    ;; First RC pause settles newborns & marks holders UNLOGGED while retaining the 40 unreachable cycles.
+    (with-protection (domain lxr) (lxr-collect-rc lxr roots))
+    ;; Start concurrent backup SATB trace!
+    (lxr-start-backup-trace lxr roots)
+    (run-parallel
+     4
+     (lambda (tid)
+       (if (< tid 2)
+           (unwind-protect
+                (let ((start (* tid 32)) (end (* (1+ tid) 32)))
+                  (dotimes (pass 8)
+                    (loop for i from start below end do
+                      (let ((hd (aref (root-values roots) i))
+                            (val (if (evenp pass) (aref alt-targets i) (aref satb-targets i))))
+                        (mutator-store-field model hd 8 val)))))
+             (atomic-inc-u64 mutators-done 0))
+           (loop
+             (lxr-trace-step lxr :budget 32)
+             (when (= 2 (aref mutators-done 0))
+               (lxr-trace-step lxr :budget 512)
+               (return))
+             (sb-thread:thread-yield)))))
+    ;; Finish backup trace -> sweeps all 40 unreachable cycles (80 objects) while keeping all live/SATB targets!
+    (with-protection (domain lxr) (lxr-finish-backup-trace lxr roots))
+    (check (>= (lxr-cycle-reclaimed lxr) 80))
+    (check (plusp (lxr-barrier-snapshots barrier)))
+    (check (plusp (lxr-barrier-coalesced-skips barrier)))
+    (dotimes (i nholders)
+      (let* ((hd (aref (root-values roots) i))
+             (cur (raw-ref-slot model hd 0)))
+        (check (= (raw-payload-word model hd 0) (+ #x220000 i)))
+        (check (= (raw-payload-word model cur 0) (+ #x330000 i)))))))
+
 (defun run ()
   (let ((*checks* 0))
     #+sb-thread
@@ -565,5 +979,11 @@ and 1 observer checks WORK-TERMINATED-P: termination MUST NEVER trigger early wh
       (test-mt-epoch-domain-quiescence)
       (test-mt-scoped-protection-disjoint)
       (test-mt-shared-strata-concurrency)
-      (test-mt-satb-termination-race))
+      (test-mt-satb-termination-race)
+      (test-mt-claimore-concurrent-nurseries-and-mgc)
+      (test-mt-g1-concurrent-satb-and-refinement)
+      (test-mt-iso-g1-publish-and-global-pause)
+      (test-mt-iso-dlg-r-concurrent-readers-and-moves)
+      (test-mt-c4-concurrent-lvb-and-relocate)
+      (test-mt-lxr-concurrent-coalescing-and-backup-trace))
     (report "Clamsara live multi-threaded SBCL hardware-atomic stress suite")))

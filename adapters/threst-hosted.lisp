@@ -142,6 +142,23 @@ This is not a spin/wait implementation for asynchronous native execution."))
            :released)
       (unless complete (quarantine domain)))))
 
+(defmethod domain-idle-p ((domain hosted-domain))
+  (and (eq (hosted-state domain) :idle)
+       (null (domain-owner domain))))
+
+(defmethod collector-refill ((collector collector) bytes (roots hosted-domain)
+                             &key owner shared context-roots)
+  (declare (ignore context-roots))
+  (flet ((try-reserve ()
+           (if shared
+               (collector-reserve-shared collector bytes owner)
+               (collector-reserve collector bytes owner))))
+    (dolist (major '(nil t) (values nil nil))
+      (when (or (not major) (major-collection-supported-p collector))
+        (collect-hosted collector :major major)
+        (multiple-value-bind (addr ok) (try-reserve)
+          (when ok (return (values addr t))))))))
+
 (defun collect-hosted (collector &key major)
   "Run one complete family operation beneath an actual Threst model stop.
 The exclusive event-driving caller must not interleave scheduler/heap entries,

@@ -215,8 +215,8 @@
              (uiop:symbol-call '#:clamsara.lxr-tests '#:run)))
 
 (asdf:defsystem #:clamsara/mt-stress
-  :description "Live multi-threaded SBCL OS-thread stress suite for hardware atomics, forwarding, work packets, and Iso+G1"
-  :depends-on (#:clamsara/iso #:clamsara/claimore #:clamsara/raw-word-model #:clamsara/memory-sim #:clamsara/raw-metadata #:clamsara/test-harness)
+  :description "Live multi-threaded SBCL OS-thread stress suite for hardware atomics, forwarding, work packets, and all concurrent collectors"
+  :depends-on (#:clamsara/iso #:clamsara/claimore #:clamsara/c4 #:clamsara/lxr #:clamsara/raw-word-model #:clamsara/memory-sim #:clamsara/raw-metadata #:clamsara/test-harness)
   :serial t
   :components ((:file "test/mt-stress"))
   :perform (asdf:test-op (op system)
@@ -272,8 +272,8 @@
   :components ((:file "adapters/maclina")))
 
 (asdf:defsystem #:clamsara/maclina
-  :description "Maclina execution with Clamsara-owned guest objects (GenImmix, G1, Iso+G1, and Claimore v2)"
-  :depends-on (#:clamsara/maclina/base #:clamsara/guest-memory #:clamsara/regions #:clamsara/g1 #:clamsara/iso #:clamsara/claimore)
+  :description "Maclina execution with Clamsara-owned guest objects across all 7 collectors (GenImmix, G1, Iso+G1, Iso+DLG-r, Claimore v2, C4, LXR)"
+  :depends-on (#:clamsara/maclina/base #:clamsara/guest-memory #:clamsara/regions #:clamsara/g1 #:clamsara/iso #:clamsara/claimore #:clamsara/c4 #:clamsara/lxr)
   :serial t
   :components ((:file "adapters/guest-objects")
                (:file "adapters/guest-numbers")

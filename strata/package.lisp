@@ -28,6 +28,7 @@
    #:host-bit-stratum-test-and-set! #:host-bit-stratum-atomic-set-bit!
    #:host-bit-stratum-next-one #:host-bit-stratum-next-zero #:host-bit-stratum-prev-one
    #:host-bit-stratum-fill-ones #:host-bit-stratum-count-ones #:host-bit-stratum-copy!
+   #:do-set-bits #:reset-shared-stratum
    #:bitmatrix-stratum #:shared-bitmatrix-stratum #:make-bitmatrix-stratum
    #:bitmatrix-atomic-set-edge
    #:bitmatrix-diagonal-bit #:bitmatrix-set-diagonal-bit #:bitmatrix-clear-edges-preserving-diagonal

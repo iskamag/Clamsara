@@ -13,8 +13,8 @@
    #:g1-concurrent-mark-worker-step
    #:g1-young-pauses #:g1-mixed-pauses #:g1-full-collections #:g1-mark-cycles
    #:g1-humongous-reclaimed #:g1-evac-failures
-   #:g1-reserve #:%g1-reserve #:g1-reserve-old #:%g1-reserve-old
-   #:%g1-evacuate-pause #:g1-start-concurrent-mark #:g1-mark-step #:g1-remark
+   #:g1-reserve #:g1-reserve-old
+   #:%g1-evacuate-pause #:g1-start-concurrent-mark #:g1-mark-step #:g1-remark #:g1-pace-marking
    #:g1-rebuild-rsets #:g1-record-cross-region-edge #:g1-concurrent-mark-address
    #:g1-rebuild-region-rsets #:g1-full-gc-region-survived
    #:g1-on-evac-repair-participants #:g1-full-gc-after-sweep))

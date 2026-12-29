@@ -48,6 +48,45 @@ must not be used again. Native hosts own their noninterruptible release."))
 (defmethod domain-access-permitted-p ((domain protection-domain) owner)
   (eq (domain-owner domain) owner))
 
+(defgeneric domain-idle-p (domain)
+  (:documentation "True iff DOMAIN currently has no active protection stop."))
+(defmethod domain-idle-p ((domain protection-domain))
+  (null (domain-owner domain)))
+
+(defmacro with-protection ((domain owner) &body body)
+  "Acquire protection on DOMAIN for OWNER, execute BODY, and release unless
+OWNER is a collector that transitioned to :FAILED."
+  (let ((dvar (gensym "DOMAIN"))
+        (ovar (gensym "OWNER")))
+    `(let ((,dvar ,domain)
+           (,ovar ,owner))
+       (acquire-protection ,dvar ,ovar)
+       (unwind-protect (progn ,@body)
+         (unless (and (typep ,ovar 'collector)
+                      (eq (collector-phase ,ovar) :failed))
+           (release-protection ,dvar ,ovar))))))
+
+(defgeneric call-with-protection (domain owner thunk)
+  (:documentation "Execute THUNK with protection held on DOMAIN by OWNER."))
+(defmethod call-with-protection ((domain protection-domain) owner thunk)
+  (with-protection (domain owner)
+    (funcall thunk)))
+
+(defmacro with-heap-reference ((addr-var model value &optional allocator) &body body)
+  "Bind ADDR-VAR to the canonical (UNSIGNED-BYTE 64) address of VALUE in MODEL
+and execute BODY iff VALUE is a pointer (and within ALLOCATOR when supplied)."
+  (let ((pvar (gensym "PTR"))
+        (avar (when allocator (gensym "ALLOC"))))
+    `(multiple-value-bind (,addr-var ,pvar) (reference-address ,model ,value)
+       (when ,pvar
+         (let ((,addr-var (the (unsigned-byte 64) ,addr-var))
+               ,@(when allocator `((,avar ,allocator))))
+           (declare (type (unsigned-byte 64) ,addr-var))
+           ,@(if allocator
+                 `((when (in-allocator-p ,avar ,addr-var)
+                     ,@body))
+                 body))))))
+
 (defun require-protection (domain owner)
   (unless (and owner (domain-protection-held-p domain owner))
     (error "The caller does not hold this protection domain")))
@@ -360,6 +399,7 @@ providers may repeat a location, including after its value has been repaired."))
                (declare (type (unsigned-byte 64) new))
                (when (= (cas-u64-vector cw 0 old new) old)
                  (return (the fixnum new)))))))))))
+(declaim (inline in-allocator-p))
 (defun in-allocator-p (allocator address)
   (declare (type (unsigned-byte 64) address))
   (and (<= (allocator-base allocator) address) (< address (allocator-limit allocator))))
@@ -539,35 +579,73 @@ Returns (VALUES winner-destination won-p)."))
   (:documentation "Return the FORWARDING-STORAGE used by moving COLLECTOR, or NIL for non-moving collectors."))
 (defmethod collector-forwarding ((collector collector)) nil)
 
+(defgeneric collector-admits-size-p (collector bytes)
+  (:documentation "True iff COLLECTOR can admit a single allocation of BYTES."))
+(defmethod collector-admits-size-p ((collector collector) bytes)
+  (declare (ignore bytes))
+  nil)
+
 (defgeneric collector-reserve (collector bytes &optional owner)
   (:documentation "Reserve BYTES from COLLECTOR's mutator allocation route. Returns (VALUES address present-p)."))
 (defmethod collector-reserve ((collector collector) bytes &optional owner)
   (declare (ignore bytes owner))
   (error "Collector does not implement COLLECTOR-RESERVE"))
 
-(defgeneric collector-refill (collector bytes roots &key owner)
-  (:documentation "Run collector-specific refill/collection (minor then major if supported) and retry
-COLLECTOR-RESERVE for BYTES. Returns (VALUES address present-p)."))
-(defmethod collector-refill ((collector collector) bytes roots &key owner)
-  (multiple-value-bind (addr ok) (collector-reserve collector bytes owner)
-    (when ok (return-from collector-refill (values addr t))))
-  (when roots
-    (let ((domain (collector-domain collector)))
-      (acquire-protection domain collector)
-      (unwind-protect (collect collector roots)
-        (unless (eq (collector-phase collector) :failed)
-          (release-protection domain collector))))
-    (multiple-value-bind (addr ok) (collector-reserve collector bytes owner)
+(defgeneric collector-reserve-shared (collector bytes &optional owner)
+  (:documentation "Reserve BYTES from COLLECTOR's shared/long-lived allocation route.
+Defaults to COLLECTOR-RESERVE for collectors without a separate actor-local or nursery route."))
+(defmethod collector-reserve-shared ((collector collector) bytes &optional owner)
+  (collector-reserve collector bytes owner))
+
+(defgeneric collector-format-reference (collector address)
+  (:documentation "Construct a valid mutator-ready reference for a newly allocated object at ADDRESS.
+Defaults to (REFERENCE-AT MODEL ADDRESS); colored collectors (e.g. C4) attach their good color."))
+(defmethod collector-format-reference ((collector precise-collector) address)
+  (reference-at (collector-model collector) address))
+
+(defgeneric collector-publish-shared (collector value &optional owner)
+  (:documentation "Ensure VALUE is visible across shared/foreign contexts. Default is a no-op returning VALUE."))
+(defmethod collector-publish-shared ((collector collector) value &optional owner)
+  (declare (ignore owner))
+  value)
+
+(defgeneric collector-minor-count (collector)
+  (:documentation "Total minor/local/RC/nursery collection pauses completed by COLLECTOR."))
+(defmethod collector-minor-count ((collector collector)) 0)
+
+(defgeneric collector-major-count (collector)
+  (:documentation "Total major/full/backup-trace collections completed by COLLECTOR."))
+(defmethod collector-major-count ((collector collector)) 0)
+
+(defgeneric collector-make-mutator-context (collector id)
+  (:documentation "Register and return a per-mutator context (e.g. Iso actor or Claimore nursery), or NIL."))
+(defmethod collector-make-mutator-context ((collector collector) id)
+  (declare (ignore id))
+  nil)
+
+(defgeneric collector-refill (collector bytes roots &key owner shared context-roots)
+  (:documentation "Run collector-specific refill/collection (local/minor then major if supported) and retry
+reservation for BYTES. Returns (VALUES address present-p)."))
+(defmethod collector-refill ((collector collector) bytes roots &key owner shared context-roots)
+  (declare (ignore context-roots))
+  (flet ((try-reserve ()
+           (if shared
+               (collector-reserve-shared collector bytes owner)
+               (collector-reserve collector bytes owner))))
+    (multiple-value-bind (addr ok) (try-reserve)
       (when ok (return-from collector-refill (values addr t))))
-    (when (major-collection-supported-p collector)
+    (when roots
       (let ((domain (collector-domain collector)))
-        (acquire-protection domain collector)
-        (unwind-protect (collect-major collector roots)
-          (unless (eq (collector-phase collector) :failed)
-            (release-protection domain collector))))
-      (multiple-value-bind (addr ok) (collector-reserve collector bytes owner)
-        (when ok (return-from collector-refill (values addr t))))))
-  (values nil nil))
+        (with-protection (domain collector)
+          (collect collector roots))
+        (multiple-value-bind (addr ok) (try-reserve)
+          (when ok (return-from collector-refill (values addr t))))
+        (when (major-collection-supported-p collector)
+          (with-protection (domain collector)
+            (collect-major collector roots))
+          (multiple-value-bind (addr ok) (try-reserve)
+            (when ok (return-from collector-refill (values addr t)))))))
+    (values nil nil)))
 
 (defgeneric collector-contains-start-p (collector address)
   (:documentation "Exact O(1) membership test: true iff ADDRESS is a current live

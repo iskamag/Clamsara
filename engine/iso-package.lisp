@@ -10,9 +10,9 @@
    #:iso-g1-barrier #:make-iso-g1-barrier
    #:iso-dlg-r-g1-barrier #:make-iso-dlg-r-g1-barrier
    #:iso-g1-collector #:make-iso-g1-collector #:iso-dlg-r-roots
-   #:iso-register-actor #:iso-actors #:iso-reserve #:%iso-reserve
+   #:iso-register-actor #:iso-actors #:iso-reserve
    #:iso-object-public-p #:iso-publish-value
-   #:iso-collect-local #:%iso-collect-local #:iso-verify-strong-dlg
+   #:iso-collect-local #:iso-verify-strong-dlg
    ;; DLG-r Lazy Guarded Publication
    #:*dlg-r-epoch-slot* #:call-with-dlg-r-epoch-slot
    #:dlg-r-published-roots #:make-dlg-r-published-roots

@@ -15,8 +15,17 @@
     (error "Maclina needs tools/patches/maclina-execution-roots.patch")))
 
 (defgeneric copy-count (memory))
-(defgeneric minor-count (family))
-(defgeneric major-count (family))
+(defgeneric minor-count (family)
+  (:method ((family collector)) (collector-minor-count family)))
+(defgeneric major-count (family)
+  (:method ((family collector)) (collector-major-count family)))
+(defgeneric domain-attach-client (domain client)
+  (:documentation "Attach a Maclina execution client to DOMAIN.")
+  (:method (domain client)
+    (declare (ignore domain client))
+    (error "Execution domain is not a LISP-DOMAIN or SCOPED-LISP-DOMAIN")))
+(defgeneric domain-collect-runtime (domain family &key major)
+  (:documentation "Run a collection on FAMILY under DOMAIN's protection protocol."))
 
 (defclass runtime (clamsara.lisp-client:client maclina.vm-cross:client)
   ((family :initarg :family :reader runtime-family)
@@ -34,10 +43,20 @@
    (busy :initform nil :accessor runtime-busy)))
 
 (defclass lisp-domain (hosted-domain) ((client :accessor domain-client)))
+(defmethod domain-attach-client ((domain lisp-domain) client)
+  (when (slot-boundp domain 'client) (error "Domain already belongs to an execution"))
+  (setf (domain-client domain) client))
+(defmethod domain-collect-runtime ((domain hosted-domain) family &key (major t))
+  (collect-hosted family :major major))
+(defmethod domain-collect-runtime ((domain protection-domain) family &key (major t))
+  (with-protection (domain family)
+    (if major (collect-major family domain) (collect family domain))))
 
-;;; Multi-actor scoped domain for G1 and Iso+G1 Maclina simulations.
+;;; Multi-actor scoped domain for region/concurrent Maclina simulations.
 (defclass scoped-lisp-domain (scoped-protection-domain)
   ((clients :initform nil :accessor domain-clients)))
+(defmethod domain-attach-client ((domain scoped-lisp-domain) client)
+  (push client (domain-clients domain)))
 
 (defun make-scoped-lisp-domain (&key (max-stops 16) (max-readers 64))
   (make-scoped-protection-domain :max-stops max-stops :max-readers max-readers
@@ -156,15 +175,9 @@ implementation of CLAMSARA.LISP-CLIENT's representation operations."
          (client (apply #'make-instance class :family family :memory memory
                         :actions (coerce (allocation-refill-actions family) 'simple-vector)
                         initargs)))
-    (unless (and (or (typep domain 'lisp-domain) (typep domain 'scoped-lisp-domain))
-                 (eq memory (collector-model family)))
-      (error "Execution domain/model do not match the supplied collector"))
-    (cond
-      ((typep domain 'lisp-domain)
-       (when (slot-boundp domain 'client) (error "Domain already belongs to an execution"))
-       (setf (domain-client domain) client))
-      ((typep domain 'scoped-lisp-domain)
-       (push client (domain-clients domain))))
+    (unless (eq memory (collector-model family))
+      (error "Execution model does not match the supplied collector"))
+    (domain-attach-client domain client)
     (validate-binding family)
     (setf (runtime-bridge client) (make-instance 'root-bridge)
           (runtime-execution client)
@@ -206,12 +219,4 @@ serialized; guest heap fields admit no foreign captures."
          (domain (collector-domain family)))
     (maclina.vm-cross:call-with-execution
      (runtime-execution client)
-     (lambda ()
-       (if (typep domain 'hosted-domain)
-           (collect-hosted family :major major)
-           (progn
-             (acquire-protection domain family)
-             (unwind-protect
-                  (if major (collect-major family domain) (collect family domain))
-               (unless (eq (collector-phase family) :failed)
-                 (release-protection domain family)))))))))
+     (lambda () (domain-collect-runtime domain family :major major)))))

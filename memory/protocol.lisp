@@ -31,12 +31,14 @@ Returns (VALUES new-value previous-value)."
            (type (simple-array (unsigned-byte 64) (*)) word-vec)
            (type fixnum index)
            (type integer delta))
-  (loop
-    (let* ((old (aref word-vec index))
-           (new (ldb (byte 64 0) (+ old delta))))
-      (declare (type (unsigned-byte 64) old new))
-      (when (= (cas-u64-vector word-vec index old new) old)
-        (return (values new old))))))
+  (let ((udelta (ldb (byte 64 0) delta)))
+    (declare (type (unsigned-byte 64) udelta))
+    (loop
+      (let* ((old (aref word-vec index))
+             (new (ldb (byte 64 0) (+ old udelta))))
+        (declare (type (unsigned-byte 64) old new))
+        (when (= (cas-u64-vector word-vec index old new) old)
+          (return (values new old)))))))
 
 (defun atomic-inc-u64 (word-vec index)
   "Atomically increment WORD-VEC[INDEX] modulo 2^64.
@@ -79,6 +81,82 @@ while holding the lock, and MUST maintain a strict acyclic lock order."
   (memory-fence-primitive :release)
   (cas-u64-vector word-vec index 1 0)
   (values))
+
+(defmacro with-spin-lock ((lock-vec &optional (index 0)) &body body)
+  "Execute BODY while holding the 64-bit word spinlock at LOCK-VEC[INDEX]."
+  (let ((lvar (gensym "LOCK"))
+        (ivar (gensym "INDEX")))
+    `(let ((,lvar ,lock-vec)
+           (,ivar ,index))
+       (declare (type (simple-array (unsigned-byte 64) (*)) ,lvar)
+                (type fixnum ,ivar))
+       (spin-lock-u64 ,lvar ,ivar)
+       (unwind-protect (progn ,@body)
+         (spin-unlock-u64 ,lvar ,ivar)))))
+
+(defmacro define-atomic-counters ((vector-reader count &key read inc add write) &body specs)
+  "Define fenced atomic u64 counter readers/writers over a fixed-length
+(SIMPLE-ARRAY (UNSIGNED-BYTE 64) (COUNT)) vector accessed via VECTOR-READER.
+Each spec is READER-NAME or (READER-NAME &key CONST INC ADD WRITER BOOLEAN)."
+  (let ((vec-type `(simple-array (unsigned-byte 64) (,count)))
+        (forms nil))
+    (when read
+      (push `(defun ,read (object index)
+               (declare (type fixnum index))
+               (memory-fence-primitive :acquire)
+               (aref (the ,vec-type (,vector-reader object)) index))
+            forms))
+    (when write
+      (push `(defun ,write (object index value)
+               (declare (type fixnum index) (type (unsigned-byte 64) value))
+               (setf (aref (the ,vec-type (,vector-reader object)) index) value)
+               (memory-fence-primitive :release)
+               value)
+            forms))
+    (when inc
+      (push `(defun ,inc (object index)
+               (declare (type fixnum index))
+               (atomic-inc-u64 (the ,vec-type (,vector-reader object)) index)
+               (values))
+            forms))
+    (when add
+      (push `(defun ,add (object index delta)
+               (declare (type fixnum index) (type fixnum delta))
+               (when (plusp delta)
+                 (atomic-add-u64 (the ,vec-type (,vector-reader object)) index delta))
+               (values))
+            forms))
+    (loop for spec in specs
+          for idx from 0
+          do (destructuring-bind (name &key const ((:inc inc-name)) ((:add add-name))
+                                            writer boolean)
+                 (if (consp spec) spec (list spec))
+               (when const
+                 (push `(defconstant ,const ,idx) forms))
+               (push `(defun ,name (object)
+                        (memory-fence-primitive :acquire)
+                        ,(if boolean
+                             `(plusp (aref (the ,vec-type (,vector-reader object)) ,idx))
+                             `(aref (the ,vec-type (,vector-reader object)) ,idx)))
+                     forms)
+               (when writer
+                 (push `(defun (setf ,name) (value object)
+                          (setf (aref (the ,vec-type (,vector-reader object)) ,idx)
+                                ,(if boolean '(if value 1 0) 'value))
+                          (memory-fence-primitive :release)
+                          value)
+                       forms))
+               (when inc-name
+                 (push `(defun ,inc-name (object)
+                          (atomic-inc-u64 (the ,vec-type (,vector-reader object)) ,idx)
+                          (values))
+                       forms))
+               (when add-name
+                 (push `(defun ,add-name (object delta)
+                          (declare (type fixnum delta))
+                          (nth-value 0 (atomic-add-u64 (the ,vec-type (,vector-reader object)) ,idx delta)))
+                       forms))))
+    `(progn ,@(nreverse forms))))
 
 ;;; Structured Common Lisp condition hierarchy.
 ;;; In Snowgrave-closed Mezzano supervisor units, cold proofs eliminate

@@ -1,7 +1,7 @@
 (in-package #:clamsara)
 
 (defclass mark-storage (collection-binding)
-  ((domain :type (or null protection-domain) :initform nil)))
+  ((domain :type (or null protection-domain) :initform nil :accessor mark-storage-domain)))
 (defgeneric marked-p (storage address))
 (defgeneric first-mark-p (storage address)
   (:documentation "Mark ADDRESS and return true only on first discovery."))

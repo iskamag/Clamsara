@@ -3,53 +3,56 @@
 ;;; Full marking is a borrowed visitor, not another lifecycle collector. It
 ;;; never changes references or cards. The same held family owns all phases.
 (defclass generation-marking (bounded-marking)
-  ((family :type full-copying-generation :initarg :family)
-   (eden-marks :type mark-storage :initarg :eden-marks)
-   (survivor-a :type bounded-bump-allocator :initarg :survivor-a)
-   (survivor-a-marks :type mark-storage :initarg :survivor-a-marks)
-   (survivor-b :type bounded-bump-allocator :initarg :survivor-b)
-   (survivor-b-marks :type mark-storage :initarg :survivor-b-marks)
-   (mature-marks :type mark-storage :initarg :mature-marks)
-   (old-live :type (and fixnum (integer 0 *)) :initform 0)
-   (survivor-live :type (and fixnum (integer 0 *)) :initform 0)))
+  ((family          :type full-copying-generation :initarg :family :reader %gm-family)
+   (eden-marks      :type mark-storage :initarg :eden-marks :reader %gm-eden-marks)
+   (survivor-a      :type bounded-bump-allocator :initarg :survivor-a :reader %gm-survivor-a)
+   (survivor-a-marks :type mark-storage :initarg :survivor-a-marks :reader %gm-survivor-a-marks)
+   (survivor-b      :type bounded-bump-allocator :initarg :survivor-b :reader %gm-survivor-b)
+   (survivor-b-marks :type mark-storage :initarg :survivor-b-marks :reader %gm-survivor-b-marks)
+   (mature-marks    :type mark-storage :initarg :mature-marks :reader %gm-mature-marks)
+   (old-live        :type (and fixnum (integer 0 *)) :initform 0 :accessor %gm-old-live)
+   (survivor-live   :type (and fixnum (integer 0 *)) :initform 0 :accessor %gm-survivor-live)))
 
 (defclass full-copying-generation (copying-generation)
-  ((marking :type generation-marking :initarg :marking)))
+  ((marking :type generation-marking :initarg :marking :accessor %full-gen-marking)))
 
 (defmethod major-collection-supported-p ((family full-copying-generation)) t)
 
-(defun generation-major-old-live (family) (slot-value (slot-value family 'marking) 'old-live))
-(defun generation-major-survivor-live (family) (slot-value (slot-value family 'marking) 'survivor-live))
+(defun generation-major-old-live (family) (%gm-old-live (%full-gen-marking family)))
+(defun generation-major-survivor-live (family) (%gm-survivor-live (%full-gen-marking family)))
 
 (defun generation-mark-providers (marking)
-  (list (slot-value marking 'eden-marks) (slot-value marking 'survivor-a-marks)
-        (slot-value marking 'survivor-b-marks) (slot-value marking 'mature-marks)))
+  (list (%gm-eden-marks marking) (%gm-survivor-a-marks marking)
+        (%gm-survivor-b-marks marking) (%gm-mature-marks marking)))
+
 (defun generation-survivor-marks (marking)
   ;; The family rotates which physical region is the current survivor.
-  (if (eq (generation-survivor (slot-value marking 'family)) (slot-value marking 'survivor-a))
-      (slot-value marking 'survivor-a-marks)
-      (slot-value marking 'survivor-b-marks)))
+  (if (eq (generation-survivor (%gm-family marking)) (%gm-survivor-a marking))
+      (%gm-survivor-a-marks marking)
+      (%gm-survivor-b-marks marking)))
 
 (defun initialize-full-generation (family)
-  (let* ((marking (slot-value family 'marking)) (domain (collector-domain family))
-         (a (slot-value marking 'survivor-a)) (b (slot-value marking 'survivor-b))
-         (work (slot-value marking 'work)))
+  (let* ((marking (%full-gen-marking family))
+         (domain (collector-domain family))
+         (a (%gm-survivor-a marking))
+         (b (%gm-survivor-b marking))
+         (work (marking-work marking)))
     (check-pending-role family work
                         (list (generation-eden family) a b (generation-mature family)))
-    (unless (and (eq (slot-value marking 'family) family)
+    (unless (and (eq (%gm-family marking) family)
                  (or (and (eq a (generation-survivor family)) (eq b (generation-spare family)))
                      (and (eq b (generation-survivor family)) (eq a (generation-spare family)))))
       (error "Major marking is bound to a different family or survivor pair"))
-    (check-mark-storage family (slot-value marking 'eden-marks) (generation-eden family))
-    (check-mark-storage family (slot-value marking 'survivor-a-marks) a)
-    (check-mark-storage family (slot-value marking 'survivor-b-marks) b)
-    (check-mark-storage family (slot-value marking 'mature-marks) (generation-mature family))
+    (check-mark-storage family (%gm-eden-marks marking) (generation-eden family))
+    (check-mark-storage family (%gm-survivor-a-marks marking) a)
+    (check-mark-storage family (%gm-survivor-b-marks marking) b)
+    (check-mark-storage family (%gm-mature-marks marking) (generation-mature family))
     (dolist (marks (generation-mark-providers marking))
       (check-collection-user marks family))
-    (setf (slot-value (slot-value marking 'work) 'domain) domain)
+    (setf (pending-domain work) domain)
     (dolist (marks (generation-mark-providers marking))
       (bind-collection-user marks family)
-      (setf (slot-value marks 'domain) domain))))
+      (setf (mark-storage-domain marks) domain))))
 
 (defun make-full-copying-generation (eden survivor spare mature cards
                                     &key pending marking-work (mature-marks (make-bit-marks mature))
@@ -61,12 +64,13 @@
   (let* ((model (allocator-model eden))
          (fwd (or forwarding (make-in-header-forwarding model)))
          (work (or marking-work pending (make-generation-pending eden survivor spare mature)))
-         (family (make-instance 'full-copying-generation :domain (allocator-domain eden)
-                                 :model model :eden eden :survivor survivor
-                                 :spare spare :mature mature :cards cards
-                                 :pending (or pending (make-pool-pending mature))
-                                 :forwarding fwd)))
-    (setf (slot-value family 'marking)
+         (family (make-instance 'full-copying-generation
+                                :domain (allocator-domain eden) :model model
+                                :eden eden :survivor survivor :spare spare
+                                :mature mature :cards cards
+                                :pending (or pending (make-pool-pending mature))
+                                :forwarding fwd)))
+    (setf (%full-gen-marking family)
           (make-instance 'generation-marking :family family :work work
                          :eden-marks (make-bit-marks eden)
                          :survivor-a survivor :survivor-a-marks (make-bit-marks survivor)
@@ -79,72 +83,75 @@
     family))
 
 (defmethod visitor-domain ((marking generation-marking))
-  (collector-domain (slot-value marking 'family)))
+  (collector-domain (%gm-family marking)))
 
 (defmethod trace-reference ((marking generation-marking) value)
-  (let* ((family (slot-value marking 'family)) (model (collector-model family))
-         (survivor (generation-survivor family)) (mature (generation-mature family)))
+  (let* ((family (%gm-family marking))
+         (model (collector-model family))
+         (survivor (generation-survivor family))
+         (mature (generation-mature family)))
     (multiple-value-bind (address pointer) (reference-address model value)
       (when pointer
         (let* ((eden-p (in-used-buffer-p (generation-eden family) address))
                (survivor-p (in-used-buffer-p survivor address))
                (mature-p (in-allocator-p mature address))
-               (marks (cond (eden-p (slot-value marking 'eden-marks))
+               (marks (cond (eden-p (%gm-eden-marks marking))
                             (survivor-p (generation-survivor-marks marking))
-                            (mature-p (slot-value marking 'mature-marks)))))
+                            (mature-p (%gm-mature-marks marking)))))
           (when (and marks (first-mark-p marks address))
             (when (and (or eden-p survivor-p)
                        (not (evacuation-permitted-p model value)))
               (error "Pinned young object cannot evacuate from copying generation"))
             ;; A provider can cover several disjoint regions (e.g. one
             ;; model-owned header plane). Its identity does not name a route.
-            (cond (mature-p (incf (slot-value marking 'old-live)))
-                  (survivor-p (incf (slot-value marking 'survivor-live))))
+            (cond (mature-p (incf (%gm-old-live marking)))
+                  (survivor-p (incf (%gm-survivor-live marking))))
             (enqueue-marked marking value address))))))
   value)
 
 (defmethod visit-reference ((marking generation-marking) owner location)
   (trace-reference marking (load-reference owner location)))
+
 (defmethod scan-object ((marking generation-marking) reference)
   ;; Do not invoke the copying family's scanner: it maintains cards for an
   ;; evacuation destination, which is empty throughout this nonmoving proof.
-  (map-object-references (collector-model (slot-value marking 'family)) reference marking))
+  (map-object-references (collector-model (%gm-family marking)) reference marking))
 
 (defun prepare-major-marking (family)
-  (let* ((marking (slot-value family 'marking)) (spare (generation-spare family))
-         (work (slot-value marking 'work)))
-    (unless (and (plusp (pending-capacity work))
-                 (empty-bump-p spare)
+  (let ((marking (%full-gen-marking family)))
+    (unless (and (plusp (pending-capacity (marking-work marking)))
+                 (empty-bump-p (generation-spare family))
                  (remembered-empty-p (generation-cards family) :incoming))
       (error "Major collection lacks work capacity or a settled young epoch"))
     (dolist (marks (generation-mark-providers marking)) (clear-marks marks))
     (reset-marking-work marking)
-    (setf (slot-value marking 'old-live) 0 (slot-value marking 'survivor-live) 0)))
+    (setf (%gm-old-live marking) 0
+          (%gm-survivor-live marking) 0)))
 
 (defmethod rescan-marked-objects ((marking generation-marking))
-  (let* ((family (slot-value marking 'family)) (survivor (generation-survivor family)))
-    (rescan-marked-region marking (generation-eden family) (slot-value marking 'eden-marks))
-    (rescan-marked-region marking survivor (generation-survivor-marks marking))
-    (rescan-marked-region marking (generation-mature family) (slot-value marking 'mature-marks))))
+  (let ((family (%gm-family marking)))
+    (rescan-marked-region marking (generation-eden family) (%gm-eden-marks marking))
+    (rescan-marked-region marking (generation-survivor family) (generation-survivor-marks marking))
+    (rescan-marked-region marking (generation-mature family) (%gm-mature-marks marking))))
 
 (defmethod collect-major-body ((family full-copying-generation) roots)
-  (let ((marking (slot-value family 'marking)))
+  (let ((marking (%full-gen-marking family)))
     (prepare-major-marking family)
     ;; Dirty old objects are NOT roots of a full collection. Only externally
     ;; rooted reachability may keep an old/young garbage cycle alive.
     (map-root-references roots marking)
     (finish-marking-work marking)
-    (let ((survivor-live (slot-value marking 'survivor-live)))
+    (let ((survivor-live (%gm-survivor-live marking)))
       ;; Prove BOTH mature cell capacity AND promotion pending capacity BEFORE chi!
-      (unless (and (>= (- (pool-capacity (generation-mature family)) (slot-value marking 'old-live))
+      (unless (and (>= (- (pool-capacity (generation-mature family)) (%gm-old-live marking))
                        survivor-live)
                    (>= (pending-capacity (generation-pending family)) survivor-live))
         (error "The live mature and promoting populations exceed mature or pending capacity")))
     (begin-collection-mutation family)
-    (reclaim-unmarked (generation-mature family) (slot-value marking 'mature-marks) family)
+    (reclaim-unmarked (generation-mature family) (%gm-mature-marks marking) family)
     ;; After sweeping, only live old sources can supply incoming roots. The
     ;; exact live-S proof replaces the minor's conservative gross-S bound.
-    (prepare-young-evacuation family (slot-value marking 'survivor-live))
+    (prepare-young-evacuation family (%gm-survivor-live marking))
     (map-root-references roots family)
     (scan-remembered-objects family)
     (drain-pending family)

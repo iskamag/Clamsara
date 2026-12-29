@@ -328,12 +328,13 @@ LXR-P0-6 (O(object-lines) + retire-region), LXR-P0-7 (abort-collection), LXR-P1-
          (lxr (progn (bind-write-barrier model barrier)
                      (make-lxr-collector immix barrier :buffer-capacity 2)))
          (roots (make-vector-roots domain (make-array 8 :initial-element +raw-nil+))))
-    ;; Newborn overflow: capacity 2 -> 3rd reserve MUST reject WITHOUT allocating orphan in Immix!
+    ;; Newborn overflow: capacity 2 -> 3rd reserve MUST return (NIL NIL) WITHOUT allocating orphan in Immix!
     (let* ((t1 (lxr-alloc-node lxr (vector +raw-nil+) (vector 1)))
            (t2 (lxr-alloc-node lxr (vector +raw-nil+) (vector 2))))
       (setf (aref (root-values roots) 0) t1 (aref (root-values roots) 1) t2)
       (check (= 2 (collector-live-count lxr)))
-      (rejects (lxr-reserve lxr 32))
+      (multiple-value-bind (addr ok) (lxr-reserve lxr 32)
+        (check (and (null addr) (null ok))))
       (check (= 2 (collector-live-count lxr)))
       (rc-pause lxr roots)
       ;; Allocate 6-slot wide object pointing to t1 x 6 (exceeds dec-buffer capacity 4!)

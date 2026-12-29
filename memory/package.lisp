@@ -6,8 +6,9 @@
   (:export
    ;; Host atomic primitives (1-file portability layer for SBCL / CCL / Mezzano / Snowgrave)
    #:cas-u64-vector #:memory-fence-primitive #:spin-loop-hint
-   #:spin-lock-u64 #:spin-unlock-u64
+   #:spin-lock-u64 #:spin-unlock-u64 #:with-spin-lock
    #:atomic-inc-u64 #:atomic-dec-u64 #:atomic-add-u64
+   #:define-atomic-counters
    #:power-of-two-p
    ;; 64-bit scalar & enum types
    #:u8 #:u32 #:u64 #:address #:memory-order #:page-protection

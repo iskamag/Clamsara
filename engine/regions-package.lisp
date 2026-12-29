@@ -16,13 +16,13 @@
    #:region-space-humongous-threshold
    #:region-space-tlab-region #:region-space-tlab-eden-cap
    #:region-space-mark-pair #:region-space-prev-marks #:region-space-next-marks
-   #:region-index-of #:region-of #:region-at #:same-region-p #:card-index-of #:grain-index-of
+   #:region-index-of #:region-of #:region-at #:do-regions #:same-region-p #:card-index-of #:grain-index-of
    #:region-head-of #:region-start-index #:region-start-p #:region-set-start #:region-clear-start
    #:region-object-public-p #:region-mark-public
    #:region-rset-add-card #:region-rset-clear #:region-rset-empty-p
    #:map-region-rset-objects #:map-region-rset-local-objects
-   #:acquire-free-region #:%acquire-free-region
-   #:acquire-humongous-regions #:%acquire-humongous-regions #:release-region
+   #:acquire-free-region
+   #:acquire-humongous-regions #:release-region
    #:region-reserve #:region-bump-available
    #:map-region-objects #:map-region-card-objects #:scan-region-objects
    #:next-mark-bit-p #:set-next-mark-bit #:prev-mark-bit-p

@@ -100,26 +100,15 @@
       (let* ((cell (gethash module (source-modules client)))
              (nargs (length arguments)))
         (if (zerop nargs)
-            (let ((function (function-record client id (aref cell 0) nil)))
-              (call-bytecode client template function nil))
-            (let* ((stack (guest-root-stack client))
-                   (base (guest-root-sp client)))
-              (declare (type simple-vector stack) (type fixnum base nargs))
-              (when (> (+ base nargs) (length stack))
-                (error "Guest shadow root stack overflow"))
-              (setf (guest-root-sp client) (+ base nargs))
-              (let ((function nil))
-                (unwind-protect
-                     (progn
-                       (loop for arg in arguments for k fixnum from base
-                             do (setf (svref stack k) arg))
-                       (setf function (function-record client id (aref cell 0) nil))
-                       (loop for tail on arguments for k fixnum from base
-                             do (setf (car tail) (svref stack k))))
-                  (when (hosted-idle-p client)
-                    (fill stack nil :start base :end (+ base nargs))
-                    (setf (guest-root-sp client) base)))
-                (call-bytecode client template function arguments))))))))
+            (call-bytecode client template (function-record client id (aref cell 0) nil) nil)
+            (let ((function nil))
+              (with-shadow-root-frame (client stack base nargs)
+                (loop for arg in arguments for k fixnum from base
+                      do (setf (svref stack k) arg))
+                (setf function (function-record client id (aref cell 0) nil))
+                (loop for tail on arguments for k fixnum from base
+                      do (setf (car tail) (svref stack k))))
+              (call-bytecode client template function arguments)))))))
 
 (defmethod vm:literal-value ((client guest-runtime) activation module index)
   (declare (ignore module))
@@ -136,33 +125,23 @@
 
 (defmethod machine:make-closure ((client guest-runtime) template &optional environment)
   ;; Zero-host-consing closure allocation using the shadow root stack directly.
-  (let* ((ncap (if environment (length environment) 0))
-         (total (+ 2 ncap))
-         (stack (guest-root-stack client))
-         (base (guest-root-sp client)))
-    (declare (type simple-vector stack) (type fixnum ncap total base))
-    (when (> (+ base total) (length stack))
-      (error "Guest shadow root stack overflow"))
-    (setf (guest-root-sp client) (+ base total))
-    (unwind-protect
-         (progn
-           (setf (svref stack base) template
-                 (svref stack (+ base 1)) nil)
-           (when environment
-             (dotimes (i ncap)
-               (setf (svref stack (+ base 2 i)) (aref environment i))))
-           (let ((size (vm:closure-size client (svref stack base))))
-             (setf (svref stack (+ base 1)) (make-vector client size)))
-           (let ((env-vec (svref stack (+ base 1))))
-             (dotimes (i ncap)
-               (setf (vector-ref client env-vec i) (svref stack (+ base 2 i)))))
-           (let ((tmpl (svref stack base)))
-             (function-record client (raw client tmpl 16)
-                              (field client tmpl 24)
-                              (svref stack (+ base 1)))))
-      (when (hosted-idle-p client)
-        (fill stack nil :start base :end (+ base total))
-        (setf (guest-root-sp client) base)))))
+  (let ((ncap (if environment (length environment) 0)))
+    (declare (type fixnum ncap))
+    (with-shadow-root-frame (client stack base (+ 2 ncap))
+      (setf (svref stack base) template
+            (svref stack (+ base 1)) nil)
+      (when environment
+        (dotimes (i ncap)
+          (setf (svref stack (+ base 2 i)) (aref environment i))))
+      (setf (svref stack (+ base 1))
+            (make-vector client (vm:closure-size client (svref stack base))))
+      (let ((env-vec (svref stack (+ base 1))))
+        (dotimes (i ncap)
+          (setf (vector-ref client env-vec i) (svref stack (+ base 2 i)))))
+      (let ((tmpl (svref stack base)))
+        (function-record client (raw client tmpl 16)
+                         (field client tmpl 24)
+                         (svref stack (+ base 1)))))))
 
 (defmethod vm:initialize-closure-environment ((client guest-runtime) closure values)
   (loop for value in values for i from 0
@@ -198,85 +177,124 @@
   (vm:call-function client (vm:resolve-function-designator client (language:environment client) function)
                     arguments))
 
-;;; Collector statistics adapters
-(defclass guest-family (genimmix)
-  ((minors :initform 0 :reader adapter:minor-count)
-   (majors :initform 0 :reader adapter:major-count)))
-(defmethod collect-body :around ((family guest-family) roots)
-  (let ((majors (adapter:major-count family)))
-    (multiple-value-prog1 (call-next-method)
-      (when (= majors (adapter:major-count family)) (incf (slot-value family 'minors))))))
-(defmethod collect-major-body :before ((family guest-family) roots)
-  (declare (ignore roots)) (incf (slot-value family 'majors)))
+;;; Compatibility subclass for profiler tools (constructed directly via :CLASS, zero change-class).
+(defclass guest-family (genimmix) ())
 
-(defmethod allocation-refill-actions ((family g1-collector)) '(:normal :major))
-(defmethod adapter:minor-count ((family g1-collector))
-  (+ (g1-young-pauses family) (g1-mixed-pauses family)))
-(defmethod adapter:major-count ((family g1-collector))
-  (g1-full-collections family))
-
-(defmethod allocation-refill-actions ((family claimore-collector)) '(:normal :major))
-(defmethod adapter:minor-count ((family claimore-collector))
-  (+ (claimore-mgc-pauses family) (claimore-ovc-pauses family)))
-(defmethod adapter:major-count ((family claimore-collector))
-  (claimore-full-collections family))
-
-;;; Guest runtime & Iso+G1 multi-actor cluster constructors
+;;; Open EQL-specialized collector-heap construction protocol (all 7 collectors, zero ecase).
 (defun make-guest-memory-instance (domain bytes &optional shared-tables)
   (let ((memory (gm:make-guest-memory domain bytes :class 'guest-memory)))
     (when shared-tables
       (setf (memory-shared-tables memory) shared-tables))
     memory))
 
+(defgeneric make-guest-collector-heap (collector &key nursery-bytes mature-bytes
+                                                   region-size region-count
+                                                   shared-tables)
+  (:documentation "Construct (VALUES family memory initargs) for a Maclina guest runtime."))
+
+(defmethod make-guest-collector-heap ((collector (eql :genimmix))
+                                      &key (nursery-bytes 32768) (mature-bytes (* 16 32768))
+                                           shared-tables &allow-other-keys)
+  (let* ((domain (make-hosted-domain :class 'adapter:lisp-domain))
+         (end (+ nursery-bytes mature-bytes))
+         (memory (make-guest-memory-instance domain end shared-tables))
+         (nursery (make-bounded-bump-allocator memory 0 nursery-bytes 32768))
+         (mature (make-immix-allocator memory nursery-bytes end :block-size 32768 :line-size 128))
+         (barrier (make-immix-line-barrier mature)))
+    (bind-write-barrier memory barrier)
+    (values (make-genimmix nursery mature barrier :class 'guest-family) memory nil)))
+
+(defmethod make-guest-collector-heap ((collector (eql :g1))
+                                      &key (region-size 32768) (region-count 24)
+                                           shared-tables &allow-other-keys)
+  (let* ((domain (adapter:make-scoped-lisp-domain))
+         (end (* region-size region-count))
+         (memory (make-guest-memory-instance domain end shared-tables))
+         (rspace (make-region-space memory 0 end :region-size region-size :grain 16 :card-size 256))
+         (barrier (make-g1-barrier rspace)))
+    (bind-write-barrier memory barrier)
+    (values (make-g1-collector rspace barrier :max-eden-regions 2 :tenuring-threshold 2)
+            memory nil)))
+
+(defmethod make-guest-collector-heap ((collector (eql :iso-g1))
+                                      &key (region-size 32768) (region-count 24)
+                                           shared-tables &allow-other-keys)
+  (let* ((domain (adapter:make-scoped-lisp-domain))
+         (end (* region-size region-count))
+         (memory (make-guest-memory-instance domain end shared-tables))
+         (rspace (make-region-space memory 0 end :region-size region-size :grain 16 :card-size 256))
+         (barrier (make-iso-g1-barrier rspace))
+         (family (progn (bind-write-barrier memory barrier)
+                        (make-iso-g1-collector rspace barrier :max-eden-regions 2 :tenuring-threshold 2)))
+         (actor (collector-make-mutator-context family :main)))
+    (values family memory (list :actor actor))))
+
+(defmethod make-guest-collector-heap ((collector (eql :iso-dlg-r))
+                                      &key (region-size 32768) (region-count 24)
+                                           shared-tables &allow-other-keys)
+  (let* ((domain (adapter:make-scoped-lisp-domain))
+         (end (* region-size region-count))
+         (memory (gm:provision-color-banks (make-guest-memory-instance domain end shared-tables) '(1)))
+         (rspace (make-region-space memory 0 end :region-size region-size :grain 16 :card-size 256))
+         (pub-roots (make-dlg-r-published-roots :capacity 4096 :guard-color 1))
+         (wb (make-iso-dlg-r-g1-barrier rspace pub-roots))
+         (rb (make-dlg-r-read-barrier rspace pub-roots :reader-actor :main))
+         (family (progn (bind-write-barrier memory wb)
+                        (bind-read-barrier memory rb)
+                        (make-iso-g1-collector rspace wb :max-eden-regions 2 :tenuring-threshold 2
+                                               :dlg-r-roots pub-roots)))
+         (actor (collector-make-mutator-context family :main)))
+    (values family memory (list :actor actor))))
+
+(defmethod make-guest-collector-heap ((collector (eql :claimore))
+                                      &key (region-size 32768) (region-count 24)
+                                           shared-tables &allow-other-keys)
+  (let* ((domain (adapter:make-scoped-lisp-domain))
+         (end (* region-size region-count))
+         (memory (make-guest-memory-instance domain end shared-tables))
+         (cspace (make-claimore-space memory 0 end :block-size region-size :grain 16 :blocks-per-mb 8))
+         (barrier (make-claimore-barrier cspace))
+         (family (progn (bind-write-barrier memory barrier)
+                        (make-claimore-collector cspace barrier)))
+         (nursery (collector-make-mutator-context family :main)))
+    (values family memory (list :nursery nursery))))
+
+(defmethod make-guest-collector-heap ((collector (eql :c4))
+                                      &key (region-size 32768) (region-count 24)
+                                           shared-tables &allow-other-keys)
+  (let* ((domain (adapter:make-scoped-lisp-domain))
+         (end (* region-size region-count))
+         (memory (gm:provision-color-banks (make-guest-memory-instance domain end shared-tables) '(1 2 3)))
+         (rspace (make-region-space memory 0 end :region-size region-size :grain 16 :card-size 256))
+         (lvb (make-c4-lvb-barrier rspace)))
+    (bind-read-barrier memory lvb)
+    (values (make-c4-collector rspace lvb :reloc-live-percent 85 :work-capacity 16384)
+            memory nil)))
+
+(defmethod make-guest-collector-heap ((collector (eql :lxr))
+                                      &key (region-size 32768) (region-count 24)
+                                           shared-tables &allow-other-keys)
+  (let* ((domain (adapter:make-scoped-lisp-domain))
+         (end (* region-size region-count))
+         (memory (make-guest-memory-instance domain end shared-tables))
+         (immix (make-immix-allocator memory 0 end :block-size region-size :line-size 128
+                                      :grain 16 :track-line-counts t))
+         (barrier (make-lxr-coalescing-barrier immix :buffer-capacity 16384 :satb-capacity 65536)))
+    (bind-write-barrier memory barrier)
+    (values (make-lxr-collector immix barrier :buffer-capacity 16384 :work-capacity 16384)
+            memory nil)))
+
 (defun make-guest-runtime (&key (collector :genimmix)
                                 (nursery-bytes 32768) (mature-bytes (* 16 32768))
                                 (region-size 32768) (region-count 24)
                                 (client-class 'guest-runtime)
                                 (stack-size 65536))
-  "Construct a Maclina guest runtime backed by :GENIMMIX (default), :G1, :ISO-G1, or :CLAIMORE."
+  "Construct a Maclina guest runtime backed by any of the 7 collectors:
+:GENIMMIX (default), :G1, :ISO-G1, :ISO-DLG-R, :CLAIMORE, :C4, or :LXR."
   (multiple-value-bind (family memory initargs)
-      (ecase collector
-        (:genimmix
-         (let* ((domain (make-hosted-domain :class 'adapter:lisp-domain))
-                (end (+ nursery-bytes mature-bytes))
-                (memory (make-guest-memory-instance domain end))
-                (nursery (make-bounded-bump-allocator memory 0 nursery-bytes 32768))
-                (mature (make-immix-allocator memory nursery-bytes end :block-size 32768 :line-size 128))
-                (barrier (make-immix-line-barrier mature))
-                ;; Note: MAKE-GENIMMIX in engine/genimmix.lisp does not yet accept :CLASS;
-                ;; promote cleanly to GUEST-FAMILY until Wave 3 adds :CLASS support there.
-                (family (progn (bind-write-barrier memory barrier)
-                               (change-class (make-genimmix nursery mature barrier) 'guest-family))))
-           (values family memory nil)))
-        (:g1
-         (let* ((domain (adapter:make-scoped-lisp-domain))
-                (end (* region-size region-count))
-                (memory (make-guest-memory-instance domain end))
-                (rspace (make-region-space memory 0 end :region-size region-size :grain 16 :card-size 256))
-                (barrier (make-g1-barrier rspace))
-                (family (progn (bind-write-barrier memory barrier)
-                               (make-g1-collector rspace barrier :max-eden-regions 2 :tenuring-threshold 2))))
-           (values family memory nil)))
-        (:iso-g1
-         (let* ((domain (adapter:make-scoped-lisp-domain))
-                (end (* region-size region-count))
-                (memory (make-guest-memory-instance domain end))
-                (rspace (make-region-space memory 0 end :region-size region-size :grain 16 :card-size 256))
-                (barrier (make-iso-g1-barrier rspace))
-                (family (progn (bind-write-barrier memory barrier)
-                               (make-iso-g1-collector rspace barrier :max-eden-regions 2 :tenuring-threshold 2)))
-                (actor (iso-register-actor family (make-iso-actor :main :max-local-regions 2))))
-           (values family memory (list :actor actor))))
-        (:claimore
-         (let* ((domain (adapter:make-scoped-lisp-domain))
-                (end (* region-size region-count))
-                (memory (make-guest-memory-instance domain end))
-                (cspace (make-claimore-space memory 0 end :block-size region-size :grain 16 :blocks-per-mb 8))
-                (barrier (make-claimore-barrier cspace))
-                (family (progn (bind-write-barrier memory barrier)
-                               (make-claimore-collector cspace barrier)))
-                (nursery (claimore-register-nursery family (make-claimore-nursery :main :max-nursery-blocks 4))))
-           (values family memory (list :nursery nursery)))))
+      (make-guest-collector-heap collector
+                                 :nursery-bytes nursery-bytes :mature-bytes mature-bytes
+                                 :region-size region-size :region-count region-count)
     (let ((client (adapter:make-client family memory :class client-class
                                        :stack-size stack-size :initargs initargs)))
       (install-guest-primitives client)
@@ -286,20 +304,31 @@
   ((domain :initarg :domain :reader cluster-domain)
    (memory :initarg :memory :reader cluster-memory)
    (family :initarg :family :reader cluster-family)
+   (mode :initarg :mode :initform :strong-dlg :reader cluster-mode)
    (actors :initarg :actors :reader cluster-actors)))
 
 (defun make-iso-maclina-cluster (&key (actor-ids '(:actor-1 :actor-2))
+                                      (mode :strong-dlg)
                                       (region-size 32768) (region-count 32)
                                       (max-local-regions 2) (stack-size 65536))
-  "Create a multi-actor Maclina Lisp cluster sharing one Iso+G1 heap and symbol table."
+  "Create a multi-actor Maclina Lisp cluster sharing one Iso+G1 (:STRONG-DLG) or Iso+DLG-r (:DLG-R) heap."
   (let* ((domain (adapter:make-scoped-lisp-domain))
          (end (* region-size region-count))
          (tables (make-instance 'guest-shared-tables))
          (memory (make-guest-memory-instance domain end tables))
          (rspace (make-region-space memory 0 end :region-size region-size :grain 16 :card-size 256))
-         (barrier (make-iso-g1-barrier rspace))
-         (family (progn (bind-write-barrier memory barrier)
-                        (make-iso-g1-collector rspace barrier :max-eden-regions 2 :tenuring-threshold 2)))
+         (pub-roots (when (eq mode :dlg-r)
+                      (gm:provision-color-banks memory '(1))
+                      (make-dlg-r-published-roots :capacity 4096 :guard-color 1)))
+         (barrier (if pub-roots
+                      (make-iso-dlg-r-g1-barrier rspace pub-roots)
+                      (make-iso-g1-barrier rspace)))
+         (family (progn
+                   (bind-write-barrier memory barrier)
+                   (when pub-roots
+                     (bind-read-barrier memory (make-dlg-r-read-barrier rspace pub-roots)))
+                   (make-iso-g1-collector rspace barrier :max-eden-regions 2 :tenuring-threshold 2
+                                          :dlg-r-roots pub-roots)))
          (clients nil))
     (dolist (id actor-ids)
       (let* ((actor (iso-register-actor family (make-iso-actor id :max-local-regions max-local-regions)))
@@ -307,18 +336,27 @@
                                           :stack-size stack-size
                                           :initargs (list :actor actor :shared-tables tables))))
         (install-guest-primitives client)
+        (when pub-roots
+          ;; Public :OLD mailbox cell so DLG-r guards stored private references lazily.
+          (setf (svref (guest-mailbox client) 0) (allocate client gm:+cons+ 32 t)))
         (push (cons id client) clients)))
     (make-instance 'iso-maclina-cluster
-                   :domain domain :memory memory :family family
+                   :domain domain :memory memory :family family :mode mode
                    :actors (nreverse clients))))
 
 (defun cluster-actor (cluster id)
   (or (cdr (assoc id (cluster-actors cluster) :test #'eql))
       (error "No actor ~S in cluster" id)))
 
+(defgeneric check-actor-domain-access (domain actor-id)
+  (:method (domain actor-id) (declare (ignore domain actor-id)) (values))
+  (:method ((domain scoped-protection-domain) actor-id)
+    (require-entity-access domain actor-id)))
+
 (defun iso-send-value (from-client to-client value)
-  "Publish VALUE under Iso Strong DLG from FROM-CLIENT and deliver to TO-CLIENT's inbox.
-Validates value ownership, domain/entity access, and rejects foreign-actor private objects."
+  "Publish VALUE from FROM-CLIENT and deliver to TO-CLIENT's inbox.
+Under Strong DLG (:ISO-G1), eagerly publishes VALUE; under DLG-r (:ISO-DLG-R),
+stores VALUE into TO-CLIENT's public mailbox cell so the write barrier guards it lazily."
   (let* ((family (adapter:runtime-family from-client))
          (domain (collector-domain family))
          (from-actor (guest-actor from-client))
@@ -329,17 +367,20 @@ Validates value ownership, domain/entity access, and rejects foreign-actor priva
       (error "Actors do not share one Iso+G1 cluster"))
     (language:check-value from-client value)
     (require-access domain nil)
-    (when (typep domain 'scoped-protection-domain)
-      (require-entity-access domain (iso-actor-id from-actor))
-      (require-entity-access domain (iso-actor-id to-actor)))
+    (check-actor-domain-access domain (iso-actor-id from-actor))
+    (check-actor-domain-access domain (iso-actor-id to-actor))
     (multiple-value-bind (addr ptr) (reference-address memory value)
       (when (and ptr (not (region-object-public-p rspace addr)))
         (let ((r (region-of rspace addr)))
           (unless (eql (region-owner-actor r) (iso-actor-id from-actor))
             (error 'clamsara-error
                    :message "Iso isolation violation: cannot send another actor's private object")))))
-    (iso-publish-value family value from-actor)
-    (setf (aref (guest-inbox to-client) 0) value)
+    (let ((mailbox (svref (guest-mailbox to-client) 0)))
+      (if mailbox
+          (setf (field from-client mailbox 16) value)
+          (progn
+            (iso-publish-value family value from-actor)
+            (setf (aref (guest-inbox to-client) 0) value))))
     value))
 
 (defun cluster-collect-actor (cluster actor-id)
@@ -355,7 +396,7 @@ Validates value ownership, domain/entity access, and rejects foreign-actor priva
   "Run a global G1 Young/Mixed or Full GC across all actors in CLUSTER."
   (let ((family (cluster-family cluster))
         (domain (cluster-domain cluster)))
-    (with-family-protection (family domain)
+    (with-protection (domain family)
       (if major (collect-major family domain) (collect family domain)))))
 
 (defun adapter:make-runtime (&rest arguments)

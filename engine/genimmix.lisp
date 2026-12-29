@@ -10,11 +10,18 @@
    (mature-marks :type mark-storage :initarg :mature-marks :reader genimmix-mature-marks)
    (nursery-marks :type mark-storage :initarg :nursery-marks :reader genimmix-nursery-marks)
    (forwarding :type forwarding-storage :initarg :forwarding :reader collector-forwarding)
-   (promoted-blocks :type host-bit-stratum :initarg :promoted-blocks)
+   (promoted-blocks :type host-bit-stratum :initarg :promoted-blocks :reader %genimmix-promoted-blocks)
    ;; This public option accepts generalized booleans.
    (defragment :type t :initarg :defragment :reader genimmix-defragment)
    (mode :type (member :mark :minor-mark :minor :major) :initform :mark
-         :accessor genimmix-mode)))
+         :accessor genimmix-mode)
+   (stats :type (simple-array (unsigned-byte 64) (2))
+          :initform (make-array 2 :element-type '(unsigned-byte 64) :initial-element 0)
+          :reader %genimmix-stats)))
+
+(define-atomic-counters (%genimmix-stats 2 :inc %genimmix-stat-inc)
+  (genimmix-minor-count :const +genimmix-stat-minor+)
+  (genimmix-major-count :const +genimmix-stat-major+))
 
 (defun make-immix-pending (nursery mature)
   "Exact-capacity work provider: one gray bit per possible Immix or nursery start."
@@ -51,9 +58,9 @@
                  (eq t (allocation-route-covers-p nursery mature))
                  (typep barrier 'dirty-object-barrier)
                  (eq t (barrier-covers-p barrier mature))
-                 (eq barrier (slot-value model 'cards))
-                 (or (null (slot-value barrier 'collector))
-                     (eq family (slot-value barrier 'collector))))
+                 (eq barrier (model-write-barrier model))
+                 (or (null (barrier-collector barrier))
+                     (eq family (barrier-collector barrier))))
       (error "Incompatible GenImmix nursery, mature storage, barrier, or tracing providers"))
     (check-pending-role family work (list nursery mature) :minimum 1)
     (check-mark-storage family nursery-marks nursery)
@@ -63,14 +70,20 @@
     ;; No partial ownership publication if a component refuses admission.
     (bind-collection-users (list nursery mature nursery-marks mature-marks) family t)
     (clear-marks mature-marks)
-    (setf (slot-value barrier 'collector) family
-          (slot-value work 'domain) domain
-          (slot-value nursery-marks 'domain) domain
-          (slot-value mature-marks 'domain) domain)
+    (setf (barrier-collector barrier) family
+          (pending-domain work) domain
+          (mark-storage-domain nursery-marks) domain
+          (mark-storage-domain mature-marks) domain)
     family))
 
+(defmethod collector-admits-size-p ((family genimmix) bytes)
+  (eq t (allocation-request-valid-p (genimmix-nursery family) bytes)))
 (defmethod collector-reserve ((family genimmix) bytes &optional owner)
   (reserve (genimmix-nursery family) bytes owner))
+(defmethod collector-minor-count ((family genimmix))
+  (genimmix-minor-count family))
+(defmethod collector-major-count ((family genimmix))
+  (genimmix-major-count family))
 
 (defun genimmix-mark (family value address marks)
   (when (first-mark-p marks address) (enqueue-marked family value address))
@@ -181,13 +194,14 @@
             (map-dirty-objects (genimmix-barrier family) family)
             (finish-marking-work family)
             (clear-marks-range (genimmix-mature-marks family) min-target max-target)))
-        (finish-collection family))))
+        (finish-collection family)
+        (%genimmix-stat-inc family +genimmix-stat-minor+))))
 
 (defun promote-marked-nursery (family &optional record-blocks)
   (let* ((nursery (genimmix-nursery family))
          (mature (genimmix-mature family))
          (marks (genimmix-nursery-marks family))
-         (promoted-blocks (when record-blocks (slot-value family 'promoted-blocks)))
+         (promoted-blocks (when record-blocks (%genimmix-promoted-blocks family)))
          (cursor (allocator-base nursery))
          (promoted 0) (min-target 0) (max-target 0))
     (declare (type fixnum promoted)
@@ -234,7 +248,7 @@
                             (plusp (select-evacuation-candidates mature family))
                             (if (plusp promoted)
                                 (plusp (immix-exclude-candidates
-                                        mature (slot-value family 'promoted-blocks)))
+                                        mature (%genimmix-promoted-blocks family)))
                                 t))))
       (cond
         ;; Moved old objects require every retained incoming edge to be traced
@@ -258,7 +272,8 @@
          (map-dirty-objects (genimmix-barrier family) family)
          (finish-marking-work family))))
     (clear-marks marks)
-    (finish-collection family)))
+    (finish-collection family)
+    (%genimmix-stat-inc family +genimmix-stat-major+)))
 
 (defmethod collector-contains-start-p ((family genimmix) address)
   (or (allocator-start-p (genimmix-nursery family) address)

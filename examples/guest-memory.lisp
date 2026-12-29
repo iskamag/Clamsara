@@ -1,7 +1,8 @@
 (defpackage #:clamsara.guest-memory
-  (:use #:cl #:clamsara)
+  (:use #:cl #:clamsara #:clamsara.memory-protocol)
   (:export #:guest-memory #:make-guest-memory #:guest-reference #:guest-reference-p
-           #:reference-memory #:reference-offset #:word-at #:field #:object-kind
+           #:reference-memory #:reference-offset #:reference-edge-color
+           #:provision-color-banks #:word-at #:field #:object-kind
            #:initialize-object #:memory-bytes #:copy-count
            #:+cons+ #:+vector+ #:+string+ #:+symbol+ #:+function+ #:+cell+
            #:+module+ #:+package+ #:+bignum+ #:+single-float+ #:+double-float+
@@ -12,12 +13,15 @@
 ;;; symbol, function, vector, or numeric box can occur in the arena. The cold
 ;;; reference table is address bookkeeping, provisioned for every possible
 ;;; object start; it contains no guest state and does not own object lifetimes.
-(defstruct (guest-reference (:constructor %reference (memory offset))
+(defstruct (guest-reference (:constructor %reference (memory offset &optional (edge-color 0)))
                            (:conc-name reference-))
-  (memory nil :read-only t) (offset 0 :type fixnum :read-only t))
+  (memory nil :read-only t)
+  (offset 0 :type fixnum :read-only t)
+  (edge-color 0 :type (integer 0 7) :read-only t))
 (defclass guest-memory (remembering-model)
   ((words :initarg :words :reader words)
    (references :accessor references)
+   (color-banks :initform (make-array 8 :initial-element nil) :reader color-banks)
    (copies :initform 0 :reader copy-count)))
 
 ;;; Dispatch tables below name these constants through #., so they must exist
@@ -40,7 +44,8 @@
   (defconstant +record+ 15)
   (defconstant +hash-table+ 16)
   (defconstant +forwarded+ #xffffffffffffffff)
-  (defconstant +free+ #xfffffffffffffffe))
+  (defconstant +free+ #xfffffffffffffffe)
+  (defconstant +pointer-offset-mask+ #x1ffffffffffffff8))
 
 ;;; Address arithmetic is shift/mask, never generic rational division.
 (declaim (inline word-index reference-index))
@@ -49,15 +54,38 @@
 (defun reference-index (address)
   (declare (type fixnum address)) (ash address -4))
 
+(defun make-color-bank (memory count color)
+  (let ((bank (make-array count)))
+    (dotimes (i count bank)
+      (setf (svref bank i) (%reference memory (ash i 4) color)))))
+
+(defun ensure-color-bank (memory color)
+  (declare (type (integer 0 7) color))
+  (let* ((banks (color-banks memory))
+         (bank (svref banks color)))
+    (or bank
+        (setf (svref banks color)
+              (make-color-bank memory (length (references memory)) color)))))
+
+(defun provision-color-banks (memory &optional (colors '(1 2 3)))
+  "Cold-provision preallocated colored reference banks for zero-allocation colored loads."
+  (dolist (color colors memory)
+    (ensure-color-bank memory color)))
+
+(declaim (inline reference-at-color))
+(defun reference-at-color (memory address color)
+  (svref (ensure-color-bank memory color) (reference-index address)))
+
 (defun make-guest-memory (domain bytes &key (class 'guest-memory))
   (unless (and (typep bytes '(integer 16)) (zerop (mod bytes 16)))
     (error "Guest arena size must be a positive multiple of 16"))
-  (let ((memory (make-instance class :domain domain
-                  :words (make-array (word-index bytes) :element-type '(unsigned-byte 64)
-                                                        :initial-element 0))))
-    (setf (references memory) (make-array (reference-index bytes)))
-    (dotimes (i (reference-index bytes) memory)
-      (setf (aref (references memory) i) (%reference memory (ash i 4))))))
+  (let* ((memory (make-instance class :domain domain
+                   :words (make-array (word-index bytes) :element-type '(unsigned-byte 64)
+                                                         :initial-element 0)))
+         (bank0 (make-color-bank memory (reference-index bytes) 0)))
+    (setf (references memory) bank0
+          (svref (color-banks memory) 0) bank0)
+    memory))
 (defun memory-bytes (memory) (* 8 (length (words memory))))
 (defun word-at (memory address) (aref (words memory) (word-index address)))
 (defun (setf word-at) (value memory address)
@@ -69,12 +97,14 @@
         ((characterp value) (logior (ash (char-code value) 3) 3))
         ((typep value '(signed-byte 61)) (ldb (byte 64 0) (ash value 3)))
         ((and (guest-reference-p value) (eq (reference-memory value) memory))
-         (logior (reference-offset value) 1))
+         (logior (ash (the (integer 0 7) (reference-edge-color value)) 61)
+                 (reference-offset value)
+                 1))
         (t (error "Host value cannot enter the guest arena: ~S" value))))
 (defun decode-value (memory word)
   (case (logand word 7)
     (0 (ash (if (logbitp 63 word) (- word (ash 1 64)) word) -3))
-    (1 (reference-at memory (logand word -8)))
+    (1 (reference-at-color memory (logand word +pointer-offset-mask+) (ash word -61)))
     (2 (unless (= word 2) (error "Invalid NIL encoding")) nil)
     (3 (code-char (ash word -3)))
     (6 (unless (= word 6) (error "Invalid T encoding")) t)
@@ -87,10 +117,18 @@
   (cond ((not (guest-reference-p value)) (values nil nil))
         ((eq memory (reference-memory value)) (values (reference-offset value) t))
         (t (error "Foreign guest reference"))))
+(defmethod reference-color ((memory guest-memory) value)
+  (if (and (guest-reference-p value) (eq memory (reference-memory value)))
+      (reference-edge-color value)
+      0))
+(defmethod with-reference-color ((memory guest-memory) value color)
+  (if (and (guest-reference-p value) (eq memory (reference-memory value)))
+      (reference-at-color memory (reference-offset value) color)
+      value))
 (defmethod reference-at ((memory guest-memory) address)
-  (aref (references memory) (reference-index address)))
+  (svref (references memory) (reference-index address)))
 (defmethod rebuild-reference ((memory guest-memory) original address)
-  (declare (ignore original)) (reference-at memory address))
+  (reference-at-color memory address (reference-color memory original)))
 (defmethod object-span ((memory guest-memory) reference)
   (word-at memory (+ (reference-offset reference) 8)))
 (defun object-kind (memory reference)
@@ -100,12 +138,29 @@
 (defmethod load-reference ((memory guest-memory) location)
   (decode-value memory (word-at memory location)))
 (defmethod store-reference ((memory guest-memory) location value)
-  (setf (word-at memory location) (encode-value memory value)))
+  (setf (word-at memory location) (encode-value memory value))
+  value)
+(defmethod load-reference-ordered ((memory guest-memory) location &optional (order :acquire))
+  (let ((value (load-reference memory location)))
+    (memory-fence-primitive order)
+    value))
+(defmethod store-reference-ordered ((memory guest-memory) location value &optional (order :release))
+  (memory-fence-primitive order)
+  (store-reference memory location value))
+(defmethod cas-reference ((memory guest-memory) location expected new &optional (order :acq-rel))
+  (declare (ignore order))
+  (let ((exp-word (the (unsigned-byte 64) (encode-value memory expected)))
+        (new-word (the (unsigned-byte 64) (encode-value memory new))))
+    (declare (type (unsigned-byte 64) exp-word new-word))
+    (let ((prev (cas-u64-vector (words memory) (word-index location) exp-word new-word)))
+      (values (decode-value memory prev) (= prev exp-word)))))
 (defmethod reference-location-address ((memory guest-memory) location) location)
+(defmethod field-reference-location ((memory guest-memory) source-object slot-offset)
+  (+ (reference-offset source-object) slot-offset))
 (defun field (memory reference byte-offset)
-  (load-reference memory (+ (reference-offset reference) byte-offset)))
+  (mutator-load-reference memory (+ (reference-offset reference) byte-offset)))
 (defun (setf field) (value memory reference byte-offset)
-  (mutator-store-reference memory (+ (reference-offset reference) byte-offset) value))
+  (mutator-store-field memory reference byte-offset value))
 
 ;;; Layout: kind (+0), byte span (+8), then payload.
 ;;; - Vectors: untagged length at +16, traced elements at +24..
@@ -143,7 +198,8 @@
     (replace (words memory) (words memory)
              :start1 (word-index destination) :end1 (word-index (+ destination span))
              :start2 (word-index source) :end2 (word-index (+ source span))))
-  (incf (slot-value memory 'copies)))
+  (incf (slot-value memory 'copies))
+  destination)
 (defmethod install-forwarding ((memory guest-memory) reference destination)
   (let ((address (reference-offset reference)))
     (setf (word-at memory address) +forwarded+ (word-at memory (+ address 8)) destination)))

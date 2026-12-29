@@ -1,7 +1,7 @@
 (in-package #:clamsara)
 
 (defclass pending-storage ()
-  ((domain :type (or null protection-domain) :initform nil)))
+  ((domain :type (or null protection-domain) :initform nil :accessor pending-domain)))
 (defgeneric pending-capacity (storage)
   (:documentation "Maximum admitted number of simultaneously pending objects."))
 (defgeneric pending-covers-p (storage allocator)

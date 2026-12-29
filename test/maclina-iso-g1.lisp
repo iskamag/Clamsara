@@ -6,6 +6,8 @@
                     (#:regions #:clamsara.regions)
                     (#:g1 #:clamsara.g1)
                     (#:iso #:clamsara.iso)
+                    (#:c4 #:clamsara.c4)
+                    (#:lxr #:clamsara.lxr)
                     (#:gm #:clamsara.guest-memory)
                     (#:mem #:clamsara.memory-protocol)
                     (#:msim #:clamsara.memory-sim)
@@ -173,16 +175,151 @@
                      (= 777 (guest:record-ref (gethash 'beta m) 0))
                      (= 9 (aref (cdr *c-priv*) 5))))))))
 
-(defun test-maclina-gabriel-on-g1-and-iso ()
-  "Run real Gabriel benchmarks (div2, destru, deriv, takl) on G1, Iso+G1, AND Claimore v2!"
-  (dolist (collector '(:g1 :iso-g1 :claimore))
+(defun test-maclina-iso-dlg-r-multi-actor-cluster ()
+  "Run a real multi-actor Maclina Lisp cluster on Iso+DLG-r (lazy guarded publication):
+  - Producer builds a private graph (parent -> child -> leaf) in :LOCAL regions
+  - Sending to Consumer's public :OLD mailbox writes a color-1 guarded stand-in (NOT eager promote!)
+  - Producer runs independent local GC relocating guarded objects & repairing mailbox slot
+  - Consumer reads inbox & traverses graph in compiled Lisp bytecode, triggering lazy promotion!"
+  (let* ((cluster (guest:make-iso-maclina-cluster :actor-ids '(:producer :consumer)
+                                                  :mode :dlg-r
+                                                  :region-size 16384 :region-count 32
+                                                  :max-local-regions 2))
+         (family (guest:cluster-family cluster))
+         (memory (guest:cluster-memory cluster))
+         (wb (clamsara:model-write-barrier memory))
+         (rb (clamsara:model-read-barrier memory))
+         (pub-roots (iso:iso-dlg-r-roots family))
+         (p (guest:cluster-actor cluster :producer))
+         (c (guest:cluster-actor cluster :consumer)))
+    (adapter:evaluate p
+      '(defun build-lazy-chain ()
+         (dotimes (i 900) (cons i nil))
+         (let* ((leaf (guest:make-record 'leaf 2 909))
+                (child (cons "lazy-child" leaf)))
+           (cons 'lazy-parent child))))
+    (let* ((msg (adapter:evaluate p '(build-lazy-chain)))
+           (child-before (language:cdr-value p msg)))
+      ;; Private before send!
+      (check (not (iso:iso-object-public-p family msg)))
+      (check (not (iso:iso-object-public-p family child-before)))
+      ;; Send stores color-1 guarded stand-in into Consumer's :OLD mailbox WITHOUT eager promotion!
+      (guest:iso-send-value p c msg)
+      (check (plusp (iso:dlg-r-guarded-stores wb)))
+      (check (plusp (iso:dlg-r-published-count pub-roots)))
+      (check (not (iso:iso-object-public-p family msg)))
+      (check (not (iso:iso-object-public-p family child-before)))
+      ;; Independent Producer local GC relocates private guarded objects & repairs mailbox!
+      (guest:cluster-collect-actor cluster :producer)
+      (check (plusp (iso:iso-actor-local-collections (guest:guest-actor p))))
+      ;; Consumer reads inbox & traverses parent -> child -> leaf in compiled Lisp bytecode!
+      (check (adapter:evaluate c
+               '(let* ((top (guest:recv-inbox))
+                       (ch (cdr top))
+                       (lf (cdr ch)))
+                  (and (eq (car top) 'lazy-parent)
+                       (string= (car ch) "lazy-child")
+                       (guest:record-p lf)
+                       (eq (guest:record-tag lf) 'leaf)
+                       (= 909 (guest:record-ref lf 0))))))
+      (check (>= (iso:dlg-r-lazy-promotions rb) 3))
+      ;; Global Full GC across both actors preserves the lazily promoted graph!
+      (guest:cluster-collect-global cluster :major t)
+      (check (adapter:evaluate c
+               '(let* ((top (guest:recv-inbox))
+                       (ch (cdr top))
+                       (lf (cdr ch)))
+                  (and (eq (car top) 'lazy-parent)
+                       (string= (car ch) "lazy-child")
+                       (= 909 (guest:record-ref lf 0)))))))))
+
+(defun test-maclina-c4-and-lxr-deep-workloads ()
+  "Run real compiled Lisp workloads on Maclina + C4 (colored LVB self-healing + relocation)
+and Maclina + LXR (coalescing RC + SATB backup trace cycle reclamation)!"
+  ;; 1. C4: closures, :test 'equal/'eq hash tables, numeric tower, cycles, multiple C4 cycles + live LVB heals!
+  (let* ((client (guest:make-guest-runtime :collector :c4 :region-size 16384 :region-count 24))
+         (family (adapter:runtime-family client))
+         (lvb (c4:c4-barrier family)))
+    (adapter:evaluate client
+      '(progn
+         (defvar *c4-ht* (make-hash-table :test 'equal))
+         (defvar *c4-cyc* (cons 'c4-head nil))
+         (setf (cdr *c4-cyc*) *c4-cyc*)
+         (defvar *c4-fn*
+           (let ((acc (expt 2 70)))
+             (lambda (delta) (+ acc delta))))
+         (dotimes (i 180)
+           (setf (gethash (cons i "c4") *c4-ht*)
+                 (guest:make-record 'c4-rec 2 (+ i 1000))))
+         ;; Heavy cons churn forces multiple full C4 mark + relocate cycles!
+         (dotimes (i 12000) (cons i (cons i nil)))))
+    (check (>= (c4:c4-cycles family) 2))
+    (check (plusp (c4:c4-relocated-objects family)))
+    (check (plusp (c4:c4-reclaimed-regions family)))
+    ;; Incremental C4 mark + live Lisp mutator LVB healing while :MARKING is active!
+    (maclina.vm-cross:call-with-execution
+     (adapter:runtime-execution client)
+     (lambda () (c4:c4-start-mark family (clamsara:collector-domain family))))
+    (check (eq (c4:c4-cycle-phase family) :marking))
+    (check (adapter:evaluate client
+             '(and (= 180 (hash-table-count *c4-ht*))
+                   (eq *c4-cyc* (cdr *c4-cyc*))
+                   (= (+ (expt 2 70) 5) (funcall *c4-fn* 5))
+                   (= 1099 (guest:record-ref (gethash (cons 99 "c4") *c4-ht*) 0)))))
+    (check (plusp (c4:c4-lvb-heals lvb)))
+    (check (plusp (c4:c4-lvb-slot-cas-heals lvb)))
+    ;; Finish incremental cycle cleanly!
+    (maclina.vm-cross:call-with-execution
+     (adapter:runtime-execution client)
+     (lambda ()
+       (let ((dom (clamsara:collector-domain family)))
+         (c4:c4-finish-mark family dom)
+         (c4:c4-finish-relocate family dom))))
+    (check (eq (c4:c4-cycle-phase family) :idle))
+    (check (adapter:evaluate client
+             '(and (= 180 (hash-table-count *c4-ht*))
+                   (eq *c4-cyc* (cdr *c4-cyc*))
+                   (= 1150 (guest:record-ref (gethash (cons 150 "c4") *c4-ht*) 0))))))
+
+  ;; 2. LXR: immediate acyclic RC reclamation + unreachable cyclic graph reclamation via SATB backup trace!
+  (let* ((client (guest:make-guest-runtime :collector :lxr :region-size 16384 :region-count 24))
+         (family (adapter:runtime-family client)))
+    (adapter:evaluate client
+      '(progn
+         (defvar *lxr-live* (make-hash-table :test 'equal))
+         (dotimes (i 120)
+           (setf (gethash (cons i "lxr") *lxr-live*) (guest:make-record 'lxr-rec 2 (* i 7))))
+         ;; Heavy acyclic churn triggers automatic LXR coalescing RC pauses!
+         (dotimes (i 9000) (cons i nil))
+         ;; Build 300 unreachable cyclic 2-node graphs (cannot be reclaimed by RC alone!).
+         (dotimes (i 300)
+           (let ((a (cons i nil)) (b (cons (+ i 1000) nil)))
+             (setf (cdr a) b (cdr b) a)))))
+    (adapter:collect-runtime client :major nil)
+    (check (plusp (lxr:lxr-rc-pauses family)))
+    (check (plusp (lxr:lxr-rc-reclaimed family)))
+    ;; Now run LXR SATB backup trace (major): must reclaim the 600 unreachable cyclic conses!
+    (adapter:collect-runtime client :major t)
+    (check (plusp (lxr:lxr-backup-traces family)))
+    (check (>= (lxr:lxr-cycle-reclaimed family) 600))
+    (check (adapter:evaluate client
+             '(and (= 120 (hash-table-count *lxr-live*))
+                   (= 700 (guest:record-ref (gethash (cons 100 "lxr") *lxr-live*) 0)))))))
+
+(defun test-maclina-gabriel-across-all-7-collectors ()
+  "Run real unmodified Gabriel benchmarks (takl, div2, destru, deriv, dderiv, frpoly)
+across ALL 7 collectors (:genimmix, :g1, :iso-g1, :iso-dlg-r, :claimore, :c4, :lxr)!"
+  (dolist (collector '(:genimmix :g1 :iso-g1 :iso-dlg-r :claimore :c4 :lxr))
     (dolist (program '(("takl" "TESTTAKL") ("div2" "TESTDIV2")
-                       ("destru" "TESTDESTRU") ("deriv" "TESTDERIV")))
+                       ("destru" "TESTDESTRU") ("deriv" "TESTDERIV")
+                       ("dderiv" "TESTDDERIV") ("frpoly" "TESTFRPOLY-1")))
       (destructuring-bind (name entry-name) program
-        (let* ((*package* (make-package (gensym "G1-GABRIEL-") :use '(:cl)))
+        (let* ((*package* (make-package (gensym "ALL7-GABRIEL-") :use '(:cl)))
                (entry (intern entry-name))
                (path (asdf:system-relative-pathname :clamsara (format nil "bench/gabriel/reference/~A.cl" name)))
-               (client (guest:make-guest-runtime :collector collector :region-size 16384 :region-count 32))
+               (client (guest:make-guest-runtime :collector collector
+                                                 :mature-bytes (* 16 32768)
+                                                 :region-size 16384 :region-count 32))
                (expected
                  (let ((*standard-output* (make-broadcast-stream)) (*trace-output* (make-broadcast-stream)))
                    (load path) (funcall entry))))
@@ -195,6 +332,10 @@
                    (check (clamsara.guest-runtime-tests:matches-host-value-p client actual expected))
                    (when (eq collector :iso-g1)
                      (check (zerop (iso:iso-verify-strong-dlg (adapter:runtime-family client)))))
+                   (when (and (eq collector :iso-dlg-r) (string= name "dderiv"))
+                     (let ((mem (adapter:runtime-memory client)))
+                       (check (plusp (iso:dlg-r-guarded-stores (clamsara:model-write-barrier mem))))
+                       (check (plusp (iso:dlg-r-lazy-promotions (clamsara:model-read-barrier mem))))))
                    (when (eq collector :claimore)
                      (check (zerop (clamsara.claimore:claimore-verify-invariants
                                     (adapter:runtime-family client) :check-exact-rc t))))))
@@ -203,8 +344,8 @@
 (defun test-maclina-adversarial-regressions ()
   "Regression tests for Maclina hash-table GC-move safety (C6), uninterned symbol isolation (C7),
 and Iso+G1 foreign-send rejection (M1) + post-Full-GC privacy preservation (H1)."
-  ;; 1. C6: Guest hash-table EQUAL lookup on cons keys AND record identity keys across moving GC!
-  (dolist (collector '(:genimmix :g1 :iso-g1 :claimore))
+  ;; 1. C6: Guest hash-table EQUAL lookup on cons keys AND record identity keys across ALL 7 collectors!
+  (dolist (collector '(:genimmix :g1 :iso-g1 :iso-dlg-r :claimore :c4 :lxr))
     (let ((client (guest:make-guest-runtime :collector collector :region-size 16384 :region-count 24)))
       (adapter:evaluate client '(defun churn-ht () (dotimes (i 2500) (cons i (cons i nil)))))
       (adapter:evaluate client '(defvar *ht* (make-hash-table :test 'equal)))
@@ -250,9 +391,9 @@ and Iso+G1 foreign-send rejection (M1) + post-Full-GC privacy preservation (H1).
       (check (zerop (iso:iso-verify-strong-dlg family))))))
 
 (defun test-maclina-livelock-free-rehash-across-collectors ()
-  "Regression (P0-3): 2,000-entry record-key hash table survives moving GCs across all
-collectors (:genimmix, :g1, :iso-g1, :claimore) with 0-alloc in-place rehash (no livelock)."
-  (dolist (collector '(:genimmix :g1 :iso-g1 :claimore))
+  "Regression (P0-3): 2,000-entry record-key hash table survives moving GCs across ALL 7
+collectors (:genimmix, :g1, :iso-g1, :iso-dlg-r, :claimore, :c4, :lxr) with 0-alloc in-place rehash."
+  (dolist (collector '(:genimmix :g1 :iso-g1 :iso-dlg-r :claimore :c4 :lxr))
     (let ((client (guest:make-guest-runtime :collector collector
                                             :nursery-bytes 32768 :mature-bytes (* 32 32768)
                                             :region-size 32768 :region-count 48)))
@@ -330,8 +471,10 @@ non-canonical extents."
   (let ((*checks* 0))
     (test-maclina-g1-hash-tables-satb-and-humongous)
     (test-maclina-iso-g1-multi-actor-cluster)
-    (test-maclina-gabriel-on-g1-and-iso)
+    (test-maclina-iso-dlg-r-multi-actor-cluster)
+    (test-maclina-c4-and-lxr-deep-workloads)
+    (test-maclina-gabriel-across-all-7-collectors)
     (test-maclina-adversarial-regressions)
     (test-maclina-livelock-free-rehash-across-collectors)
     (test-colored-raw-word-model-high-half-va)
-    (report "Maclina real-workload simulator on G1 and Iso+G1")))
+    (report "Maclina real-workload simulator across all 7 collectors")))

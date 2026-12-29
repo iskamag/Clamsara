@@ -52,15 +52,22 @@
               (flet ((bench ()
                        (promotion-bench (if configured "configured" "clos") run reset prepare verify
                                         count resident mixed)))
-                (if configured (call-with-poisoned-selectors unit #'bench) (bench))))))))))
+                (if configured (snowgrave:call-with-poisoned-selectors unit #'bench) (bench))))))))))
 
 (let* ((entries '(clamsara.promotion-entry::make-case clamsara.promotion-entry::prepare
                   clamsara.promotion-entry::run clamsara.promotion-entry::verify))
-       (files (append (source-files (asdf:find-system :clamsara))
+       (files (append (list (asdf:system-relative-pathname :clamsara "memory/package.lisp")
+                            (asdf:system-relative-pathname :clamsara "memory/protocol.lisp"))
+                      (source-files (asdf:find-system :clamsara/strata-protocol))
+                      (source-files (asdf:find-system :clamsara/strata))
+                      (source-files (asdf:find-system :clamsara))
                       (source-files (asdf:find-system :clamsara/word-memory))
                       (list (asdf:system-relative-pathname :clamsara "tools/genimmix-promotion-entry.lisp"))))
        (unit (snowgrave:close-source-unit (list :forms (read-forms files))
                :unit-name :promotion-performance :entries entries
+               :universe '(null)
+               :external-operations '(clamsara.memory-protocol:cas-u64-vector
+                                      clamsara.memory-protocol:memory-fence-primitive)
                :external-domains
                '((clamsara.promotion-entry::make-case (fixnum fixnum))
                  (clamsara.promotion-entry::prepare (clamsara:genimmix clamsara:vector-roots

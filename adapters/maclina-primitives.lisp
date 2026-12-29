@@ -24,7 +24,7 @@
 
 ;;; Numeric operator tables & zero-consing 1/2-arg immediate fixnum adapter.
 (defparameter *numeric-value-ops*
-  '(+ - * / 1+ 1- mod rem abs min max expt sqrt ash logand logior logxor lognot))
+  '(+ - * / 1+ 1- mod rem abs min max expt sqrt sin cos ash logand logior logxor lognot))
 (defparameter *numeric-predicate-ops*
   '(= /= < > <= >= zerop plusp minusp oddp evenp))
 (defparameter *numeric-two-value-ops*
@@ -160,13 +160,36 @@
     (cons 'make-array
           (lambda (dimension &rest keys)
             (unless (evenp (length keys)) (error "Odd number of array options"))
-            (let ((initial nil))
+            (let ((initial nil) (contents nil) (contents-p nil))
               (loop for (key value) on keys by #'cddr do
                 (case (source-symbol client key)
                   (:initial-element (setf initial value))
-                  (:element-type (unless (eq value t) (error "Specialized arrays are not yet implemented")))
+                  (:initial-contents (setf contents value contents-p t))
+                  (:element-type
+                   (unless (or (eq value t)
+                               (and (eql (guest-kind client value) gm:+symbol+)
+                                    (member (source-symbol client value)
+                                            '(single-float double-float float fixnum))))
+                     (error "Unsupported array element-type")))
                   (otherwise (error "Unsupported array option"))))
-              (make-vector client dimension initial))))
+              (if (not contents-p)
+                  (make-vector client dimension initial)
+                  (with-guest-roots client ((src contents) (vec nil))
+                    (setf vec (make-vector client dimension nil))
+                    (cond
+                      ((or (null src) (language:cons-value-p client src))
+                       (loop for tail = src then (language:cdr-value client tail)
+                             for i from 0 below dimension
+                             do (unless (language:cons-value-p client tail)
+                                  (error "INITIAL-CONTENTS shorter than array dimension"))
+                                (setf (vector-ref client vec i) (language:car-value client tail))))
+                      ((eql (guest-kind client src) gm:+vector+)
+                       (unless (= (vector-length client src) dimension)
+                         (error "INITIAL-CONTENTS length mismatch"))
+                       (dotimes (i dimension)
+                         (setf (vector-ref client vec i) (vector-ref client src i))))
+                      (t (error "Unsupported INITIAL-CONTENTS sequence")))
+                    vec)))))
     (cons 'svref (lambda (array index) (vector-ref client array index)))
     (cons '(setf svref) (lambda (value array index) (setf (vector-ref client array index) value)))
     (cons 'aref (lambda (array index) (vector-ref client array index)))
@@ -191,6 +214,8 @@
                 (dotimes (i length string) (setf (string-ref client string i) initial))))))
     (cons 'char (lambda (string index) (string-ref client string index)))
     (cons '(setf char) (lambda (value string index) (setf (string-ref client string index) value)))
+    (cons 'schar (lambda (string index) (string-ref client string index)))
+    (cons '(setf schar) (lambda (value string index) (setf (string-ref client string index) value)))
     (cons 'char= (lambda (a b) (char= a b)))
     (cons 'string= (lambda (a b) (guest-string= client a b))))))
 
@@ -210,10 +235,34 @@
             (if (or (null symbol) (eq symbol t)) (import-package client (find-package :cl))
                 (field client (check-kind client symbol gm:+symbol+) 32))))
     (cons 'functionp (lambda (object) (eql (guest-kind client object) gm:+function+)))
-    (cons 'equal (lambda (a b) (guest-equal client a b))))))
+    (cons 'equal (lambda (a b) (guest-equal client a b)))
+    (cons 'gensym
+          (lambda (&optional (prefix "G"))
+            (let* ((pfx (cond ((stringp prefix) prefix)
+                              ((eql (guest-kind client prefix) gm:+string+)
+                               (with-output-to-string (s)
+                                 (dotimes (i (string-length client prefix))
+                                   (write-char (string-ref client prefix i) s))))
+                              (t "G")))
+                   (n (incf (guest-gensym-counter client))))
+              (import-symbol client (make-symbol (format nil "~A~D" pfx n))))))
+    (cons 'gentemp
+          (lambda (&optional (prefix "T"))
+            (let* ((pfx (cond ((stringp prefix) prefix)
+                              ((eql (guest-kind client prefix) gm:+string+)
+                               (with-output-to-string (s)
+                                 (dotimes (i (string-length client prefix))
+                                   (write-char (string-ref client prefix i) s))))
+                              (t "T")))
+                   (n (incf (guest-gentemp-counter client))))
+              (import-symbol client (make-symbol (format nil "~A~D" pfx n))))))
+    (cons 'princ
+          (lambda (value &optional (stream *standard-output*))
+            (write-guest client value stream) value)))))
 
 (defun install-numeric-primitives (client)
   (let ((env (language:environment client)))
+    (clostrum:make-variable client env 'pi (make-guest-double-float client pi))
     (dolist (op '(ash logand logior logxor lognot))
       (setf (clostrum:fdefinition client env op) (fdefinition op))))
   (install-primitive-table
@@ -308,7 +357,10 @@
                             (setf (guest-gethash client key ht default) val)))
     (cons 'remhash (lambda (key ht) (guest-remhash client key ht)))
     (cons 'clrhash (lambda (ht) (guest-clrhash client ht)))
-    (cons 'recv-inbox (lambda () (aref (guest-inbox client) 0))))))
+    (cons 'recv-inbox
+          (lambda ()
+            (let ((mb (svref (guest-mailbox client) 0)))
+              (if mb (field client mb 16) (aref (guest-inbox client) 0))))))))
 
 (defun install-guest-primitives (client)
   (install-array-and-string-primitives client)

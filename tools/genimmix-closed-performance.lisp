@@ -28,15 +28,24 @@
   '((clamsara:collector clamsara::domain)
     (clamsara:precise-collector clamsara::model)
     (clamsara:genimmix clamsara::nursery clamsara::mature clamsara::barrier
-                       clamsara::mature-marks clamsara::nursery-marks)
+                       clamsara::mature-marks clamsara::nursery-marks
+                       clamsara::forwarding clamsara::promoted-blocks)
     (clamsara:bounded-marking clamsara::work)
     (clamsara:region-pending-storage clamsara::model clamsara::gray)
-    (clamsara::index-set clamsara::root clamsara::leaf)
-    (clamsara::index-set-level clamsara::parent clamsara::child)
+    (clamsara::index-set clamsara::summary)
+    (clamsara.strata:radix-summary-stratum clamsara.strata::backing
+                                           clamsara.strata::leaf
+                                           clamsara.strata::root)
+    (clamsara.strata::radix-summary-level clamsara.strata::parent clamsara.strata::child)
+    (clamsara:in-header-forwarding clamsara::model)
+    (clamsara:bit-marks clamsara::stratum)
+    (clamsara:immix-allocator clamsara::starts-stratum clamsara::lines-stratum
+                              clamsara::live-lines-stratum clamsara::candidates-stratum)
+    (clamsara::immix-region-barrier clamsara::dirty)
     (clamsara:allocator clamsara::model clamsara::requests)
     (clamsara:object-model clamsara::domain)
     (clamsara:write-barrier clamsara::allocator)
-    (clamsara:remembering-model clamsara::cards)))
+    (clamsara:remembering-model clamsara::cards clamsara::read-barrier)))
 
 (defun sample (run rounds &optional require-zero-allocation)
   (multiple-value-bind (scans copies) (funcall run)
@@ -84,22 +93,7 @@
     (funcall verify)))
 
 (defun call-with-poisoned-selectors (unit thunk)
-  ;; Diagnostic independence check: configured functions must not invoke the
-  ;; source-core generic or physical-slot selectors. Use retained compiler
-  ;; plans to cover generated readers/setters as well as explicit generics.
-  (let* ((plan (snowgrave::closed-unit-plan unit))
-         (names (remove-duplicates
-                 (append (mapcar #'snowgrave::generic-plan-name (snowgrave::unit-plan-generics plan))
-                         (mapcar #'snowgrave::slot-plan-name (snowgrave::unit-plan-slots plan))) :test #'equal))
-         (originals (mapcar (lambda (name) (cons name (fdefinition name))) names)))
-    (unwind-protect
-         (progn
-           (dolist (name names)
-             (setf (fdefinition name)
-                   (lambda (&rest arguments) (declare (ignore arguments))
-                     (error "Configured execution reached a source-core selector"))))
-           (funcall thunk))
-      (dolist (pair originals) (setf (fdefinition (car pair)) (cdr pair))))))
+  (snowgrave:call-with-poisoned-selectors unit thunk))
 
 (defun run-case (unit heap count major-p defragment)
   (let ((entry (if major-p 'clamsara.performance-entry:run-major 'clamsara.performance-entry:run-minor)))
@@ -121,7 +115,7 @@
       (let ((run (snowgrave:bind-entry unit entry (list family roots) :roles *roles*))
             (verify (snowgrave:bind-entry unit 'clamsara.performance-entry:verify-case
                                           (list family roots count) :roles *roles*)))
-        (call-with-poisoned-selectors unit
+        (snowgrave:call-with-poisoned-selectors unit
           (lambda () (bench run verify "configured" heap count major-p defragment)))))))
 
 (defun main ()

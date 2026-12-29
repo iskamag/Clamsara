@@ -1,11 +1,12 @@
 (in-package #:clamsara.g1)
 
-;;; Full STW G1 Collection (decomposed into 4 small helpers — zero inline conditional duplication)
+;;; Full STW G1 Collection (4 clean stages over pure AMOP phase visitors)
 
 (defgeneric g1-full-gc-region-survived (family region)
   (:documentation "Finalize a non-empty non-humongous region surviving Full GC mark+sweep."))
 (defmethod g1-full-gc-region-survived ((family g1-collector) region)
-  (setf (region-role region) :old (region-live-bytes region) (region-marked-bytes region)))
+  (setf (region-role region) :old
+        (region-live-bytes region) (region-marked-bytes region)))
 
 (defgeneric g1-full-gc-after-sweep (family)
   (:documentation "Hook called after Full GC sweep (e.g. DLG-r cleans entries whose referents became public/free)."))
@@ -17,82 +18,92 @@
 (defparameter *g1-satb-discard-visitor* (make-instance 'g1-satb-discard-visitor))
 
 (defun %g1-full-gc-reset (family)
-  (let* ((rspace (g1-space family)) (regions (region-space-regions rspace))
-         (barrier (g1-barrier-of family)) (dc (g1-barrier-dirty-cards barrier)))
+  (let* ((rspace (g1-space family))
+         (barrier (g1-barrier-of family))
+         (buf (g1-barrier-satb-buffer barrier)))
     (setf (g1-barrier-marking-active-p barrier) nil
           (g1-barrier-dirty-queue-count barrier) 0
-          (g1-marking-state family) :idle (g1-mixed-pending-p family) nil
-          (g1-current-eden family) nil (g1-current-survivor family) nil (g1-current-old family) nil
-          (region-space-tlab-region rspace) nil
-          (slot-value family 'cond-mode) :full)
-    (let ((buf (g1-barrier-satb-buffer barrier)))
-      (unless (satb-buffer-empty-p buf)
-        (flush-satb-buffer-to-visitor buf *g1-satb-discard-visitor*)))
-    (when (eq (stratum-phase dc) :open) (seal-stratum dc))
-    (stratum-clear dc)
+          (g1-marking-state family) :idle
+          (g1-mixed-pending-p family) nil
+          (g1-current-eden family) nil
+          (g1-current-survivor family) nil
+          (g1-current-old family) nil
+          (region-space-tlab-region rspace) nil)
+    (unless (satb-buffer-empty-p buf)
+      (flush-satb-buffer-to-visitor buf *g1-satb-discard-visitor*))
+    (reset-shared-stratum (g1-barrier-dirty-cards barrier))
     (reset-pending (g1-mark-pool family))
     (clear-next-marks rspace)
-    (dotimes (i (length regions))
-      (let ((r (region-at regions i)))
-        (setf (region-marked-bytes r) 0 (region-card-overflow-p r) nil
-              (region-in-cset-p r) nil (region-evac-failed-p r) nil)))))
+    (do-regions (r rspace)
+      (setf (region-marked-bytes r) 0
+            (region-card-overflow-p r) nil
+            (region-in-cset-p r) nil
+            (region-evac-failed-p r) nil))))
 
 (defun %g1-full-gc-mark (family roots)
-  (let ((pool (g1-mark-pool family)) (mvis (slot-value family 'mark-visitor))
-        (*g1-mark-packet* nil) (*g1-mark-packet-bound-p* t) (*g1-mark-full-p* t))
+  (let ((pool (g1-mark-pool family))
+        (fvis (%g1-full-mark-visitor family))
+        (*g1-mark-packet* nil)
+        (*g1-mark-packet-bound-p* t))
     (unwind-protect
          (progn
-           (map-root-references roots mvis)
-           (g1-drain-all-mark-work family t)
+           (map-root-references roots fvis)
+           (g1-drain-all-mark-work family fvis nil)
            (let ((conds (g1-conditionals family)))
-             (when conds (resolve-conditionals-for-collector conds family))))
+             (when conds (resolve-conditionals-for-collector conds fvis))))
       (setf *g1-mark-packet* (pool-flush-packet pool *g1-mark-packet*)))))
 
 (defun %g1-full-gc-sweep (family)
-  (let* ((rspace (g1-space family)) (regions (region-space-regions rspace))
+  (let* ((rspace (g1-space family))
          (gshift (region-space-grain-shift rspace)))
     (declare (type fixnum gshift))
-    (dotimes (i (length regions))
-      (let* ((r (region-at regions i)) (role (region-role r)))
+    (do-regions (r rspace)
+      (let ((role (region-role r)))
         (cond
           ((or (eq role :free) (eq role :humongous-cont)) nil)
           ((eq role :humongous-start)
            (if (next-mark-bit-p rspace (region-base r))
                (setf (region-live-bytes r) (region-marked-bytes r))
-               (progn (%g1-stat-inc family +g1-stat-humongous+) (release-region rspace r))))
+               (progn
+                 (%g1-stat-inc family +g1-stat-humongous+)
+                 (release-region rspace r))))
           (t
-           (let ((starts (region-starts r)) (rbase (region-base r)))
-             (loop for idx = (host-bit-stratum-next-one starts 0)
-                     then (host-bit-stratum-next-one starts (1+ (the fixnum idx)))
-                   while idx do
-               (let ((addr (+ rbase (ash (the fixnum idx) gshift))))
-                 (unless (next-mark-bit-p rspace addr) (region-clear-start rspace r addr)))))
+           (let ((rbase (region-base r)))
+             (do-set-bits (idx (region-starts r))
+               (let ((addr (+ rbase (ash idx gshift))))
+                 (unless (next-mark-bit-p rspace addr)
+                   (region-clear-start rspace r addr)))))
            (if (zerop (region-allocated-objects r))
                (release-region rspace r)
                (g1-full-gc-region-survived family r))))))))
 
 (defun %g1-full-gc-compact (family roots)
-  (let* ((rspace (g1-space family)) (regions (region-space-regions rspace))
-         (scratch (slot-value family 'cset-scratch)) (fwd (g1-forwarding family))
+  (let* ((rspace (g1-space family))
+         (scratch (%g1-cset-scratch family))
+         (fwd (g1-forwarding family))
          (compact-count 0))
-    (declare (type simple-vector regions scratch) (type fixnum compact-count))
-    (when (zerop (region-space-free-count rspace)) (return-from %g1-full-gc-compact (values)))
-    (dotimes (i (length regions))
-      (let ((r (region-at regions i)))
-        (when (and (eq (region-role r) :old) (< (region-live-bytes r) (region-space-size rspace)))
-          (setf (svref scratch compact-count) r) (incf compact-count))))
-    (when (zerop compact-count) (return-from %g1-full-gc-compact (values)))
-    (setf (slot-value family 'evac-work-count) 0 (slot-value family 'evac-work-overflow) nil
-          (slot-value family 'evac-failed-any) nil (slot-value family 'scanning-region) nil
-          (slot-value family 'cond-mode) :evac)
-    (dotimes (i compact-count) (setf (region-in-cset-p (region-at scratch i)) t))
+    (declare (type simple-vector scratch) (type fixnum compact-count))
+    (when (zerop (region-space-free-count rspace))
+      (return-from %g1-full-gc-compact (values)))
+    (do-regions (r rspace)
+      (when (and (eq (region-role r) :old)
+                 (< (region-live-bytes r) (region-space-size rspace)))
+        (setf (svref scratch compact-count) r)
+        (incf compact-count)))
+    (when (zerop compact-count)
+      (return-from %g1-full-gc-compact (values)))
+    (setf (%g1-evac-work-count family) 0
+          (%g1-evac-work-overflow family) nil
+          (%g1-evac-failed-any family) nil
+          (%g1-scanning-region family) nil)
+    (dotimes (i compact-count)
+      (setf (region-in-cset-p (region-at scratch i)) t))
     (map-root-references roots family)
     (let ((conds (g1-conditionals family)))
       (when conds (conditionals-map-support-roots conds (collector-model family) family)))
-    (dotimes (i (length regions))
-      (let ((r (region-at regions i)))
-        (unless (or (region-in-cset-p r) (eq (region-role r) :free) (eq (region-role r) :humongous-cont))
-          (map-region-card-objects rspace r (region-base r) (region-limit r) family))))
+    (do-regions (r rspace)
+      (unless (or (region-in-cset-p r) (eq (region-role r) :free) (eq (region-role r) :humongous-cont))
+        (map-region-card-objects rspace r (region-base r) (region-limit r) family)))
     (g1-drain-evac-work family)
     (let ((conds (g1-conditionals family)))
       (when conds (conditionals-repair-forwarded conds (collector-model family) fwd)))
@@ -103,9 +114,9 @@
         (if (region-evac-failed-p r)
             (g1-finalize-evac-failed-region family r)
             (release-region rspace r))))
-    (when (slot-value family 'evac-failed-any)
-      (stratum-clear (slot-value family 'evac-failed-bits))
-      (setf (slot-value family 'evac-failed-any) nil))))
+    (when (%g1-evac-failed-any family)
+      (stratum-clear (%g1-evac-failed-bits family))
+      (setf (%g1-evac-failed-any family) nil))))
 
 (defmethod collect-major-body ((family g1-collector) roots)
   (%g1-full-gc-reset family)
@@ -117,12 +128,12 @@
   (let ((rspace (g1-space family)))
     (clear-prev-marks rspace)
     (clear-next-marks rspace)
-    (g1-rebuild-rsets-for-space rspace (slot-value family 'rset-builder)))
+    (g1-rebuild-rsets-for-space rspace (%g1-rset-builder family)))
   (%g1-stat-inc family +g1-stat-full+))
 
 (defun g1-rebuild-rsets (family)
-  (g1-rebuild-rsets-for-space (g1-space family) (slot-value family 'rset-builder)))
+  (g1-rebuild-rsets-for-space (g1-space family) (%g1-rset-builder family)))
 
 (defun g1-rebuild-region-rsets (family region)
   (map-region-card-objects (g1-space family) region (region-base region) (region-limit region)
-                           (slot-value family 'rset-builder)))
+                           (%g1-rset-builder family)))

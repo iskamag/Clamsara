@@ -1,17 +1,19 @@
 (defpackage #:clamsara.maclina-guest
   (:use #:cl #:clamsara #:clamsara.threst-hosted #:clamsara.concurrency
-        #:clamsara.regions #:clamsara.g1 #:clamsara.iso #:clamsara.claimore)
+        #:clamsara.regions #:clamsara.g1 #:clamsara.iso #:clamsara.claimore
+        #:clamsara.c4 #:clamsara.lxr)
   (:local-nicknames (#:gm #:clamsara.guest-memory)
                     (#:language #:clamsara.lisp-client)
                     (#:adapter #:clamsara.maclina)
                     (#:vm #:maclina.vm-cross)
                     (#:machine #:maclina.machine))
-  (:export #:guest-runtime #:make-guest-runtime #:write-guest #:guest-kind
-           #:guest-actor #:guest-nursery #:guest-inbox #:iso-maclina-cluster #:make-iso-maclina-cluster
+  (:export #:guest-runtime #:make-guest-runtime #:make-guest-collector-heap
+           #:write-guest #:guest-kind
+           #:guest-actor #:guest-nursery #:guest-inbox #:guest-mailbox
+           #:iso-maclina-cluster #:make-iso-maclina-cluster #:cluster-mode
            #:cluster-family #:cluster-memory #:cluster-domain #:cluster-actors
            #:cluster-actor #:iso-send-value #:cluster-collect-actor #:cluster-collect-global
-           #:make-record #:record-p #:record-tag #:record-length #:record-ref #:recv-inbox
-           #:guest-collector-reserve #:guest-collector-refill))
+           #:make-record #:record-p #:record-tag #:record-length #:record-ref #:recv-inbox))
 (in-package #:clamsara.maclina-guest)
 
 (defclass guest-shared-tables ()
@@ -28,11 +30,15 @@
    (shared-tables :initarg :shared-tables :initform (make-instance 'guest-shared-tables)
                   :reader guest-shared-tables)
    (inbox :initform (vector nil) :reader guest-inbox)
+   (mailbox :initform (vector nil) :reader guest-mailbox)
    (roots :initform nil :accessor guest-roots)
    ;; Preallocated shadow root stack for 0-byte host-consing GC root protection.
    (root-stack :initform (make-array 4096 :initial-element nil) :reader guest-root-stack)
    (root-sp :initform 0 :accessor guest-root-sp)
    (constant-names :initform (vector nil nil) :reader constant-names)
+   (constant-plists :initform (vector nil nil) :reader constant-plists)
+   (gensym-counter :initform 0 :accessor guest-gensym-counter)
+   (gentemp-counter :initform 0 :accessor guest-gentemp-counter)
    (programs :initform (make-array 64 :adjustable t :fill-pointer 0) :reader programs)
    (program-ids :initform (make-hash-table :test #'eq) :reader program-ids)
    (modules :initform (make-hash-table :test #'eq) :reader source-modules)
@@ -51,33 +57,10 @@
 (defclass guest-memory (gm:guest-memory)
   ((shared-tables :initarg :shared-tables :initform nil :accessor memory-shared-tables)))
 
-(defun read-interned-symbol-entry (memory reference)
-  "If REFERENCE is an interned guest symbol, return its shared-symbol-info entry."
-  (when (= (gm:object-kind memory reference) gm:+symbol+)
-    (let ((tables (memory-shared-tables memory)))
-      (when tables
-        (let* ((index (gm:word-at memory (+ (gm:reference-offset reference) 16)))
-               (entry (aref (shared-symbol-info tables) index)))
-          (when (symbol-package (aref entry 0))
-            entry))))))
-
-(defmethod install-forwarding :before ((memory guest-memory) reference destination)
-  ;; Keep interned-symbol weak identity cache updated across moving collections.
-  ;; Uninterned symbols stay strictly per-actor to prevent cross-actor leaks.
-  (let ((entry (read-interned-symbol-entry memory reference)))
-    (when entry
-      (setf (aref entry 1) (reference-at memory destination)))))
-
-(defmethod try-install-forwarding :around ((memory guest-memory) reference destination)
-  ;; Hook TRY-INSTALL-FORWARDING directly as well so interned symbol caches stay
-  ;; consistent even if TRY-INSTALL-FORWARDING does not delegate to INSTALL-FORWARDING.
-  (let ((entry (read-interned-symbol-entry memory reference)))
-    (multiple-value-bind (winner won) (call-next-method)
-      (when (and won entry)
-        (setf (aref entry 1) (reference-at memory winner)))
-      (values winner won))))
-
 (defmethod adapter:copy-count ((memory guest-memory)) (gm:copy-count memory))
+
+(defun guest-mutator-context (client)
+  (or (guest-actor client) (guest-nursery client)))
 
 (defmethod vm:map-client-roots :after ((client guest-runtime) visitor)
   (let ((stack (guest-root-stack client))
@@ -86,47 +69,53 @@
   (dolist (roots (guest-roots client))
     (dotimes (i (length roots)) (vm:visit-root visitor roots i)))
   (vm:visit-root visitor (guest-inbox client) 0)
-  (dotimes (i 2) (vm:visit-root visitor (constant-names client) i))
-  (loop for root across (package-roots client) do (vm:visit-root visitor root 0)))
+  (vm:visit-root visitor (guest-mailbox client) 0)
+  (dotimes (i 2)
+    (vm:visit-root visitor (constant-names client) i)
+    (vm:visit-root visitor (constant-plists client) i))
+  (loop for root across (package-roots client) do (vm:visit-root visitor root 0))
+  ;; Interned symbols are already kept alive by package-roots; visiting their
+  ;; cache slots lets every moving collector (including C4 off-heap forwarding)
+  ;; relocate and recolor cached symbols cleanly without forwarding hooks.
+  (loop for entry across (symbol-info client)
+        when (and (symbol-package (svref entry 0)) (svref entry 1))
+        do (vm:visit-root visitor entry 1)))
 
 (defun hosted-idle-p (client)
-  "True when the client's collector is not failed and its protection domain has no active stop."
-  (let* ((family (adapter:runtime-family client))
-         (domain (collector-domain family)))
+  "True when the client's collector is not failed and its protection domain is idle."
+  (let ((family (adapter:runtime-family client)))
     (and (not (eq (collector-phase family) :failed))
-         (cond
-           ((typep domain 'hosted-domain) (eq (hosted-state domain) :idle))
-           ((typep domain 'scoped-protection-domain)
-            (and (null (domain-owner domain))
-                 (zerop (domain-active-stop-count domain))))
-           (t (null (domain-owner domain)))))))
+         (domain-idle-p (collector-domain family)))))
+
+(defmacro with-shadow-root-frame ((client stack-var base-var count) &body body)
+  "Reserve COUNT contiguous slots on CLIENT's preallocated shadow root stack with 0 B host consing."
+  (let ((cvar (gensym "CLIENT"))
+        (nvar (gensym "COUNT")))
+    `(let* ((,cvar ,client)
+            (,nvar ,count)
+            (,stack-var (guest-root-stack ,cvar))
+            (,base-var (guest-root-sp ,cvar)))
+       (declare (type simple-vector ,stack-var) (type fixnum ,base-var ,nvar))
+       (when (> (+ ,base-var ,nvar) (length ,stack-var))
+         (error "Guest shadow root stack overflow"))
+       (setf (guest-root-sp ,cvar) (+ ,base-var ,nvar))
+       (unwind-protect (progn ,@body)
+         (when (hosted-idle-p ,cvar)
+           (fill ,stack-var nil :start ,base-var :end (+ ,base-var ,nvar))
+           (setf (guest-root-sp ,cvar) ,base-var))))))
 
 (defmacro with-guest-roots (client bindings &body body)
-  "Zero-host-consing GC root frame on CLIENT's preallocated shadow root stack.
-BINDINGS is a list of (var init-form) pairs; each VAR is bound via SYMBOL-MACROLET
-to its live root-stack slot so moving GCs update it transparently with 0 B host consing."
-  (let ((cvar (gensym "CLIENT"))
-        (svar (gensym "STACK"))
+  "Zero-host-consing GC root frame on CLIENT's preallocated shadow root stack."
+  (let ((svar (gensym "STACK"))
         (bvar (gensym "BASE"))
         (n (length bindings)))
-    `(let* ((,cvar ,client)
-            (,svar (guest-root-stack ,cvar))
-            (,bvar (guest-root-sp ,cvar)))
-       (declare (type simple-vector ,svar) (type fixnum ,bvar))
-       (when (> (+ ,bvar ,n) (length ,svar))
-         (error "Guest shadow root stack overflow"))
-       (setf (guest-root-sp ,cvar) (+ ,bvar ,n))
-       (unwind-protect
-            (progn
-              ,@(loop for (var init) in bindings for k from 0
-                      collect `(setf (svref ,svar (+ ,bvar ,k)) ,init))
-              (symbol-macrolet
-                  ,(loop for (var nil) in bindings for k from 0
-                         collect `(,var (svref ,svar (+ ,bvar ,k))))
-                ,@body))
-         (when (hosted-idle-p ,cvar)
-           (fill ,svar nil :start ,bvar :end (+ ,bvar ,n))
-           (setf (guest-root-sp ,cvar) ,bvar))))))
+    `(with-shadow-root-frame (,client ,svar ,bvar ,n)
+       ,@(loop for (var init) in bindings for k from 0
+               collect `(setf (svref ,svar (+ ,bvar ,k)) ,init))
+       (symbol-macrolet
+           ,(loop for (var nil) in bindings for k from 0
+                  collect `(,var (svref ,svar (+ ,bvar ,k))))
+         ,@body))))
 
 (defun call-with-roots (client roots thunk)
   (push roots (guest-roots client))
@@ -146,135 +135,23 @@ to its live root-stack slot so moving GCs update it transparently with 0 B host 
   (setf (gm:word-at (adapter:runtime-memory client) (+ (gm:reference-offset object) offset)) value))
 (defun round-object (bytes) (* 16 (ceiling bytes 16)))
 
-;;; Generic collector-mutator reserve/refill protocol (extensible for :c4, :lxr, etc.).
-(defgeneric guest-collector-reserve (family client bytes shared)
-  (:documentation "Attempt fast-path reservation of BYTES from FAMILY for CLIENT."))
-(defgeneric guest-collector-refill (family client bytes shared)
-  (:documentation "Run collector-specific refill/collection steps and reserve BYTES."))
-(defgeneric guest-collector-can-allocate-p (family client bytes)
-  (:documentation "True if FAMILY can admit a single object of rounded BYTES."))
-
-(defmethod guest-collector-can-allocate-p (family client bytes)
-  (declare (ignore client))
-  (eq t (allocation-request-valid-p (mutator-allocator family) bytes)))
-
-(defmethod guest-collector-can-allocate-p ((family g1-collector) client bytes)
-  (declare (ignore client))
-  (let ((space (g1-space family)))
-    (<= bytes (* (region-space-count space) (region-space-size space)))))
-
-(defmethod guest-collector-can-allocate-p ((family claimore-collector) client bytes)
-  (declare (ignore client))
-  (let ((space (claimore-space-of family)))
-    (<= bytes (* (claimore-space-block-count space) (claimore-space-block-size space)))))
-
-(defmacro with-family-protection ((family domain) &body body)
-  `(progn
-     (acquire-protection ,domain ,family)
-     (unwind-protect (progn ,@body)
-       (unless (eq (collector-phase ,family) :failed)
-         (release-protection ,domain ,family)))))
-
-(defmethod guest-collector-reserve (family client bytes shared)
-  (declare (ignore client shared))
-  (reserve (mutator-allocator family) bytes))
-
-(defmethod guest-collector-refill (family client bytes shared)
-  (declare (ignore client shared))
-  (dolist (major '(nil t) (values nil nil))
-    (collect-hosted family :major major)
-    (multiple-value-bind (addr ok) (reserve (mutator-allocator family) bytes)
-      (when ok (return (values addr t))))))
-
-(defun pace-g1-marking (family domain)
-  "Advance active G1 SATB marking incrementally, completing STW remark when drained."
-  (when (eq (g1-marking-state family) :marking)
-    (when (zerop (g1-mark-step family :budget 512))
-      (with-family-protection (family domain)
-        (g1-remark family domain))
-      t)))
-
-(defmethod guest-collector-reserve ((family g1-collector) client bytes shared)
-  (declare (ignore client))
-  (if shared
-      (g1-reserve-old family bytes)
-      (g1-reserve family bytes)))
-
-(defmethod guest-collector-refill ((family g1-collector) client bytes shared)
-  (declare (ignore client))
-  (let ((domain (collector-domain family)))
-    (pace-g1-marking family domain)
-    (dolist (major '(nil t) (values nil nil))
-      (with-family-protection (family domain)
-        (if major (collect-major family domain) (collect family domain)))
-      (multiple-value-bind (addr ok)
-          (if shared (g1-reserve-old family bytes) (g1-reserve family bytes))
-        (when ok (return (values addr t)))))))
-
-(defmethod guest-collector-reserve ((family iso-g1-collector) client bytes shared)
-  (let ((actor (guest-actor client)))
-    (if (and actor (not shared))
-        (iso-reserve family actor bytes)
-        (call-next-method))))
-
-(defmethod guest-collector-refill ((family iso-g1-collector) client bytes shared)
-  (let ((actor (guest-actor client)))
-    (unless (and actor (not shared))
-      (return-from guest-collector-refill (call-next-method)))
-    (let ((domain (collector-domain family)))
-      (when (<= bytes (region-space-humongous-threshold (g1-space family)))
-        (iso-collect-local family actor (guest-actor-root-source client))
-        (multiple-value-bind (addr ok) (iso-reserve family actor bytes :allow-grow t)
-          (when ok (return-from guest-collector-refill (values addr t)))))
-      (when (pace-g1-marking family domain)
-        (multiple-value-bind (addr ok) (iso-reserve family actor bytes :allow-grow t)
-          (when ok (return-from guest-collector-refill (values addr t)))))
-      (dolist (major '(nil t) (values nil nil))
-        (with-family-protection (family domain)
-          (if major (collect-major family domain) (collect family domain)))
-        (multiple-value-bind (addr ok) (iso-reserve family actor bytes :allow-grow t)
-          (when ok (return (values addr t))))))))
-
-(defmethod guest-collector-reserve ((family claimore-collector) client bytes shared)
-  (claimore-reserve family (if shared nil (guest-nursery client)) bytes))
-
-(defmethod guest-collector-refill ((family claimore-collector) client bytes shared)
-  (let* ((domain (collector-domain family))
-         (target-nursery (if shared nil (guest-nursery client)))
-         (space (claimore-space-of family))
-         (low-free (max 2 (ash (claimore-space-block-count space) -2))))
-    (when (and target-nursery (<= bytes (claimore-space-large-threshold space)))
-      (claimore-collect-nursery family target-nursery (guest-actor-root-source client) :mode :auto)
-      (multiple-value-bind (addr ok) (claimore-reserve family target-nursery bytes)
-        (when ok (return-from guest-collector-refill (values addr t)))))
-    (with-family-protection (family domain)
-      (claimore-collect-mature family domain
-                               :compact (<= (claimore-space-free-count space) low-free)))
-    (multiple-value-bind (addr ok) (claimore-reserve family target-nursery bytes)
-      (when ok (return-from guest-collector-refill (values addr t))))
-    (dolist (major '(nil t) (values nil nil))
-      (with-family-protection (family domain)
-        (if major (collect-major family domain) (collect family domain)))
-      (multiple-value-bind (addr ok) (claimore-reserve family target-nursery bytes :allow-grow major)
-        (when ok (return (values addr t))))
-      (when (and major target-nursery)
-        (multiple-value-bind (addr ok) (claimore-reserve family nil bytes)
-          (when ok (return (values addr t))))))))
-
-(defun runtime-reserve-bytes (client bytes &optional shared)
-  (guest-collector-reserve (adapter:runtime-family client) client bytes shared))
-
-(defun runtime-refill-collect (client bytes &optional shared)
-  (guest-collector-refill (adapter:runtime-family client) client bytes shared))
-
 (defun allocate (client kind bytes &optional shared)
-  (let ((bytes (round-object bytes)))
-    (multiple-value-bind (address present) (runtime-reserve-bytes client bytes shared)
+  (let* ((bytes (round-object bytes))
+         (family (adapter:runtime-family client))
+         (owner (unless shared (guest-mutator-context client))))
+    (multiple-value-bind (address present)
+        (if shared
+            (collector-reserve-shared family bytes)
+            (collector-reserve family bytes owner))
       (unless present
-        (multiple-value-setq (address present) (runtime-refill-collect client bytes shared)))
+        (multiple-value-setq (address present)
+          (collector-refill family bytes (collector-domain family)
+                            :owner owner :shared shared
+                            :context-roots (guest-actor-root-source client))))
       (unless present (error "Guest arena exhausted"))
       (incf (slot-value client 'allocations))
-      (gm:initialize-object (adapter:runtime-memory client) address kind bytes))))
+      (gm:initialize-object (adapter:runtime-memory client) address kind bytes)
+      (collector-format-reference family address))))
 
 (defmethod language:check-value ((client guest-runtime) value)
   (unless (or (null value) (eq value t) (characterp value)
@@ -359,10 +236,7 @@ to its live root-stack slot so moving GCs update it transparently with 0 B host 
 
 ;;; Managed guest packages, symbols, records, and functions
 (defun maybe-publish-shared (client value)
-  (let ((family (adapter:runtime-family client)))
-    (when (typep family 'iso-g1-collector)
-      (iso-publish-value family value (guest-actor client))))
-  value)
+  (collector-publish-shared (adapter:runtime-family client) value (guest-actor client)))
 
 (defun import-package (client package)
   (when package
@@ -398,6 +272,8 @@ to its live root-stack slot so moving GCs update it transparently with 0 B host 
                   (aref entry 1)
                   (gethash symbol (local-uninterned-refs client)))))
     (when (and old (current-object-p client old)
+               (eql old (collector-format-reference (adapter:runtime-family client)
+                                                    (gm:reference-offset old)))
                (eql (guest-kind client old) gm:+symbol+) (= index (raw client old 16)))
       (return-from import-symbol old))
     (with-guest-roots client ((pkg nil) (sname nil) (sym nil))
@@ -445,6 +321,27 @@ to its live root-stack slot so moving GCs update it transparently with 0 B host 
     (unless (and (typep index '(integer 0)) (< index len))
       (error "Guest record slot index out of bounds"))
     (setf (field client rec (+ 32 (* index 8))) value)))
+
+(defmethod language:symbol-plist-value ((client guest-runtime) symbol)
+  (cond ((null symbol) (svref (constant-plists client) 0))
+        ((eq symbol t) (svref (constant-plists client) 1))
+        (t (field client (check-kind client symbol gm:+symbol+) 40))))
+
+(defmethod (setf language:symbol-plist-value) (value (client guest-runtime) symbol)
+  (cond ((null symbol) (setf (svref (constant-plists client) 0) value))
+        ((eq symbol t) (setf (svref (constant-plists client) 1) value))
+        (t (setf (field client (check-kind client symbol gm:+symbol+) 40) value))))
+
+(defmethod language:make-record-value ((client guest-runtime) tag length &optional initial)
+  (make-guest-record client tag length initial))
+(defmethod language:record-value-p ((client guest-runtime) object)
+  (guest-record-p client object))
+(defmethod language:record-tag-value ((client guest-runtime) record)
+  (guest-record-tag client record))
+(defmethod language:record-ref-value ((client guest-runtime) record index)
+  (guest-record-ref client record index))
+(defmethod (setf language:record-ref-value) (value (client guest-runtime) record index)
+  (setf (guest-record-ref client record index) value))
 
 ;;; Managed guest function records
 (defun program-id (client code kind)

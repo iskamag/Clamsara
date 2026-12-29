@@ -104,11 +104,34 @@
   (declare (ignore model) (type (unsigned-byte 64) address))
   (logior address 1))
 
+;;; Static CLOS dispatch for atomic vs plain memory-space access (zero hot-path typep).
+(defgeneric space-load-u64 (space address order))
+(defmethod space-load-u64 ((space memory-space) address order)
+  (declare (ignore order))
+  (mem-u64 space address))
+(defmethod space-load-u64 ((space atomic-memory) address order)
+  (mem-atomic-load-u64 space address order))
+
+(defgeneric space-store-u64 (space address value order))
+(defmethod space-store-u64 ((space memory-space) address value order)
+  (declare (ignore order))
+  (setf (mem-u64 space address) value))
+(defmethod space-store-u64 ((space atomic-memory) address value order)
+  (mem-atomic-store-u64 space address value order))
+
+(defgeneric space-cas-u64 (space address expected new order))
+(defmethod space-cas-u64 ((space memory-space) address expected new order)
+  (declare (ignore order))
+  (let ((old (mem-u64 space address)))
+    (if (= old expected)
+        (progn (setf (mem-u64 space address) new) (values old t))
+        (values old nil))))
+(defmethod space-cas-u64 ((space atomic-memory) address expected new order)
+  (mem-cas-u64 space address expected new order))
+
 (defun read-raw-header (space address)
   (declare (type (unsigned-byte 64) address))
-  (if (typep space 'atomic-memory)
-      (mem-atomic-load-u64 space address :acquire)
-      (mem-u64 space address)))
+  (space-load-u64 space address :acquire))
 
 (defmethod object-span ((model raw-word-model) reference)
   (declare (type (unsigned-byte 64) reference))
@@ -149,17 +172,13 @@ REFERENCE, returns the winning destination and NIL."
          (header (read-raw-header space address)))
     (when (= (logand header 7) +raw-forward-tag+)
       (return-from try-install-forwarding (values (logandc2 header 7) nil)))
-    (if (typep space 'atomic-memory)
-        (multiple-value-bind (old won)
-            (mem-cas-u64 space address header fwd-word :acq-rel)
-          (if won
-              (values destination t)
-              (if (= (logand old 7) +raw-forward-tag+)
-                  (values (logandc2 old 7) nil)
-                  (error "Unexpected header mutation during forwarding CAS"))))
-        (progn
-          (setf (mem-u64 space address) fwd-word)
-          (values destination t)))))
+    (multiple-value-bind (old won)
+        (space-cas-u64 space address header fwd-word :acq-rel)
+      (if won
+          (values destination t)
+          (if (= (logand old 7) +raw-forward-tag+)
+              (values (logandc2 old 7) nil)
+              (error "Unexpected header mutation during forwarding CAS"))))))
 
 (defmethod install-forwarding ((model raw-word-model) reference destination)
   "Single-word atomic release publish of tagged forwarding pointer in header word."
@@ -169,9 +188,7 @@ REFERENCE, returns the winning destination and NIL."
   (let ((space (raw-model-space model))
         (address (reference-address model reference))
         (fwd-word (logior destination +raw-forward-tag+)))
-    (if (typep space 'atomic-memory)
-        (mem-atomic-store-u64 space address fwd-word :release)
-        (setf (mem-u64 space address) fwd-word))
+    (space-store-u64 space address fwd-word :release)
     destination))
 
 (defmethod copy-object ((model raw-word-model) reference destination)
@@ -227,25 +244,13 @@ REFERENCE, returns the winning destination and NIL."
   (setf (mem-u64 (raw-model-space model) location) value))
 
 (defmethod load-reference-ordered ((model raw-word-model) location &optional (order :acquire))
-  (let ((space (raw-model-space model)))
-    (if (typep space 'atomic-memory)
-        (mem-atomic-load-u64 space location order)
-        (mem-u64 space location))))
+  (space-load-u64 (raw-model-space model) location order))
 
 (defmethod store-reference-ordered ((model raw-word-model) location value &optional (order :release))
-  (let ((space (raw-model-space model)))
-    (if (typep space 'atomic-memory)
-        (mem-atomic-store-u64 space location value order)
-        (setf (mem-u64 space location) value))))
+  (space-store-u64 (raw-model-space model) location value order))
 
 (defmethod cas-reference ((model raw-word-model) location expected new &optional (order :acq-rel))
-  (let ((space (raw-model-space model)))
-    (if (typep space 'atomic-memory)
-        (mem-cas-u64 space location expected new order)
-        (let ((old (mem-u64 space location)))
-          (if (= old expected)
-              (progn (setf (mem-u64 space location) new) (values old t))
-              (values old nil))))))
+  (space-cas-u64 (raw-model-space model) location expected new order))
 
 ;;; Colored-pointer subclass (C4 / ZGC / DLG-r edge metadata in bits 57..59).
 ;;; Canonical 48-bit & 57-bit x86-64/Mezzano VAs replicate bit 56 across bits 57..63:
@@ -314,14 +319,14 @@ REFERENCE, returns the winning destination and NIL."
   (declare (ignore model))
   location)
 
-(defmethod map-object-references ((model raw-word-model) reference visitor)
+(defmethod map-object-references ((model raw-word-model) reference fn)
   (declare (type (unsigned-byte 64) reference))
   (raw-stat-incf model 1)
   (let* ((address (reference-address model reference))
          (header (read-raw-header (raw-model-space model) address))
          (count (ldb (byte 32 32) header)))
     (dotimes (i count)
-      (visit-reference visitor model (+ address 8 (ash i 3))))))
+      (funcall fn (+ address 8 (ash i 3))))))
 
 (defun format-raw-object (model address ref-count &optional (payload-words 0) span)
   "Format a raw 64-bit object at ADDRESS with REF-COUNT reference slots (+RAW-NIL+)
@@ -342,6 +347,13 @@ and PAYLOAD-WORDS zeroed scalar words. Minimum span is 16 bytes."
         (setf (mem-u64 space (+ payload-base (ash i 3))) 0)))
     (reference-at model address)))
 
+(defgeneric request-alignment-quantum (requests))
+(defmethod request-alignment-quantum (requests)
+  (declare (ignore requests))
+  8)
+(defmethod request-alignment-quantum ((requests quantized-requests))
+  (request-quantum requests))
+
 (defun allocate-raw-object (allocator ref-words &optional (payload-words #()))
   "Reserve and format an object in ALLOCATOR with REF-WORDS and PAYLOAD-WORDS,
 rounding extent up to the allocator's request quantum when needed."
@@ -349,8 +361,7 @@ rounding extent up to the allocator's request quantum when needed."
          (nrefs (length ref-words))
          (npayload (length payload-words))
          (raw-span (max 16 (ash (+ 1 nrefs npayload) 3)))
-         (reqs (allocator-requests allocator))
-         (q (if (typep reqs 'quantized-requests) (request-quantum reqs) 8))
+         (q (request-alignment-quantum (allocator-requests allocator)))
          (span (* (ceiling raw-span q) q)))
     (multiple-value-bind (address present) (reserve allocator span)
       (unless present (return-from allocate-raw-object nil))

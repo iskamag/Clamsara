@@ -206,6 +206,27 @@
           (return-empty-packet pool p))))
   nil)
 
+(defun pool-push-word-shared (pool word)
+  "Thread-safe packed push into POOL's staging local packet; returns T on success, NIL on overflow."
+  (declare (type (unsigned-byte 64) word))
+  (with-spin-lock ((%pool-local-lock pool))
+    (atomic-inc-u64 (%pool-heads pool) 4)
+    (multiple-value-bind (next-pkt ok)
+        (pool-push-word-with-packet pool (%pool-local-packet pool) word)
+      (declare (type (or null work-packet) next-pkt))
+      (setf (%pool-local-packet pool) next-pkt)
+      ok)))
+
+(defun pool-flush-local-packet (pool)
+  "Publish POOL's staging local packet (if any) to the global full-packet stack."
+  (with-spin-lock ((%pool-local-lock pool))
+    (let ((local (%pool-local-packet pool)))
+      (declare (type (or null work-packet) local))
+      (when local
+        (setf (%pool-local-packet pool) nil)
+        (pool-flush-packet pool local))))
+  (values))
+
 ;;; PENDING-STORAGE protocol (delegates to canonical per-packet helpers under LOCAL-LOCK)
 (defmethod pending-capacity ((pool work-packet-pool)) (%pool-total-capacity pool))
 (defmethod pending-covers-p ((pool work-packet-pool) (allocator allocator))
@@ -319,6 +340,7 @@
          (zerop (work-packet-pool-full-count pool))
          (= +treiber-empty+ (ldb (byte 32 0) (aref heads 1)))
          (let ((local (%pool-local-packet pool)))
+           (declare (type (or null work-packet) local))
            (or (null local) (zerop (work-packet-count local))))
          (dotimes (i n1 t)
            (unless (satb-buffer-empty-p (the satb-buffer (svref bufs i))) (return nil)))

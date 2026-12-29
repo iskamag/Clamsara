@@ -118,10 +118,8 @@
                 (return-from satb-record word)))))
         (%satb-invoke-on-full buffer st cap seq on-full)))))
 
-(defgeneric satb-visit-word (visitor word)
-  (:documentation "Zero-closure callback invoked by FLUSH-SATB-BUFFER-TO-VISITOR for each u64 WORD."))
-
-(defun %flush-satb-core (buffer visitor fn-p)
+(defun flush-satb-buffer (buffer fn)
+  "Drain SATB BUFFER invoking downward lexical closure FN(word) on each buffered 64-bit word."
   (let* ((words (%satb-words buffer))
          (st (%satb-state buffer))
          (cap (length words))
@@ -151,7 +149,7 @@
                (let ((ok nil))
                  (unwind-protect
                       (progn
-                        (if fn-p (funcall visitor word) (satb-visit-word visitor word))
+                        (funcall fn word)
                         (setf ok t)
                         (incf done))
                    (with-spin-lock (st 0)
@@ -165,9 +163,3 @@
                                (aref st 3) (ldb (byte 64 0) (1+ (aref st 3))))))
                      (memory-fence-primitive :seq-cst)))))))
       (atomic-dec-u64 st 2))))
-
-(defun flush-satb-buffer-to-visitor (buffer visitor)
-  (%flush-satb-core buffer visitor nil))
-
-(defun flush-satb-buffer (buffer visitor)
-  (%flush-satb-core buffer visitor (functionp visitor)))

@@ -1,16 +1,21 @@
 (defpackage #:clamsara.concurrency
-  (:use #:cl #:clamsara #:clamsara.memory-protocol #:clamsara.raw-metadata)
+  (:use #:cl #:clamsara #:clamsara.memory-protocol
+        #:clamsara.strata-protocol #:clamsara.strata #:clamsara.raw-metadata)
   (:export
    ;; Conditions
    #:clamsara-error #:clamsara-error-message
    #:heap-exhausted-error #:heap-exhausted-family #:heap-exhausted-bytes
    #:protection-contract-error #:protection-error-domain
    #:epoch-quiescence-error #:epoch-error-domain #:epoch-error-target
-   ;; SATB buffer
+   ;; SATB buffer (downward lexical closure flush)
    #:satb-buffer #:make-satb-buffer #:satb-buffer-count #:satb-buffer-capacity
    #:satb-buffer-empty-p #:satb-record #:flush-satb-buffer
    #:satb-reserve-slot #:satb-release-reservation #:satb-record-reserved
-   #:satb-visit-word #:flush-satb-buffer-to-visitor
+   ;; Shared Concurrent Mark Coordinator (G1, Iso, C4, LXR)
+   #:concurrent-mark-coordinator #:make-concurrent-mark-coordinator
+   #:mark-coord-pool #:mark-coord-termination #:mark-coord-satb #:mark-coord-active-p
+   #:mark-coord-start #:mark-coord-stop #:mark-coord-push
+   #:mark-coord-drain-satb #:mark-coord-drain-step #:mark-coord-terminated-p
    ;; Tiered barriers & healing read barrier
    #:barrier-tier #:barrier-fast-spec #:read-barrier #:barrier-read
    #:healing-read-barrier #:healing-barrier-space #:heal-forwarded-slot

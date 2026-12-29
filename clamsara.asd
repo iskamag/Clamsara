@@ -1,11 +1,12 @@
 (asdf:defsystem #:clamsara/memory-protocol
   :description "Pure zero-dependency 64-bit raw-memory, atomic, and VM/ring-0 capability protocol"
-  :version "18.0.0"
+  :version "21.0.0"
   :license "MIT"
   :serial t
   :components ((:file "memory/package")
                (:file "memory/host-atomics")
-               (:file "memory/protocol")))
+               (:file "memory/protocol")
+               (:file "memory/admission")))
 
 (asdf:defsystem #:clamsara/memory-sim
   :description "Hosted 64-bit flat memory and sparse 57-bit VM/ring-0 capability simulator"
@@ -75,8 +76,8 @@
              (uiop:symbol-call '#:clamsara.lowering-tests '#:run)))
 
 (asdf:defsystem #:clamsara
-  :description "Composable garbage collector engines for Common Lisp"
-  :version "20.0.0"
+  :description "Composable garbage collector engines for Common Lisp (v21)"
+  :version "21.0.0"
   :license "MIT"
   :depends-on (#:closer-mop #:clamsara/memory-protocol #:clamsara/strata-protocol
                #:clamsara/strata)
@@ -87,21 +88,14 @@
                (:file "engine/protocol")
                (:file "engine/barrier-protocol")
                (:file "engine/allocators")
-               (:file "engine/cheney")
-               (:file "engine/index-set")
                (:file "engine/pending")
                (:file "engine/tracing-work")
-               (:file "engine/region-pending")
-               (:file "engine/pool-pending")
-               (:file "engine/mark-sweep")
-               (:file "engine/remembered")
-               (:file "engine/generations")
-               (:file "engine/generation-major")
-               (:file "engine/sticky")
+               (:file "engine/marks")
+               (:file "engine/spaces")
                (:file "engine/immix")
                (:file "engine/geometry")
                (:file "engine/forwarding")
-               (:file "engine/genimmix"))
+               (:file "engine/classic"))
   :in-order-to ((asdf:test-op (asdf:test-op #:clamsara/tests))))
 
 (asdf:defsystem #:clamsara/raw-metadata
@@ -111,47 +105,48 @@
   :components ((:file "engine/raw-metadata")))
 
 (asdf:defsystem #:clamsara/concurrency
-  :description "TLAB fast paths, tiered barriers, scoped protection, epochs, raw u64 work packets, and weak/ephemeron/finalizer conditionals"
+  :description "TLAB fast paths, tiered barriers, scoped protection, epochs, raw u64 work packets, concurrent mark coordinator, and conditionals"
   :depends-on (#:clamsara #:clamsara/memory-protocol #:clamsara/raw-metadata)
   :serial t
   :components ((:file "engine/concurrency/conditions")
                (:file "engine/concurrency/protection")
                (:file "engine/concurrency/satb")
                (:file "engine/concurrency/work-packets")
+               (:file "engine/concurrency/mark-coordinator")
                (:file "engine/concurrency/conditionals")
                (:file "engine/concurrency/tlab")))
 
 (asdf:defsystem #:clamsara/regions
   :description "O(1) shift-indexed dynamic equal-size region space with two-tier RSets and dual mark bitmaps"
-  :depends-on (#:clamsara #:clamsara/strata-protocol #:clamsara/strata)
+  :depends-on (#:clamsara #:clamsara/strata-protocol #:clamsara/strata #:clamsara/concurrency)
   :serial t
   :components ((:file "engine/regions-package")
                (:file "engine/regions")))
 
+(asdf:defsystem #:clamsara/publication
+  :description "Collector-agnostic Strong-DLG and DLG-r lazy guarded publication barriers"
+  :depends-on (#:clamsara #:clamsara/strata #:clamsara/concurrency)
+  :serial t
+  :components ((:file "engine/publication-package")
+               (:file "engine/publication")))
+
 (asdf:defsystem #:clamsara/g1
-  :description "Garbage-First (G1) region-based collector with SATB concurrent marking, humongous objects, and mixed evacuation"
+  :description "Garbage-First (G1) composable barrier & evacuation policy over REGION-SPACE"
   :depends-on (#:clamsara #:clamsara/regions #:clamsara/concurrency)
   :serial t
   :components ((:file "engine/g1-package")
-               (:file "engine/g1/barriers")
-               (:file "engine/g1/evacuation")
-               (:file "engine/g1/marking")
-               (:file "engine/g1/full-gc")))
+               (:file "engine/g1")))
 
 (asdf:defsystem #:clamsara/iso
-  :description "Iso actor-isolated heaps with Strong DLG eager publication and DLG-r lazy guarded publication composed over G1"
-  :depends-on (#:clamsara #:clamsara/regions #:clamsara/concurrency #:clamsara/g1)
+  :description "Iso actor-isolated heaps (Strong-DLG & DLG-r) composed over G1 + PUBLICATION"
+  :depends-on (#:clamsara #:clamsara/regions #:clamsara/concurrency #:clamsara/publication #:clamsara/g1)
   :serial t
   :components ((:file "engine/iso-package")
-               (:file "engine/iso/publication")
-               (:file "engine/iso/actor")
-               (:file "engine/iso/local-gc")
-               (:file "engine/iso/dlg-r")
-               (:file "engine/iso/verify"))
+               (:file "engine/iso"))
   :in-order-to ((asdf:test-op (asdf:test-op #:clamsara/iso/tests))))
 
 (asdf:defsystem #:clamsara/iso/tests
-  :depends-on (#:clamsara/iso #:clamsara/raw-word-model #:clamsara/memory-sim #:clamsara/test-harness)
+  :depends-on (#:clamsara/iso #:clamsara/families #:clamsara/raw-word-model #:clamsara/memory-sim #:clamsara/test-harness)
   :serial t
   :components ((:file "test/iso-g1"))
   :perform (asdf:test-op (op system)
@@ -159,23 +154,18 @@
              (uiop:symbol-call '#:clamsara.iso-g1-tests '#:run)))
 
 (asdf:defsystem #:clamsara/claimore
-  :description "Claimore v2 collector: exact 256x256 bitmatrices, 64-bit external RC, Fine certificates, MGC descending peel + OVC compaction"
-  :depends-on (#:clamsara #:clamsara/strata #:clamsara/concurrency)
+  :description "Real Claimore v21: strictly source-local barrier, 3-level Strata, dynamic cross-SB worklist, Map/Move compaction, + DLG-r"
+  :depends-on (#:clamsara #:clamsara/strata #:clamsara/concurrency #:clamsara/publication)
   :serial t
   :components ((:file "engine/claimore-package")
-               (:file "engine/claimore/geometry")
-               (:file "engine/claimore/space-ops")
-               (:file "engine/claimore/barriers")
+               (:file "engine/claimore/space")
+               (:file "engine/claimore/barrier")
                (:file "engine/claimore/nursery")
-               (:file "engine/claimore/mgc")
-               (:file "engine/claimore/ovc")
-               (:file "engine/claimore/vm-compact")
-               (:file "engine/claimore/collector")
-               (:file "engine/claimore/verify"))
+               (:file "engine/claimore/mature"))
   :in-order-to ((asdf:test-op (asdf:test-op #:clamsara/claimore/tests))))
 
 (asdf:defsystem #:clamsara/claimore/tests
-  :depends-on (#:clamsara/claimore #:clamsara/raw-word-model #:clamsara/memory-sim #:clamsara/test-harness)
+  :depends-on (#:clamsara/claimore #:clamsara/families #:clamsara/raw-word-model #:clamsara/memory-sim #:clamsara/test-harness)
   :serial t
   :components ((:file "test/claimore"))
   :perform (asdf:test-op (op system)
@@ -183,7 +173,7 @@
              (uiop:symbol-call '#:clamsara.claimore-tests '#:run)))
 
 (asdf:defsystem #:clamsara/c4
-  :description "C4 continuously concurrent compacting collector: colored pointers, LVB self-healing + incremental update, off-heap forwarding, and epoch/TLB grace"
+  :description "C4 continuously concurrent compacting collector with 3-state LVB, off-heap forwarding, and CLOS capability dispatch"
   :depends-on (#:clamsara #:clamsara/regions #:clamsara/concurrency)
   :serial t
   :components ((:file "engine/c4-package")
@@ -191,7 +181,7 @@
   :in-order-to ((asdf:test-op (asdf:test-op #:clamsara/c4/tests))))
 
 (asdf:defsystem #:clamsara/c4/tests
-  :depends-on (#:clamsara/c4 #:clamsara/raw-word-model #:clamsara/memory-sim #:clamsara/test-harness)
+  :depends-on (#:clamsara/c4 #:clamsara/families #:clamsara/raw-word-model #:clamsara/memory-sim #:clamsara/test-harness)
   :serial t
   :components ((:file "test/c4"))
   :perform (asdf:test-op (op system)
@@ -199,7 +189,7 @@
              (uiop:symbol-call '#:clamsara.c4-tests '#:run)))
 
 (asdf:defsystem #:clamsara/lxr
-  :description "LXR low-latency high-throughput collector: 2-bit saturating coalescing deferred RC + Immix + shared-barrier SATB backup trace"
+  :description "LXR low-latency collector: 2-bit saturating coalescing deferred RC + Immix + SATB backup trace"
   :depends-on (#:clamsara #:clamsara/concurrency)
   :serial t
   :components ((:file "engine/lxr-package")
@@ -207,16 +197,24 @@
   :in-order-to ((asdf:test-op (asdf:test-op #:clamsara/lxr/tests))))
 
 (asdf:defsystem #:clamsara/lxr/tests
-  :depends-on (#:clamsara/lxr #:clamsara/raw-word-model #:clamsara/memory-sim #:clamsara/test-harness)
+  :depends-on (#:clamsara/lxr #:clamsara/families #:clamsara/raw-word-model #:clamsara/memory-sim #:clamsara/test-harness)
   :serial t
   :components ((:file "test/lxr"))
   :perform (asdf:test-op (op system)
              (declare (ignore op system))
              (uiop:symbol-call '#:clamsara.lxr-tests '#:run)))
 
+(asdf:defsystem #:clamsara/families
+  :description "Cold AMOP family-class metaclass, axis admission, and 10 composable v21 collector declarations"
+  :depends-on (#:closer-mop #:clamsara #:clamsara/concurrency #:clamsara/regions
+               #:clamsara/publication #:clamsara/g1 #:clamsara/iso
+               #:clamsara/claimore #:clamsara/c4 #:clamsara/lxr)
+  :serial t
+  :components ((:file "engine/families")))
+
 (asdf:defsystem #:clamsara/mt-stress
   :description "Live multi-threaded SBCL OS-thread stress suite for hardware atomics, forwarding, work packets, and all concurrent collectors"
-  :depends-on (#:clamsara/iso #:clamsara/claimore #:clamsara/c4 #:clamsara/lxr #:clamsara/raw-word-model #:clamsara/memory-sim #:clamsara/raw-metadata #:clamsara/test-harness)
+  :depends-on (#:clamsara/families #:clamsara/publication #:clamsara/iso #:clamsara/claimore #:clamsara/c4 #:clamsara/lxr #:clamsara/raw-word-model #:clamsara/memory-sim #:clamsara/raw-metadata #:clamsara/test-harness)
   :serial t
   :components ((:file "test/mt-stress"))
   :perform (asdf:test-op (op system)
@@ -272,8 +270,8 @@
   :components ((:file "adapters/maclina")))
 
 (asdf:defsystem #:clamsara/maclina
-  :description "Maclina execution with Clamsara-owned guest objects across all 7 collectors (GenImmix, G1, Iso+G1, Iso+DLG-r, Claimore v2, C4, LXR)"
-  :depends-on (#:clamsara/maclina/base #:clamsara/guest-memory #:clamsara/regions #:clamsara/g1 #:clamsara/iso #:clamsara/claimore #:clamsara/c4 #:clamsara/lxr)
+  :description "Maclina execution with Clamsara-owned guest objects across all v21 composable collectors"
+  :depends-on (#:clamsara/maclina/base #:clamsara/guest-memory #:clamsara/families #:clamsara/publication #:clamsara/regions #:clamsara/g1 #:clamsara/iso #:clamsara/claimore #:clamsara/c4 #:clamsara/lxr)
   :serial t
   :components ((:file "adapters/guest-objects")
                (:file "adapters/guest-numbers")
@@ -335,26 +333,20 @@
              (uiop:symbol-call '#:clamsara.threst-hosted-allocation-tests '#:run)))
 
 (asdf:defsystem #:clamsara/tests
-  :depends-on (#:clamsara/word-memory #:clamsara/test-harness)
+  :depends-on (#:clamsara/word-memory #:clamsara/families #:clamsara/test-harness)
   :serial t
-  :components ((:file "test/engine") (:file "test/generations") (:file "test/generation-major")
-               (:file "test/sticky") (:file "test/pending") (:file "test/generation-pending")
-               (:file "test/requests") (:file "test/remembered") (:file "test/genimmix")
+  :components ((:file "test/engine") (:file "test/pending")
+               (:file "test/requests") (:file "test/genimmix")
                (:file "test/stream-roots") (:file "test/slot-types"))
   :perform (asdf:test-op (op system)
              (declare (ignore op system))
              (uiop:symbol-call '#:clamsara.engine-tests '#:run)
-             (uiop:symbol-call '#:clamsara.engine-tests '#:run-generations)
-             (uiop:symbol-call '#:clamsara.engine-tests '#:run-major)
-             (uiop:symbol-call '#:clamsara.engine-tests '#:run-sticky)
              (uiop:symbol-call '#:clamsara.engine-tests '#:run-pending)
-             (uiop:symbol-call '#:clamsara.engine-tests '#:run-generation-pending)
              (uiop:symbol-call '#:clamsara.engine-tests '#:run-requests)
-             (uiop:symbol-call '#:clamsara.engine-tests '#:run-remembered)
              (uiop:symbol-call '#:clamsara.engine-tests '#:run-genimmix)
              (uiop:symbol-call '#:clamsara.stream-roots-test '#:run)
              (uiop:symbol-call '#:clamsara.engine-tests '#:run-slot-types)
-             (format t "~&Clamsara streaming roots: bitmap, repeated locations, borrowed handles, moving repair PASS.~%")))
+             (format t "~&Clamsara v21 core tests PASS.~%")))
 
 (asdf:defsystem #:clamsara/storage-audit
   :description "Cold physical-size accounting; SBCL adapter, no runtime dependency"

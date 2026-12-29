@@ -177,7 +177,7 @@
   (fill (words memory) 2 :start (word-index address) :end (word-index (+ address bytes)))
   (setf (word-at memory address) kind (word-at memory (+ address 8)) bytes)
   (reference-at memory address))
-(defmethod map-object-references ((memory guest-memory) reference visitor)
+(defmethod map-object-references ((memory guest-memory) reference fn)
   (let* ((base (reference-offset reference))
          (kind (object-kind memory reference))
          (span (object-span memory reference)))
@@ -192,7 +192,7 @@
           ((#.+string+ #.+bignum+ #.+single-float+ #.+double-float+ #.+control+) (values 0 0))
           (otherwise (error "Unknown guest object kind ~D" kind)))
       (loop for offset from start below end by 8
-            do (visit-reference visitor memory (+ base offset))))))
+            do (funcall fn (+ base offset))))))
 (defmethod copy-object ((memory guest-memory) reference destination)
   (let* ((source (reference-offset reference)) (span (object-span memory reference)))
     (replace (words memory) (words memory)

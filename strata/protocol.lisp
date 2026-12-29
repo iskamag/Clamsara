@@ -35,8 +35,8 @@
 
 ;;; Base Stratum & Orthogonal Law Mixins
 (defclass stratum ()
-  ((phase :type stratum-phase-type :initarg :phase :initform :open
-          :accessor stratum-phase)))
+  ((stratum-phase :type stratum-phase-type :initarg :phase :initform :open
+                  :accessor stratum-phase)))
 
 (defclass relational-stratum (stratum) ())
 
@@ -100,6 +100,7 @@
 
 ;;; Phase Guards & Lifecycle Transitions
 (defun require-stratum-writable (stratum)
+  (declare (optimize (speed 3) (safety 1)))
   (let ((ph (stratum-phase stratum)))
     (unless (eq ph :open)
       (error 'stratum-phase-error
@@ -107,6 +108,7 @@
              :message "Stratum writes require :OPEN phase"))))
 
 (defun require-stratum-readable (stratum)
+  (declare (optimize (speed 3) (safety 1)))
   (let ((ph (stratum-phase stratum)))
     (when (eq ph :failed)
       (error 'stratum-phase-error
@@ -219,6 +221,15 @@ Returns previous cell value."))
   (error 'stratum-contract-error :stratum stratum
          :message "STRATUM-ATOMIC-ADD requires an ATOMIC-STRATUM backing"))
 
+(defgeneric stratum-test-and-set! (stratum index)
+  (:documentation "Set bit INDEX on a BIT-STRATUM; return T iff it transitioned 0 -> 1."))
+(defmethod stratum-test-and-set! ((stratum bit-stratum) index)
+  (if (stratum-shared-p stratum)
+      (zerop (stratum-atomic-or stratum index 1))
+      (when (zerop (stratum-ref stratum index))
+        (setf (stratum-ref stratum index) 1)
+        t)))
+
 (defgeneric stratum-clear (stratum)
   (:documentation "Reset all cells to STRATUM-DEFAULT and reopen STRATUM to :OPEN."))
 
@@ -231,6 +242,43 @@ Returns previous cell value."))
     (loop for i of-type fixnum from start-index below end-index do
       (setf (stratum-ref stratum i) default)))
   stratum)
+
+(defgeneric stratum-fill-range (stratum start-index end-index value)
+  (:documentation "Fill cells in [START-INDEX, END-INDEX) with VALUE."))
+(defmethod stratum-fill-range ((stratum stratum) start-index end-index value)
+  (declare (type fixnum start-index end-index))
+  (require-stratum-writable stratum)
+  (loop for i of-type fixnum from start-index below end-index do
+    (setf (stratum-ref stratum i) value))
+  stratum)
+
+(defgeneric stratum-count-set (stratum &optional start-index end-index)
+  (:documentation "Count non-default cells in [START-INDEX, END-INDEX)."))
+(defmethod stratum-count-set ((stratum stratum) &optional (start-index 0) end-index)
+  (declare (type fixnum start-index))
+  (require-stratum-readable stratum)
+  (let ((limit (if end-index (min (the fixnum end-index) (stratum-cell-count stratum))
+                   (stratum-cell-count stratum)))
+        (default (stratum-default stratum))
+        (cnt 0))
+    (declare (type fixnum limit cnt))
+    (loop for i of-type fixnum from (max 0 start-index) below limit do
+      (unless (eql (stratum-ref stratum i) default)
+        (incf cnt)))
+    cnt))
+
+(defgeneric stratum-copy! (destination source)
+  (:documentation "Copy all cells from SOURCE into DESTINATION (same cell count). Returns DESTINATION."))
+(defmethod stratum-copy! ((destination stratum) (source stratum))
+  (require-stratum-writable destination)
+  (require-stratum-readable source)
+  (let ((n (stratum-cell-count destination)))
+    (declare (type fixnum n))
+    (unless (= n (stratum-cell-count source))
+      (error 'stratum-contract-error :stratum destination
+             :message "STRATUM-COPY! requires matching cell counts"))
+    (dotimes (i n destination)
+      (setf (stratum-ref destination i) (stratum-ref source i)))))
 
 ;;; Packed Word Leaf Interface (64-bit words for bit-strata & matrices)
 (defgeneric stratum-word-count (stratum)
@@ -407,34 +455,144 @@ OP is one of :IOR, :AND, :ANDC2, :XOR, :ADD, :SAT-ADD."))
   (stratum-clear-row (stratum-slice-source view) (stratum-slice-row view))
   view)
 
-;;; Sparse Discovery (Zero-Closure Pull Cursor + Higher-Level Map)
+;;; Sparse Discovery & O(1) Word-Scan Protocol (Downward Closures + Cursors)
+(defgeneric stratum-next-set (stratum start-index &optional end-index)
+  (:documentation "Return lowest non-default cell index in [START-INDEX, END-INDEX), or NIL."))
+(defmethod stratum-next-set ((stratum stratum) start-index &optional end-index)
+  (declare (type fixnum start-index))
+  (require-stratum-readable stratum)
+  (let ((limit (if end-index (min (the fixnum end-index) (stratum-cell-count stratum))
+                   (stratum-cell-count stratum)))
+        (default (stratum-default stratum)))
+    (declare (type fixnum limit))
+    (loop for i of-type fixnum from (max 0 start-index) below limit do
+      (unless (eql (stratum-ref stratum i) default)
+        (return i))
+      finally (return nil))))
+
+(defgeneric stratum-next-clear (stratum start-index &optional end-index)
+  (:documentation "Return lowest default/clear cell index in [START-INDEX, END-INDEX), or NIL."))
+(defmethod stratum-next-clear ((stratum stratum) start-index &optional end-index)
+  (declare (type fixnum start-index))
+  (require-stratum-readable stratum)
+  (let ((limit (if end-index (min (the fixnum end-index) (stratum-cell-count stratum))
+                   (stratum-cell-count stratum)))
+        (default (stratum-default stratum)))
+    (declare (type fixnum limit))
+    (loop for i of-type fixnum from (max 0 start-index) below limit do
+      (when (eql (stratum-ref stratum i) default)
+        (return i))
+      finally (return nil))))
+
+(defgeneric stratum-prev-set (stratum start-index end-index)
+  (:documentation "Return highest non-default cell index in [START-INDEX, END-INDEX), or NIL."))
+(defmethod stratum-prev-set ((stratum stratum) start-index end-index)
+  (declare (type fixnum start-index end-index))
+  (require-stratum-readable stratum)
+  (let ((lo (max 0 start-index))
+        (hi (min end-index (stratum-cell-count stratum)))
+        (default (stratum-default stratum)))
+    (declare (type fixnum lo hi))
+    (loop for i of-type fixnum from (1- hi) downto lo do
+      (unless (eql (stratum-ref stratum i) default)
+        (return i))
+      finally (return nil))))
+
 (defgeneric stratum-next-set-cell (stratum start-index)
   (:documentation "Return (VALUES index T) for lowest non-default cell >= START-INDEX, or (VALUES NIL NIL)."))
 
 (defmethod stratum-next-set-cell ((stratum stratum) start-index)
   (declare (type fixnum start-index))
   (require-stratum-iterable stratum)
-  (let ((n (stratum-cell-count stratum))
-        (default (stratum-default stratum)))
-    (declare (type fixnum n))
-    (loop for i of-type fixnum from (max 0 start-index) below n do
-      (unless (eql (stratum-ref stratum i) default)
-        (return (values i t)))
-      finally (return (values nil nil)))))
+  (let ((found (stratum-next-set stratum start-index)))
+    (if found (values found t) (values nil nil))))
+
+(defgeneric stratum-map-set-range (stratum start end function)
+  (:documentation "Invoke downward lexical closure FUNCTION(index) on each non-default cell in [START, END)."))
+
+(defmethod stratum-map-set-range ((stratum stratum) start end function)
+  (declare (type fixnum start))
+  (require-stratum-readable stratum)
+  (let ((limit (if end (min (the fixnum end) (stratum-cell-count stratum))
+                   (stratum-cell-count stratum)))
+        (cursor (max 0 start)))
+    (declare (type fixnum limit cursor))
+    (loop for found = (stratum-next-set stratum cursor limit)
+          while found do
+      (funcall function (the fixnum found))
+      (setf cursor (1+ (the fixnum found)))))
+  (values))
 
 (defgeneric stratum-map-set-cells (stratum function)
-  (:documentation "Invoke FUNCTION on each logical non-default cell index in STRATUM."))
+  (:documentation "Invoke downward lexical closure FUNCTION(index) on each non-default cell in STRATUM."))
 
 (defmethod stratum-map-set-cells ((stratum stratum) function)
   (require-stratum-iterable stratum)
-  (let ((cursor 0))
-    (declare (type fixnum cursor))
-    (loop
-      (multiple-value-bind (index present) (stratum-next-set-cell stratum cursor)
-        (unless present (return))
-        (funcall function index)
-        (setf cursor (1+ (the fixnum index))))))
-  (values))
+  (stratum-map-set-range stratum 0 (stratum-cell-count stratum) function))
+
+;;; 2D Bitmatrix Protocol Operations (Downward Closures for Row & Transpose Column Scans)
+(defgeneric bitmatrix-set-edge (matrix src dst)
+  (:documentation "Set directed edge SRC -> DST in relational bitmatrix MATRIX (atomic when shared)."))
+(defmethod bitmatrix-set-edge ((matrix relational-stratum) src dst)
+  (setf (stratum-edge-ref matrix src dst) 1))
+
+(defgeneric bitmatrix-edge-p (matrix src dst)
+  (:documentation "Return T iff directed edge SRC -> DST is set in MATRIX."))
+(defmethod bitmatrix-edge-p ((matrix relational-stratum) src dst)
+  (plusp (stratum-edge-ref matrix src dst)))
+
+(defgeneric bitmatrix-clear-row (matrix row &key preserve-diagonal)
+  (:documentation "Clear all outgoing edges from ROW, optionally preserving self-edge (ROW, ROW)."))
+(defmethod bitmatrix-clear-row ((matrix relational-stratum) row &key preserve-diagonal)
+  (let ((diag (when (and preserve-diagonal (< row (stratum-columns matrix)))
+                (stratum-edge-ref matrix row row))))
+    (stratum-clear-row matrix row)
+    (when (and diag (plusp diag))
+      (setf (stratum-edge-ref matrix row row) 1)))
+  matrix)
+
+(defgeneric bitmatrix-row-slice (matrix row &optional target-view)
+  (:documentation "Return a 1D stratum viewing ROW of MATRIX."))
+(defmethod bitmatrix-row-slice ((matrix relational-stratum) row &optional target-view)
+  (stratum-slice matrix row target-view))
+
+(defgeneric bitmatrix-map-row (matrix row fn)
+  (:documentation "Invoke downward lexical closure FN(dst) for every column DST set in ROW."))
+(defmethod bitmatrix-map-row ((matrix relational-stratum) row fn)
+  (declare (type fixnum row))
+  (let ((cols (stratum-columns matrix)))
+    (declare (type fixnum cols))
+    (dotimes (c cols (values))
+      (when (plusp (stratum-edge-ref matrix row c))
+        (funcall fn c)))))
+
+(defgeneric bitmatrix-map-column (matrix col fn)
+  (:documentation "Invoke downward lexical closure FN(src) for every row SRC with edge SRC -> COL."))
+(defmethod bitmatrix-map-column ((matrix relational-stratum) col fn)
+  (declare (type fixnum col))
+  (let ((rows (stratum-rows matrix)))
+    (declare (type fixnum rows))
+    (dotimes (r rows (values))
+      (when (plusp (stratum-edge-ref matrix r col))
+        (funcall fn r)))))
+
+(defgeneric bitmatrix-row-empty-p (matrix row)
+  (:documentation "Return T iff ROW has no set outgoing edges."))
+(defmethod bitmatrix-row-empty-p ((matrix relational-stratum) row)
+  (let ((cols (stratum-columns matrix)))
+    (declare (type fixnum cols))
+    (dotimes (c cols t)
+      (when (plusp (stratum-edge-ref matrix row c))
+        (return nil)))))
+
+(defgeneric bitmatrix-column-nonempty-p (matrix col)
+  (:documentation "Return T iff any row has an edge into COL."))
+(defmethod bitmatrix-column-nonempty-p ((matrix relational-stratum) col)
+  (let ((rows (stratum-rows matrix)))
+    (declare (type fixnum rows))
+    (dotimes (r rows nil)
+      (when (plusp (stratum-edge-ref matrix r col))
+        (return t)))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Open Granule-Indexer Protocol & Spatial Stratum Composition (Concept 3)

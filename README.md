@@ -1,48 +1,66 @@
-Clamsara is a composable, SICL-shaped garbage collection framework for Common Lisp.
+Clamsara is a composable, AMOP- and SICL-shaped garbage collection framework for Common Lisp with Mezzano supervisor execution as a primary target.
 
-`master` hosts the v20 architecture ([`docs/architecture.md`](docs/architecture.md)),
-organized around six independent, zero-allocation CLOS protocols designed for
-Snowgrave closed-unit specialization and Mezzano supervisor execution:
+`master` hosts the **Clamsara v21** architecture ([`paper-v21/README.md`](paper-v21/README.md), [`docs/architecture.md`](docs/architecture.md)), organized around orthogonal, zero-allocation CLOS protocols designed for Snowgrave closed-unit specialization and Mezzano supervisor execution:
 
 1. **Memory & VM Capabilities (`clamsara/memory-protocol`, `clamsara/memory-sim`)**:
    Raw 64-bit address spaces, hardware atomics, page protection, wiring, PTE
-   dirty/accessed bits, virtual-address aliasing/remapping, and TLB shootdowns.
+   dirty/accessed bits, virtual-address aliasing/remapping (`va-remap-capability`),
+   and TLB shootdowns — validated at cold admission via `verify-capability-methods`
+   so hollow marker classes are rejected.
 2. **Metadata Strata & Indexers (`clamsara/strata-protocol`, `clamsara/strata`)**:
-   Composable exact and relational bit/byte/word/card strata over shift,
-   hierarchical-tree, and segmented-table indexers, plus lock-free bit/byte
-   summaries and atomic word rows.
+   Composable exact and relational bit/byte/u16/word/2-bit-RC/bitmatrix strata
+   over shift, stride, and segmented indexers, plus radix/count summary towers
+   and two-tier remembered sets.
 3. **Reflective Lowering (`clamsara/lowering`)**:
-   Cold compile-time IR, specialization/fusion passes, and differential
-   validation for inline fast-path barriers and stratum operations (kept out of
-   runtime/supervisor cohorts).
-4. **Unified Barrier, Geometry, Forwarding & Conditional Transactions (`clamsara`)**:
-   Transactional pre/post-write and read/load-value barriers, forwarding storage
-   (in-object and off-heap), work-packet pools and lock-free termination
-   coordinators, reader epochs, scoped protection domains, and weak/ephemeron/
-   finalizer registries (`L`/`S` semantics).
-5. **Collector Families**:
-   - **Core & Generational (`clamsara`)**: Cheney copying, mark/sweep,
-     region-age nursery minors/majors, sticky generations, and GenImmix.
+   Cold compile-time IR, GVN/CSE/dead-op elision passes, and differential
+   validation against Level-1 CLOS barrier semantics (kept out of runtime/supervisor
+   cohorts).
+4. **Unified Barrier, Geometry, Forwarding, Publication & Coordination (`clamsara`, `clamsara/concurrency`, `clamsara/publication`)**:
+   - Downward dynamic-extent lexical closures for all traversals
+     (`map-object-references`, `map-root-references`, `map-dirty-objects`,
+     `flush-satb-buffer`) — zero `*-visitor` singletons.
+   - Transactional pre/post-write and read/load-value barriers (`barrier-pipeline`),
+     pluggable forwarding (`in-header-forwarding`, `off-heap-forwarding-table`),
+     lock-free work-packet rings, epoch domains, scoped protection domains,
+     and weak/ephemeron/finalizer registries (`L`/`S` semantics).
+   - Shared `clamsara/publication` protocol (`Strong-DLG` eager publication and
+     `DLG-r` lazy guarded publication) reused orthogonally across both
+     `region-space` (`Iso+G1`, `Iso+DLG-r`) and `superblock-space` (`Claimore+DLG-r`).
+5. **AMOP Family Metaclass & 10 Composable Collector Families (`clamsara/families`)**:
+   Declared via `deffamily` on the `family-class` metaclass (rejecting invalid
+   axis combinations at `finalize-inheritance`) and assembled via
+   `build-collector-plan` over orthogonal `collector-plan` + `policy-*` CLOS
+   double-dispatch (all runtime classes `<= 17` slots):
+   - **Classic (`clamsara`)**: `:cheney` (semispace copying), `:mark-sweep`
+     (segregated pool), `:genimmix` (generational bump nursery + Immix mature
+     with direct promotion and opportunistic defragmentation).
    - **Region & Actor-Isolated (`clamsara/regions`, `clamsara/g1`, `clamsara/iso`)**:
-     G1 (split SATB + card-refinement barriers, concurrent marking via ABA-safe
-     work-packet pools, reclaimable/effort CSet selection, eager humongous
-     reclamation, evacuation failure recovery), Iso+G1 actor-local isolated
-     collections with Strong DLG publication, and Iso+DLG-r read-guarded lazy
-     publication with epoch-quiesced local relocation.
-   - **Reference-Counting & Hybrid (`clamsara/claimore`, `clamsara/lxr`)**:
-     Claimore v2 (3-level nursery/block/mature hierarchy, MGC peeling + OVC
-     compaction, VM recycling) and LXR (2-bit saturating coalescing reference
-     counting + Immix lines/blocks + SATB backup trace).
+     `:g1` (concurrent SATB marking + card refinement + young/mixed/full
+     evacuation + humongous reclamation), `:iso-g1` (actor-local isolated
+     regions + Strong-DLG), and `:iso-dlg-r` (actor-local regions + DLG-r lazy
+     guarded publication).
+   - **Real Claimore v21 (`clamsara/claimore`)**:
+     `:claimore` and `:claimore-dlg-r` (ELS27 Mezzano target) — strictly
+     source-local write barrier (0 old-value reads, 0 target writes, 0 target-RC
+     slots), 3-level permanent `Block`/`Metablock`/`Superblock` Strata, dynamic
+     cross-superblock worklist reclaiming dead cycles across live superblocks
+     with forward-scoped search and stale-foreign self-healing, Map PTE
+     compaction (0 B copied via `va-remap-capability` with transparent Copy
+     fallback) + rare Move compaction, and pooled thread-local MGC/OVC nurseries.
    - **Concurrent Relocating (`clamsara/c4`)**:
-     C4 loaded-value barrier (LVB), incremental update (IU) concurrent mark,
-     off-heap forwarding tables, concurrent relocation, and epoch/TLB grace
-     periods.
+     `:c4` (3-state colored LVB with self-healing + incremental-update mark +
+     cooperative concurrent relocation over off-heap forwarding).
+   - **Hybrid Coalescing RC (`clamsara/lxr`)**:
+     `:lxr` (2-bit saturating coalescing deferred RC over Immix + SATB
+     cycle-reclaiming backup trace).
 
 A collection that fails before its first irreversible change restores the
 collector's previous phase; the error is ordinary and the collector may be
-retried or released. A failure after that point leaves the collector `:failed`
-and the domain held; the host must discard the heap and call
+retried or released. A failure after `begin-collection-mutation` leaves the
+collector `:failed` and the domain held; the host must discard the heap and call
 `abandon-protection`, not resume it.
+
+## Quick Start & Tests
 
 Register this checkout with ASDF, then load or test normally:
 
@@ -51,41 +69,42 @@ Register this checkout with ASDF, then load or test normally:
 (asdf:test-system :clamsara)
 ```
 
-Modular collector and substrate suites can be tested independently (and all 9
-portable suites run cleanly on both SBCL and Clozure CL):
+All modular substrate and collector suites run cleanly on both **SBCL** and
+**Clozure CL (CCL 1.13)**:
 
 ```lisp
 (dolist (sys '(:clamsara/memory-sim :clamsara/strata :clamsara/lowering
                :clamsara :clamsara/raw-word-model :clamsara/iso
-               :clamsara/claimore :clamsara/c4 :clamsara/lxr))
+               :clamsara/claimore :clamsara/c4 :clamsara/lxr
+               :clamsara/guest-memory :clamsara/threst-hosted
+               :clamsara/threst-hosted-allocation))
   (asdf:test-system sys))
 ```
 
-SBCL-hosted stress and client suites: `:clamsara/mt-stress` (live OS-thread
-stress across hardware atomics, work packets, epochs, strata, Claimore v2, G1,
-Iso+G1, Iso+DLG-r, C4, and LXR), `:clamsara/guest-memory`,
-`:clamsara/storage-audit`, `:clamsara/threst-hosted`,
-`:clamsara/threst-hosted-allocation`, and `:clamsara/maclina` /
-`:clamsara/maclina/gabriel` (runs 14 unchanged Gabriel benchmarks and real Lisp
-workloads across all 7 collectors — GenImmix, G1, Iso+G1, Iso+DLG-r, Claimore v2,
-C4, and LXR; see [`docs/maclina.md`](docs/maclina.md) and
-[`docs/hosted-allocation.md`](docs/hosted-allocation.md)).
+Live multi-threaded stress and real-Lisp client suites:
+- `:clamsara/mt-stress` — live OS-thread stress across hardware atomics,
+  lock-free forwarding, work-packet rings, G1, Iso+G1, Iso+DLG-r, Claimore,
+  Claimore+DLG-r, C4, and LXR.
+- `:clamsara/maclina` and `:clamsara/maclina/gabriel` — runs **14 unchanged
+  Gabriel benchmarks**, hostile cyclic-churn workloads, 2,000-entry hash-table
+  rehashes, and multi-actor Strong-DLG / DLG-r / Claimore+DLG-r clusters across
+  all **8 runtime collectors** (`:genimmix`, `:g1`, `:iso-g1`, `:iso-dlg-r`,
+  `:claimore`, `:claimore-dlg-r`, `:c4`, `:lxr`); see [`docs/maclina.md`](docs/maclina.md)
+  and [`docs/hosted-allocation.md`](docs/hosted-allocation.md).
 
-### Snowgrave Closed-Unit & `BIND-ENTRY` Verification
+## Snowgrave Closed-Unit & Trinity Verification
 
-With [Snowgrave](../Snowgrave) registered:
-- `tools/engine-close.lisp` closes the full engine cohort and writes a
+With [Snowgrave](../Snowgrave), [Threst](../Threst), and [Wonderworld](../Wonderworld) registered:
+- `tools/engine-close.lisp` closes the core engine cohort and writes a
   standalone replay artifact (`/tmp/clamsara-current-replay.lisp`).
 - `tools/closed-collectors-bench.lisp` closes minimal Mezzano-style cohorts for
-  all concurrent/region collector families (G1, Iso+G1, Iso+DLG-r, Claimore v2
-  MGC + OVC, C4, and LXR), binds pauses via `snowgrave:bind-entry`, poisons all
-  intermediate generic/slot selectors via `snowgrave:call-with-poisoned-selectors`,
-  and verifies 0 selectors reached, 0 host bytes consed, and closed heap integrity.
-- `tools/genimmix-closed-performance.lisp` and
-  `tools/shared-storage-closed-performance.lisp` benchmark configured GenImmix,
-  mark/sweep, and sticky paths against native CLOS with selectors disabled.
+  v21 collector families (G1, Iso+G1, Iso+DLG-r, Claimore MGC+OVC, Claimore+DLG-r,
+  C4, LXR), binds entries via `snowgrave:bind-entry`, poisons all intermediate
+  generic/slot selectors via `snowgrave:call-with-poisoned-selectors`, and
+  verifies 0 selectors reached and 0 host bytes consed.
+- `tools/trinity-close.lisp` closes the full **Trinity** cohort (Wonderworld +
+  Threst + Clamsara Claimore+DLG-r) into one zero-consing closed supervisor unit
+  verified against a bare replay without CLOS.
 - `tools/storage-audit.lisp`, `tools/engine-storage.lisp`,
-  `tools/genimmix-bench.lisp`, `tools/genimmix-performance.lisp`,
-  `tools/shared-storage-performance.lisp`, and
-  `tools/genimmix-promotion-performance.lisp` measure physical storage overhead
-  and hosted latency.
+  `tools/genimmix-bench.lisp`, and `tools/genimmix-closed-performance.lisp`
+  measure physical metadata overhead and closed vs. native throughput.

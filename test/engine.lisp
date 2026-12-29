@@ -115,7 +115,7 @@
          (b (allocate-two format allocator nil nil))
          (dead (allocate-two format allocator -1 -2))
          (collector (if pending-maker
-                        (make-mark-sweep allocator :pending (funcall pending-maker allocator))
+                        (make-mark-sweep allocator :work (funcall pending-maker allocator))
                         (make-mark-sweep allocator)))
          (roots (make-vector-roots domain (vector a (logior (address-of memory a) 5)))))
     (setf (reference-field memory a 0) b (reference-field memory a 1) a
@@ -178,7 +178,7 @@
 ;;; A separate root provider exercises the same visitor without vector-roots
 ;;; internals or a per-collector root snapshot.
 (defclass one-root () ((value :initarg :value :accessor one-root-value)))
-(defmethod map-root-references ((root one-root) visitor) (visit-reference visitor root 0))
+(defmethod map-root-references ((root one-root) fn) (funcall fn root 0))
 (defmethod load-reference ((root one-root) location)
   (declare (ignore location)) (one-root-value root))
 (defmethod store-reference ((root one-root) location value)
@@ -256,7 +256,7 @@
              (collector (ecase family
                           (:cheney (make-cheney allocator (make-bump-allocator memory 16384 24576)))
                           (:sweep (if pending-maker
-                                      (make-mark-sweep allocator :pending (funcall pending-maker allocator))
+                                      (make-mark-sweep allocator :work (funcall pending-maker allocator))
                                       (make-mark-sweep allocator))))))
         (map nil #'walk ids)
         (dotimes (cycle 3)
@@ -314,7 +314,7 @@
     (check (null (domain-owner domain))))
   (let* ((domain (make-local-domain)) (memory (make-headered-memory domain 256))
          (pool (make-pool-allocator memory 0 256 64))
-         (collector (make-mark-sweep pool :pending (make-pending-stack 0)))
+         (collector (make-mark-sweep pool :work (make-pending-stack 0)))
          (roots (make-vector-roots domain (vector (allocate-node pool #())))))
     (acquire-protection domain collector)
     (rejects (collect collector roots))
@@ -360,9 +360,9 @@
          (a1 (make-pool-allocator m1 0 256 64)) (a2 (make-pool-allocator m2 0 256 64))
          (root (make-vector-roots d1 (vector (allocate-node a1 #(nil)))))
          (marks (make-bit-marks a1)) (pending (make-pending-stack 4))
-         (c1 (make-mark-sweep a1 :marks marks :pending pending)))
+         (c1 (make-mark-sweep a1 :marks marks :work pending)))
     (rejects (make-mark-sweep a2 :marks marks))
-    (rejects (make-mark-sweep a2 :pending pending))
+    (rejects (make-mark-sweep a2 :work pending))
     (run-protected c1 root)
     (check (= (allocated-count a1) 1))
     (check (marked-p marks (address-of m1 (aref (root-values root) 0))))))
@@ -462,10 +462,11 @@
     (rejects (make-cheney foreign b))
     (check (null (slot-value foreign 'clamsara::first-user)))
     (check (null (slot-value b 'clamsara::first-user)))
-    (rejects (clamsara::check-mark-sweep
+    (rejects (clamsara::check-admitted-allocator
               (make-instance 'mark-sweep :domain domain :model other
                              :allocator pool :marks (make-bit-marks pool)
-                             :pending (make-pending-stack 4))))
+                             :work (make-pending-stack 4))
+              pool))
     ;; Header marks must admit both the masked physical ABI and clear geometry.
     (rejects (make-mark-sweep pool :marks (make-instance 'test-header-marks :model model :base 256 :limit 512))))
   (let* ((domain (make-local-domain))
@@ -648,7 +649,8 @@
           (node immix (aref #(16 32 48 64 96 128 160 256) (rand 8)))
           (when (zerop (rand 37))
             (clamsara.strata-protocol:stratum-clear (immix-lines-stratum immix))
-            (when (immix-line-counts immix) (fill (immix-line-counts immix) 0))
+            (when (immix-line-counts immix)
+              (clamsara.strata-protocol:stratum-clear (immix-line-counts immix)))
             (clamsara::seal-immix immix))
           (check-start-differential immix 16 "immix"))))))
 
@@ -769,7 +771,7 @@
          (model (make-headered-memory domain 4096))
          (pool (make-pool-allocator model 0 2048 64))
          (marks (make-bit-marks pool))
-         (collector (make-mark-sweep pool :marks marks :pending (make-work-buffer 1))))
+         (collector (make-mark-sweep pool :marks marks :work (make-work-buffer 1))))
     (check (eq (allocator-indexer pool) (allocator-indexer pool)))
     (clear-marks-range marks 128 64) ; min > max => clean no-op!
     (let ((head nil))
@@ -854,7 +856,8 @@
       (check (= (allocated-count immix) (* threads per-thread)))
       ;; Verify per-line live counts sum equals exact total allocated objects!
       (let ((sum 0) (counts (immix-line-counts immix)))
-        (dotimes (l (length counts)) (incf sum (aref counts l)))
+        (dotimes (l (clamsara.strata-protocol:stratum-cell-count counts))
+          (incf sum (clamsara.strata-protocol:stratum-ref counts l)))
         (check (= sum (* threads per-thread)))))))
 
 (defun run ()

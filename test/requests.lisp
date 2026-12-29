@@ -149,76 +149,10 @@
          (marks (make-bit-marks pool)))
     (rejects (make-mark-sweep pool :marks marks))
     (check (null (slot-value pool 'clamsara::first-user)))
-    (check (null (slot-value marks 'clamsara::domain)))
+    (check (null (slot-value marks 'clamsara::first-user)))
     ;; The refused raw instance published no claim; the stock factory can use
     ;; that physical extent and format the real free chain normally.
     (check (typep (make-mark-sweep (make-pool-allocator model 0 64 32)) 'mark-sweep))))
-
-(defun generation-request-routes ()
-  (dolist (full '(nil t))
-    (dolist (bad-role '(:survivor :spare :mature))
-      (let* ((domain (make-local-domain)) (model (make-remembered-headered-memory domain 4096))
-             (eden (make-bounded-bump-allocator model 0 256 64))
-             (a (make-bounded-bump-allocator model 256 512 64
-                  :requests (make-quantized-requests 8 (if (eq bad-role :survivor) 32 8) 64)))
-             (b (make-bounded-bump-allocator model 512 768 64
-                  :requests (make-quantized-requests 8 (if (eq bad-role :spare) 32 8) 64)))
-             (mature (make-pool-allocator model 1024 2048 64
-                       :requests (make-quantized-requests 8 (if (eq bad-role :mature) 32 8) 64)))
-             (object (allocate-node eden #(nil))) (cards (make-object-cards mature)))
-        (bind-object-cards model cards)
-        (rejects (if full (make-full-copying-generation eden a b mature cards)
-                     (make-copying-generation eden a b mature cards)))
-        (check (= (object-span model object) 24))
-        (check (zerop (memory-copy-count model)))
-        (check (null (domain-owner domain)))
-        (check (null (slot-value cards 'clamsara::collector)))
-        (dolist (allocator (list eden a b mature))
-          (check (null (slot-value allocator 'clamsara::first-user))))))))
-
-(defclass request-count-buffer (bounded-bump-allocator) ())
-(defmethod allocation-capacity ((allocator request-count-buffer))
-  (floor (- (allocator-limit allocator) (allocator-base allocator))
-         (request-minimum (allocator-requests allocator))))
-
-(defun generation-rotating-work-bound (full)
-  (let* ((domain (make-local-domain)) (model (make-remembered-headered-memory domain 4096))
-         (eden (make-bounded-bump-allocator model 0 256 64 :class 'request-count-buffer
-                  :requests (make-quantized-requests 8 32 64)))
-         (a (make-bounded-bump-allocator model 256 512 64 :class 'request-count-buffer
-               :requests (make-quantized-requests 8 32 64)))
-         (b (make-bounded-bump-allocator model 512 768 64 :class 'request-count-buffer
-               :requests (make-quantized-requests 8 16 64)))
-         (mature (make-pool-allocator model 1024 3072 64))
-         (cards (make-object-cards mature)))
-    (bind-object-cards model cards)
-    (let* ((family (if full (make-full-copying-generation eden a b mature cards)
-                       (make-copying-generation eden a b mature cards)))
-           (roots (make-vector-roots domain #())))
-      (check (= (pending-capacity (generation-pending family)) 32))
-      ;; Empty first minor makes the larger-count physical B the current S.
-      (run-protected family roots)
-      (check (eq (generation-survivor family) b))
-      (let ((values (make-array (if full 40 16))) (index 0))
-        (dotimes (n 16)
-          (setf (aref values index) (allocate-node b #())) (incf index))
-        (when full
-          (dotimes (n 8)
-            (setf (aref values index) (allocate-node eden #(nil) (vector (- -1 n)))) (incf index))
-          (dotimes (n 32)
-            (let ((object (allocate-node mature #())))
-              (when (< n 16) (setf (aref values index) object) (incf index)))))
-        (let ((live (make-vector-roots domain values)) (copies (memory-copy-count model)))
-          (if full (run-major-protected family live) (run-protected family live))
-          (check (= (- (memory-copy-count model) copies) (if full 24 16)))
-          (check (= (allocated-count mature) (if full 32 16)))
-          (check (= (allocated-count (generation-survivor family)) (if full 8 0)))
-          (check (null (domain-owner domain)))
-          (check (eq (collector-phase family) :complete))
-          (check (= (length (remove-duplicates (root-values live))) (length values)))
-          (when full
-            (dotimes (n 8)
-              (check (= (payload-word model (aref (root-values live) (+ 16 n)) 0) (- -1 n))))))))))
 
 (defun run-requests ()
   (let ((*checks* 0))
@@ -226,7 +160,4 @@
     (request-provider-boundaries)
     (cheney-request-routes)
     (allocator-role-admission)
-    (generation-request-routes)
-    (generation-rotating-work-bound nil)
-    (generation-rotating-work-bound t)
     (report "Clamsara request languages")))

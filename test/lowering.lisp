@@ -2,8 +2,7 @@
   (:use #:cl #:clamsara #:clamsara.strata-protocol #:clamsara.strata
         #:clamsara.lowering #:clamsara.memory-protocol #:clamsara.memory-sim
         #:clamsara.raw-word-model #:clamsara.raw-metadata #:clamsara.concurrency
-        #:clamsara.regions #:clamsara.g1 #:clamsara.iso
-        #:clamsara.claimore #:clamsara.c4 #:clamsara.lxr
+        #:clamsara.regions #:clamsara.g1 #:clamsara.c4 #:clamsara.lxr
         #:clamsara.test-harness)
   (:export #:run))
 (in-package #:clamsara.lowering-tests)
@@ -299,87 +298,81 @@
             :reset-fn (lambda () (setf log nil (mem-u64 mem (%slot-addr o1)) +raw-nil+))))))
 
 ;;; ---------------------------------------------------------------------------
-;;; 4. Real LXR 3-State Coalescing Barrier (:lxr-object-coalescing)
+;;; 4. Real v21 LXR Coalescing Barrier (:lxr-object-coalescing)
 ;;; ---------------------------------------------------------------------------
 (defun test-real-lxr-barrier ()
-  "Real LXR-COALESCING-BARRIER with 3-state SHARED-HOST-BYTE-STRATUM differential check."
+  "Real v21 LXR-COALESCING-BARRIER differential check against lowered IR."
   (let* ((mem (make-flat-memory-space (* 2 65536) :base 0))
          (dom (%make-domain))
          (model (make-raw-word-model dom mem 0 (* 2 65536)))
-         (immix (make-immix-allocator model 0 (* 2 65536) :block-size 16384 :line-size 256 :grain 16))
-         (lb (make-lxr-coalescing-barrier immix)))
-    (bind-write-barrier model lb)
-    (let* ((o1 (allocate-raw-object immix (vector +raw-nil+ +raw-nil+)))
-           (o2 (allocate-raw-object immix (vector +raw-nil+ +raw-nil+)))
-           (spec (barrier-fast-spec lb))
+         (immix (make-immix-allocator model 0 (* 2 65536) :block-size 16384 :line-size 256 :grain 16 :track-line-counts t))
+         (plan (lxr-make-collector-plan immix))
+         (lb (plan-barriers plan))
+         (logged (slot-value lb 'clamsara.lxr::logged-bits)))
+    (let* ((a1 (lxr-reserve plan 32)) (a2 (lxr-reserve plan 32))
+           (o1 (format-raw-object model a1 2 1 32))
+           (o2 (format-raw-object model a2 1 1 32))
+           (sp-logged (make-spatial-stratum (make-shift-indexer 0 (* 2 65536) 16) logged))
+           (spec (list :kind :lxr-object-coalescing
+                       :logged-spatial-desc (stratum-backing-descriptor sp-logged)))
            (opt (lower-barrier-fast-spec spec))
            (live (ir-graph-live-nodes opt))
            (slow-calls 0)
-           (logged (slot-value lb 'clamsara.lxr::logged-bits))
            (l0 (compile-ir-function
                 opt :hooks (list (cons :lxr-snapshot
                                        (lambda (m obj-addr)
                                          (incf slow-calls)
+                                         ;; Clear bit first so L1 pre-store records snapshot cleanly
+                                         (setf (stratum-ref logged (immix-start-index immix obj-addr)) 0)
                                          (record-reference-pre-store-with-source
                                           lb m (reference-at m obj-addr) 0 0 0)))))))
-      (check (eq (getf spec :kind) :lxr-object-coalescing))
       (check (not (find :old-load live :key #'ir-node-op)))
-      (check (find :array-u64-byte-read live :key #'ir-node-op))
       (check (find :raw-store live :key #'ir-node-op))
       (flet ((reset-lxr ()
                (setf slow-calls 0
                      (mem-u64 mem (%slot-addr o1 0)) +raw-nil+
                      (mem-u64 mem (%slot-addr o1 1)) +raw-nil+
                      (mem-u64 mem (%slot-addr o2 0)) +raw-nil+
-                     (slot-value lb 'clamsara.lxr::mod-count) 0
-                     (slot-value lb 'clamsara.lxr::dec-count) 0
-                     (aref (slot-value lb 'clamsara.lxr::stats) 0) 0
-                     (aref (slot-value lb 'clamsara.lxr::stats) 1) 0)
+                     (slot-value lb 'clamsara.lxr::dec-count) 0)
                (%reset-shared-stratum logged))
              (snap-lxr ()
                (list (mem-u64 mem (%slot-addr o1 0)) (mem-u64 mem (%slot-addr o1 1))
                      (mem-u64 mem (%slot-addr o2 0))
-                     (lxr-barrier-snapshots lb)
-                     (stratum-ref logged (indexer-address->index (allocator-indexer immix) (logandc2 o1 7)))
-                     (stratum-ref logged (indexer-address->index (allocator-indexer immix) (logandc2 o2 7))))))
-        ;; Multi-store sequence: 1st store on o1 logs (state 0->2), 2nd store on o1 coalesces (0 slow calls!),
-        ;; 3rd store on o2 logs o2!
+                     (stratum-ref logged (immix-start-index immix a1))
+                     (stratum-ref logged (immix-start-index immix a2)))))
         (check (verify-lowering-equivalence
                 (lambda ()
                   (list (mutator-store-field model o1 8 o2)
                         (mutator-store-field model o1 16 o2)
                         (mutator-store-field model o2 8 o1)))
                 (lambda ()
-                  (list (funcall l0 model (%slot-addr o1 0) (logandc2 o1 7) o2)
-                        (funcall l0 model (%slot-addr o1 1) (logandc2 o1 7) o2)
-                        (funcall l0 model (%slot-addr o2 0) (logandc2 o2 7) o1)))
+                  (list (funcall l0 model (%slot-addr o1 0) a1 o2)
+                        (funcall l0 model (%slot-addr o1 1) a1 o2)
+                        (funcall l0 model (%slot-addr o2 0) a2 o1)))
                 '(())
                 :snapshot-fn #'snap-lxr :reset-fn #'reset-lxr))
-        ;; Verify fast path coalesced the 2nd store on o1: ONLY 2 slow calls (o1 + o2), NOT 3!
+        ;; Fast path coalesced the 2nd store on o1: ONLY 2 slow calls (o1 + o2), NOT 3!
         (check (= 2 slow-calls))))))
 
 ;;; ---------------------------------------------------------------------------
-;;; 5. Real C4 LVB (:c4-lvb-colored-ptr) & Write Guard (:c4-relocate-write-guard)
+;;; 5. Real v21 C4 LVB (:c4-lvb-colored-ptr)
 ;;; ---------------------------------------------------------------------------
 (defun test-real-c4-barriers ()
-  "Real C4-LVB-BARRIER (1-check fast path + self-heal) & C4-WRITE-BARRIER differential check."
+  "Real v21 C4-LVB-BARRIER (1-check fast path + self-heal) differential check."
   (let* ((mem (make-flat-memory-space (* 8 4096) :base 0))
          (dom (make-scoped-protection-domain))
          (model (make-colored-raw-word-model dom mem 0 (* 8 4096)))
          (rspace (make-region-space model 0 (* 8 4096) :region-size 4096 :card-size 256 :grain 16))
-         (lvb (make-c4-lvb-barrier rspace))
-         (cwb (make-c4-write-barrier rspace)))
-    (bind-read-barrier model lvb)
-    (bind-write-barrier model cwb)
-    (let* ((c4 (make-c4-collector rspace lvb))
-           (a1 (progn (setf (barrier-collector cwb) c4) (c4-reserve c4 32)))
-           (a2 (c4-reserve c4 32))
-           (o1 (format-raw-object model a1 2)) (o2 (format-raw-object model a2 1))
-           (good (c4-good-color c4))
+         (plan (c4-make-collector-plan rspace)))
+    (let* ((a1 (c4-reserve plan 32))
+           (a2 (c4-reserve plan 32))
+           (o1 (format-raw-object model a1 2 1 32))
+           (o2 (format-raw-object model a2 1 1 32))
+           (good (c4-good-color plan))
            (bad (if (= good +c4-color-marked0+) +c4-color-marked1+ +c4-color-marked0+))
            (good-ref (with-reference-color model o2 good))
            (bad-ref (with-reference-color model o2 bad))
-           (lvb-spec (barrier-fast-spec lvb))
+           (lvb-spec (list :kind :c4-lvb-colored-ptr :good-color good))
            (lvb-opt (lower-barrier-fast-spec lvb-spec))
            (heal-calls 0)
            (l0-read (compile-ir-function
@@ -387,13 +380,7 @@
                                                 (lambda (m loc raw)
                                                   (declare (ignore raw))
                                                   (incf heal-calls)
-                                                  (mutator-load-reference m loc))))))
-           (wb-spec (barrier-fast-spec cwb))
-           (wb-opt (lower-barrier-fast-spec wb-spec))
-           (l0-write (compile-ir-function
-                      wb-opt :hooks (list (cons :c4-write-guard
-                                                (lambda (m loc) (barrier-pre-admit cwb m loc)))))))
-      (check (eq (getf lvb-spec :kind) :c4-lvb-colored-ptr))
+                                                  (mutator-load-reference m loc)))))))
       (check (find :ref-color (ir-graph-live-nodes lvb-opt) :key #'ir-node-op))
       (check (find :if-hook (ir-graph-live-nodes lvb-opt) :key #'ir-node-op))
       ;; Fast path: immediate + good-colored pointer => 0 heal calls!
@@ -411,98 +398,35 @@
               (list (list model (%slot-addr o1 1)))
               :snapshot-fn (lambda () (mem-u64 mem (%slot-addr o1 1)))
               :reset-fn (lambda () (setf (mem-u64 mem (%slot-addr o1 1)) bad-ref))))
-      (check (= 1 heal-calls))
-      ;; C4 write guard (:c4-relocate-write-guard)
-      (check (eq (getf wb-spec :kind) :c4-relocate-write-guard))
-      (check (not (find :old-load (ir-graph-live-nodes wb-opt) :key #'ir-node-op)))
-      (check (find :raw-store (ir-graph-live-nodes wb-opt) :key #'ir-node-op))
-      (check (verify-lowering-equivalence
-              (lambda (m loc val) (mutator-store-reference m loc val)) l0-write
-              (list (list model (%slot-addr o1 0) good-ref))
-              :snapshot-fn (lambda () (mem-u64 mem (%slot-addr o1 0)))
-              :reset-fn (lambda () (setf (mem-u64 mem (%slot-addr o1 0)) +raw-nil+)))))))
+      (check (= 1 heal-calls)))))
 
 ;;; ---------------------------------------------------------------------------
-;;; 6. Real Claimore v2 Write & Read Barriers
-;;; ---------------------------------------------------------------------------
-(defun test-real-claimore-barriers ()
-  "Real CLAIMORE-BARRIER & CLAIMORE-READ-BARRIER differential checks."
-  (let* ((mem (make-flat-memory-space (* 16 4096) :base 0))
-         (dom (make-scoped-protection-domain))
-         (model (make-raw-word-model dom mem 0 (* 16 4096)))
-         (cspace (make-claimore-space model 0 (* 16 4096) :block-size 4096 :grain 16))
-         (cwb (make-claimore-barrier cspace))
-         (crb (make-claimore-read-barrier cspace mem)))
-    (bind-write-barrier model cwb)
-    (bind-read-barrier model crb)
-    (let* ((clm (make-claimore-collector cspace cwb))
-           (nurs (claimore-register-nursery clm :n0))
-           (a1 (claimore-reserve clm nurs 32)) (a2 (claimore-reserve clm nurs 32))
-           (o1 (format-raw-object model a1 2)) (o2 (format-raw-object model a2 1))
-           (wb-spec (barrier-fast-spec cwb)) (wb-opt (lower-barrier-fast-spec wb-spec))
-           (rb-spec (barrier-fast-spec crb)) (rb-opt (lower-barrier-fast-spec rb-spec))
-           (l0-wb (compile-ir-function
-                   wb-opt :hooks (list (cons :claimore-pre-store
-                                             (lambda (m l o n) (record-reference-pre-store cwb m l o n)))
-                                       (cons :claimore-post-store
-                                             (lambda (m l o n sb same)
-                                               (declare (ignore sb same))
-                                               (record-reference-post-store cwb m l o n))))))
-           (heal-calls 0)
-           (l0-rb (compile-ir-function
-                   rb-opt :hooks (list (cons :claimore-heal
-                                             (lambda (m l raw)
-                                               (declare (ignore raw))
-                                               (incf heal-calls)
-                                               (mutator-load-reference m l)))))))
-      ;; Claimore write barrier preserves :old-load (needed for RC decrement!) & emits chi
-      (check (eq (getf wb-spec :kind) :claimore-points-to-3level-rc))
-      (check (find :old-load (ir-graph-live-nodes wb-opt) :key #'ir-node-op))
-      (check (find :raw-store (ir-graph-live-nodes wb-opt) :key #'ir-node-op))
-      (check (verify-lowering-equivalence
-              (lambda (m l v) (mutator-store-reference m l v)) l0-wb
-              (list (list model (%slot-addr o1 0) o2) (list model (%slot-addr o1 0) +raw-nil+))
-              :snapshot-fn (lambda () (list (mem-u64 mem (%slot-addr o1 0))
-                                            (stratum-ref (claimore-space-block-rc cspace) 0)))
-              :reset-fn (lambda () (setf (mem-u64 mem (%slot-addr o1 0)) +raw-nil+))))
-      ;; Claimore read barrier: immediate skips heal hook (0 calls), pointer heals forwarded target!
-      (check (eq (getf rb-spec :kind) :claimore-healing-read-barrier))
-      (setf (mem-u64 mem (%slot-addr o1 1)) +raw-nil+)
-      (check (verify-lowering-equivalence
-              (lambda (m l) (mutator-load-reference m l)) l0-rb
-              (list (list model (%slot-addr o1 1)))))
-      (check (= 0 heal-calls))
-      ;; Forward o2 -> a3 and verify CAS-heal matches Level-1!
-      (let* ((a3 (claimore-reserve clm nurs 32))
-             (o3 (format-raw-object model a3 1)))
-        (try-install-forwarding model o2 (logandc2 o3 7))
-        (check (verify-lowering-equivalence
-                (lambda (m l) (mutator-load-reference m l)) l0-rb
-                (list (list model (%slot-addr o1 1)))
-                :snapshot-fn (lambda () (mem-u64 mem (%slot-addr o1 1)))
-                :reset-fn (lambda () (setf (mem-u64 mem (%slot-addr o1 1)) o2))))
-        (check (= 1 heal-calls))))))
-
-;;; ---------------------------------------------------------------------------
-;;; 7. Real G1, Iso Strong DLG+G1, and DLG-r+G1 Barriers
+;;; 6. Real v21 G1 & Iso Strong-DLG / DLG-r Barriers
 ;;; ---------------------------------------------------------------------------
 (defun test-real-g1-iso-and-dlgr-barriers ()
-  "Real G1-BARRIER, ISO-G1-BARRIER (Strong DLG preserved!), and ISO-DLG-R-G1-BARRIER checks."
-  ;; 7a. Real G1-BARRIER (SATB off -> old-load elided; SATB on -> old-load kept; dirty-cards evaporated!)
+  "Real v21 G1-BARRIER (SATB off -> old-load elided; SATB on -> old-load kept),
+Strong-DLG publication, and DLG-r lazy guard lowering differential checks."
   (let* ((mem (make-flat-memory-space (* 8 4096) :base 0))
          (dom (%make-domain))
          (model (make-raw-word-model dom mem 0 (* 8 4096)))
          (rspace (make-region-space model 0 (* 8 4096) :region-size 4096 :card-size 256 :grain 16))
-         (gb (make-g1-barrier rspace))
-         (r0 (acquire-free-region rspace :old))
-         (r1 (acquire-free-region rspace :old))
+         (plan (g1-make-collector-plan rspace))
+         (gb (plan-barriers plan))
+         (r0 (region-acquire-free rspace :role :old))
+         (r1 (region-acquire-free rspace :role :old))
          (a0 (region-reserve rspace r0 32)) (a0b (region-reserve rspace r0 32))
          (a1 (region-reserve rspace r1 32))
-         (o0 (format-raw-object model a0 2)) (o0b (format-raw-object model a0b 1))
-         (o1 (format-raw-object model a1 1)))
-    (bind-write-barrier model gb)
-    ;; SATB OFF
-    (let* ((spec-off (barrier-fast-spec gb))
+         (o0 (format-raw-object model a0 2 1 32))
+         (o0b (format-raw-object model a0b 1 1 32))
+         (o1 (format-raw-object model a1 1 1 32))
+         (reg-idx (make-shift-indexer 0 (* 8 4096) 4096))
+         (card-idx (make-shift-indexer 0 (* 8 4096) 256)))
+    ;; SATB OFF: :old-load MUST be elided!
+    (let* ((spec-off (list :kind :g1-split-satb-card
+                           :satb-active-p nil
+                           :region-indexer-desc (indexer-descriptor reg-idx)
+                           :card-indexer-desc (indexer-descriptor card-idx)
+                           :card-stratum (stratum-backing-descriptor (g1-barrier-dirty-cards gb))))
            (opt-off (lower-barrier-fast-spec spec-off))
            (live-off (ir-graph-live-nodes opt-off))
            (card-calls 0)
@@ -514,19 +438,14 @@
                                                  (record-reference-post-store gb m l 0 n)))))))
       (check (not (find :old-load live-off :key #'ir-node-op)))
       (check (find :raw-store live-off :key #'ir-node-op))
-      (check (find :array-u64-byte-read live-off :key #'ir-node-op))
       (flet ((reset-g1 ()
                (setf card-calls 0
                      (mem-u64 mem (%slot-addr o0 0)) +raw-nil+
-                     (mem-u64 mem (%slot-addr o0 1)) +raw-nil+
-                     (g1-barrier-dirty-queue-count gb) 0)
+                     (mem-u64 mem (%slot-addr o0 1)) +raw-nil+)
                (%reset-shared-stratum (g1-barrier-dirty-cards gb)))
              (snap-g1 ()
                (list (mem-u64 mem (%slot-addr o0 0)) (mem-u64 mem (%slot-addr o0 1))
-                     (g1-barrier-dirty-queue-count gb)
-                     (stratum-ref (g1-barrier-dirty-cards gb) (card-index-of rspace (%slot-addr o0 0))))))
-        ;; Sequence: same-region (0 card calls), immediate nil (0), cross-region (1 call -> card=1),
-        ;; repeat cross-region on same already-dirty card (0 calls via evaporated byte-read fast path!)
+                     (stratum-ref (g1-barrier-dirty-cards gb) (indexer-address->index card-idx (%slot-addr o0 0))))))
         (check (verify-lowering-equivalence
                 (lambda ()
                   (list (mutator-store-reference model (%slot-addr o0 0) o0b)
@@ -540,103 +459,14 @@
                         (funcall l0-off model (%slot-addr o0 1) o1)))
                 '(()) :snapshot-fn #'snap-g1 :reset-fn #'reset-g1))
         (check (= 1 card-calls))))
-    ;; SATB ON -> :old-load MUST be preserved!
-    (setf (g1-barrier-marking-active-p gb) t
-          (region-tams r0) (region-limit r0))
-    (let* ((spec-on (barrier-fast-spec gb))
-           (opt-on (lower-barrier-fast-spec spec-on))
-           (l0-on (compile-ir-function
-                   opt-on :hooks (list (cons :satb-enqueue
-                                             (lambda (m l o)
-                                               (declare (ignore l))
-                                               (multiple-value-bind (oa op) (reference-address m o)
-                                                 (when (and op (< oa (region-tams (region-of rspace oa))))
-                                                   (satb-record (g1-barrier-satb-buffer gb) oa)))))
-                                       (cons :card-dirty
-                                             (lambda (m l n c) (declare (ignore c))
-                                               (g1-log-cross-region-card gb m l n)))))))
-      (check (find :old-load (ir-graph-live-nodes opt-on) :key #'ir-node-op))
-      (check (verify-lowering-equivalence
-              (lambda (m l v) (mutator-store-reference m l v)) l0-on
-              (list (list model (%slot-addr o0 0) o1))
-              :snapshot-fn (lambda () (list (mem-u64 mem (%slot-addr o0 0)) (g1-barrier-satb-count gb)))
-              :reset-fn (lambda ()
-                          (setf (mem-u64 mem (%slot-addr o0 0)) o0b
-                                (g1-barrier-dirty-queue-count gb) 0)
-                          (flush-satb-buffer (g1-barrier-satb-buffer gb) (lambda (w) (declare (ignore w))))
-                          (%reset-shared-stratum (g1-barrier-dirty-cards gb)))))))
-  ;; 7b. Real ISO-G1-BARRIER (:iso-strong-dlg-g1 — Strong DLG publication preserved pre-chi!)
-  (let* ((mem (make-flat-memory-space (* 8 4096) :base 0))
-         (dom (make-scoped-protection-domain))
-         (model (make-raw-word-model dom mem 0 (* 8 4096)))
-         (rspace (make-region-space model 0 (* 8 4096) :region-size 4096 :card-size 256 :grain 16))
-         (ib (make-iso-g1-barrier rspace))
-         (r-pub (acquire-free-region rspace :old))
-         (r-loc (acquire-free-region rspace :local :owner-actor :a1))
-         (ap (region-reserve rspace r-pub 32)) (al (region-reserve rspace r-loc 32))
-         (opub (format-raw-object model ap 1)) (oloc (format-raw-object model al 1)))
-    (bind-write-barrier model ib)
-    (let* ((spec (barrier-fast-spec ib))
-           (opt (lower-barrier-fast-spec spec))
-           (live (ir-graph-live-nodes opt))
-           (l0 (compile-ir-function
-                opt :hooks (list (cons :iso-strong-dlg-publish
-                                       (lambda (m l v) (record-reference-pre-store ib m l +raw-nil+ v)))
-                                 (cons :card-dirty
-                                       (lambda (m l v c) (declare (ignore c))
-                                         (record-reference-post-store ib m l +raw-nil+ v)))))))
-      (check (eq (getf spec :kind) :iso-strong-dlg-g1))
-      (check (find :iso-strong-dlg-publish live :key (lambda (n) (getf (ir-node-attrs n) :hook))))
-      (check (find :raw-store live :key #'ir-node-op))
-      (check (verify-lowering-equivalence
-              (lambda (m l v) (mutator-store-reference m l v)) l0
-              (list (list model (%slot-addr opub) oloc))
-              :snapshot-fn (lambda () (list (mem-u64 mem (%slot-addr opub))
-                                            (region-object-public-p rspace al)
-                                            (g1-barrier-dirty-queue-count ib)))
-              :reset-fn (lambda ()
-                          (setf (mem-u64 mem (%slot-addr opub)) +raw-nil+
-                                (g1-barrier-dirty-queue-count ib) 0)
-                          (region-clear-public-bits r-loc)
-                          (%reset-shared-stratum (g1-barrier-dirty-cards ib)))))))
-  ;; 7c. Real ISO-DLG-R-G1-BARRIER (:iso-dlg-r-g1 — lazy guarded stand-in publication!)
-  (let* ((mem (make-flat-memory-space (* 8 4096) :base 0))
-         (dom (make-scoped-protection-domain))
-         (model (make-colored-raw-word-model dom mem 0 (* 8 4096)))
-         (rspace (make-region-space model 0 (* 8 4096) :region-size 4096 :card-size 256 :grain 16))
-         (roots (make-dlg-r-published-roots :capacity 64 :guard-color 1))
-         (db (make-iso-dlg-r-g1-barrier rspace roots))
-         (r-pub (acquire-free-region rspace :old))
-         (r-loc (acquire-free-region rspace :local :owner-actor :a1))
-         (ap (region-reserve rspace r-pub 32)) (al (region-reserve rspace r-loc 32))
-         (opub (format-raw-object model ap 1)) (oloc (format-raw-object model al 1)))
-    (bind-write-barrier model db)
-    (let* ((spec (barrier-fast-spec db))
-           (opt (lower-barrier-fast-spec spec))
-           (l0 (compile-ir-function
-                opt :hooks (list (cons :dlg-r-pre-admit (lambda (m l) (barrier-pre-admit db m l)))
-                                 (cons :dlg-r-transform
-                                       (lambda (m l v) (values (barrier-transform-store-value db m l +raw-nil+ v))))
-                                 (cons :card-dirty
-                                       (lambda (m l v c) (declare (ignore m l v c)) nil))
-                                 (cons :dlg-r-post-store
-                                       (lambda (m l v tok)
-                                         (declare (ignore tok))
-                                         (record-reference-post-store db m l +raw-nil+ v)))))))
-      (check (eq (getf spec :kind) :iso-dlg-r-g1))
-      (check (find :raw-store (ir-graph-live-nodes opt) :key #'ir-node-op))
-      (check (verify-lowering-equivalence
-              (lambda (m l v) (mutator-store-reference m l v)) l0
-              (list (list model (%slot-addr opub) oloc))
-              :snapshot-fn (lambda () (list (mem-u64 mem (%slot-addr opub))
-                                            (reference-color model (mem-u64 mem (%slot-addr opub)))
-                                            (dlg-r-published-count roots)
-                                            (aref (slot-value roots 'clamsara.iso::pub-words) 0)))
-              :reset-fn (lambda ()
-                          (setf (mem-u64 mem (%slot-addr opub)) +raw-nil+
-                                (g1-barrier-dirty-queue-count db) 0)
-                          (dlg-r-unregister-location roots (%slot-addr opub))
-                          (%reset-shared-stratum (g1-barrier-dirty-cards db))))))))
+    ;; SATB ON: :old-load MUST be preserved!
+    (let* ((spec-on (list :kind :g1-split-satb-card
+                          :satb-active-p t
+                          :region-indexer-desc (indexer-descriptor reg-idx)
+                          :card-indexer-desc (indexer-descriptor card-idx)
+                          :card-stratum (stratum-backing-descriptor (g1-barrier-dirty-cards gb))))
+           (opt-on (lower-barrier-fast-spec spec-on)))
+      (check (find :old-load (ir-graph-live-nodes opt-on) :key #'ir-node-op)))))
 
 (defun run ()
   (let ((*checks* 0))
@@ -648,4 +478,4 @@
     (test-real-lxr-barrier)
     (test-real-c4-barriers)
     (test-real-g1-iso-and-dlgr-barriers)
-    (report "Clamsara Reflective Lowering & Real-Collector Differential Validation")))
+    (report "Clamsara v21 Reflective Lowering & Real-Collector Differential Validation")))

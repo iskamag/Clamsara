@@ -53,17 +53,22 @@ must not be used again. Native hosts own their noninterruptible release."))
 (defmethod domain-idle-p ((domain protection-domain))
   (null (domain-owner domain)))
 
+(defgeneric owner-failed-p (owner)
+  (:documentation "True iff protection OWNER transitioned to a terminal :FAILED state."))
+(defmethod owner-failed-p (owner)
+  (declare (ignore owner))
+  nil)
+
 (defmacro with-protection ((domain owner) &body body)
   "Acquire protection on DOMAIN for OWNER, execute BODY, and release unless
-OWNER is a collector that transitioned to :FAILED."
+OWNER transitioned to :FAILED."
   (let ((dvar (gensym "DOMAIN"))
         (ovar (gensym "OWNER")))
     `(let ((,dvar ,domain)
            (,ovar ,owner))
        (acquire-protection ,dvar ,ovar)
        (unwind-protect (progn ,@body)
-         (unless (and (typep ,ovar 'collector)
-                      (eq (collector-phase ,ovar) :failed))
+         (unless (owner-failed-p ,ovar)
            (release-protection ,dvar ,ovar))))))
 
 (defgeneric call-with-protection (domain owner thunk)
@@ -71,6 +76,12 @@ OWNER is a collector that transitioned to :FAILED."
 (defmethod call-with-protection ((domain protection-domain) owner thunk)
   (with-protection (domain owner)
     (funcall thunk)))
+
+(defgeneric await-domain-grace (domain owner)
+  (:documentation "Await an epoch grace period on DOMAIN if epoch-capable, else no-op."))
+(defmethod await-domain-grace ((domain protection-domain) owner)
+  (declare (ignore owner))
+  (values))
 
 (defmacro with-heap-reference ((addr-var model value &optional allocator) &body body)
   "Bind ADDR-VAR to the canonical (UNSIGNED-BYTE 64) address of VALUE in MODEL
@@ -158,16 +169,10 @@ existing winning destination and NIL."))
 (defmethod evacuation-permitted-p ((model object-model) reference)
   (declare (ignore reference)) t)
 
-(defgeneric map-object-references (model reference visitor)
-  (:documentation "Visit strong pointer locations, once each, with borrowed
-OWNER and LOCATION arguments. No list, closure, or location object is built."))
-(defgeneric map-root-references (roots visitor)
-  (:documentation "Visit every protected strong external root location. Physical root storage
-remains stable throughout the family operation; repeated enumeration under the
-same protection covers the same locations. OWNER/LOCATION designators may be
-borrowed for one VISIT-REFERENCE callback and must not be retained by visitors.
-Repeated locations are allowed: marking and forwarding must be idempotent on
-already-repaired values. Visitors may be borrowed phase visitors."))
+(defgeneric map-object-references (model reference fn)
+  (:documentation "Invoke downward lexical closure FN(location) for each strong reference slot in REFERENCE."))
+(defgeneric map-root-references (roots fn)
+  (:documentation "Invoke downward lexical closure FN(owner location) for each protected strong external root location."))
 (defgeneric load-reference (owner location))
 (defgeneric store-reference (owner location value))
 (defgeneric load-reference-ordered (owner location &optional order)
@@ -246,9 +251,9 @@ to barriers with BARRIER-NEEDS-SOURCE-OBJECT-P, avoiding backward CONTAINING-OBJ
 
 ;;; Unified Reference Participant Protocol (roots, conditionals, DLG-r published roots, directories).
 (defclass reference-participant () ())
-(defgeneric participant-seed-roots (participant scope visitor))
-(defmethod participant-seed-roots ((participant reference-participant) scope visitor)
-  (declare (ignore scope visitor)) (values))
+(defgeneric participant-seed-roots (participant scope fn))
+(defmethod participant-seed-roots ((participant reference-participant) scope fn)
+  (declare (ignore scope fn)) (values))
 (defgeneric participant-resolve-conditionals (participant collector live-p-fn mark-fn drain-fn))
 (defmethod participant-resolve-conditionals ((participant reference-participant)
                                            collector live-p-fn mark-fn drain-fn)
@@ -262,10 +267,6 @@ to barriers with BARRIER-NEEDS-SOURCE-OBJECT-P, avoiding backward CONTAINING-OBJ
 (defgeneric retire-region (model base limit)
   (:documentation "Retire representation-owned auxiliary state for a dead
 region before allocator reuse. No per-object retirement walk is prescribed."))
-(defgeneric visit-reference (visitor owner location)
-  (:documentation "Visit one borrowed writable reference location. Consume OWNER
-and LOCATION synchronously; do not retain them beyond this callback. Root
-providers may repeat a location, including after its value has been repaired."))
 
 ;;; These are cold bindings, not a runtime resource graph. Transient facts
 ;;; can be shared by serialized collectors; persistent facts require one user.
@@ -330,34 +331,6 @@ providers may repeat a location, including after its value has been repaired."))
       (unless (zerop (logand diff mask)) (error "Unaligned address"))
       (ash diff (- shift)))))
 
-(defun stride-start-p (starts base limit stride address)
-  "Exact start membership in a packed start bitmap, without decoding payload."
-  (declare (type simple-bit-vector starts)
-           (type (unsigned-byte 64) base address)
-           (type (integer 1 #x10000000000000000) limit)
-           (type fixnum stride))
-  (and (<= base address) (< address limit)
-       (let ((raw-diff (- address base)))
-         (when (<= raw-diff most-positive-fixnum)
-           (let ((diff raw-diff))
-             (declare (type fixnum diff))
-             (multiple-value-bind (index remainder) (truncate diff stride)
-               (and (zerop remainder) (= 1 (sbit starts index)))))))))
-
-(defun shift-start-p (starts base limit shift mask address)
-  "Fast power-of-two start membership in a packed start bitmap."
-  (declare (type simple-bit-vector starts)
-           (type (unsigned-byte 64) base address)
-           (type (integer 1 #x10000000000000000) limit)
-           (type fixnum shift mask))
-  (and (<= base address) (< address limit)
-       (let ((raw-diff (- address base)))
-         (when (<= raw-diff most-positive-fixnum)
-           (let ((diff raw-diff))
-             (declare (type fixnum diff))
-             (and (zerop (logand diff mask))
-                  (= 1 (sbit starts (ash diff (- shift))))))))))
-
 (defclass allocator (collection-binding)
   ((model :type object-model :initarg :model :reader allocator-model)
    (base :type address :initarg :base :reader allocator-base)
@@ -406,11 +379,11 @@ providers may repeat a location, including after its value has been repaired."))
 (defun allocator-slot-count (allocator stride)
   (exact-stride-index (allocator-limit allocator) (allocator-base allocator) stride))
 
-(defgeneric map-allocator-range (allocator start end visitor &optional scanned-through)
+(defgeneric map-allocator-range (allocator start end fn &optional scanned-through)
   (:documentation "Scan current allocations of ALLOCATOR overlapping [START, END)
-whose starts are at or above SCANNED-THROUGH, invoking (SCAN-OBJECT VISITOR REF)
+whose starts are at or above SCANNED-THROUGH, invoking downward closure FN(ref)
 once per object. Returns updated SCANNED-THROUGH address cursor."))
-(defmethod map-allocator-range ((allocator allocator) start end visitor &optional scanned-through)
+(defmethod map-allocator-range ((allocator allocator) start end fn &optional scanned-through)
   (let* ((model (allocator-model allocator))
          (base (allocator-base allocator))
          (limit (allocator-limit allocator))
@@ -425,8 +398,23 @@ once per object. Returns updated SCANNED-THROUGH address cursor."))
                (obj-end (+ addr (object-span model reference))))
           (when (>= addr end) (return progress))
           (when (> obj-end start)
-            (scan-object visitor reference)
+            (funcall fn reference)
             (setf progress (max progress next))))))))
+
+;;; Uniform Space Protocol Bridges (MMTk x 10 single-responsibility spaces)
+(defgeneric space-contains-p (space address)
+  (:documentation "True iff ADDRESS lies within SPACE."))
+(defmethod space-contains-p ((space allocator) address)
+  (in-allocator-p space address))
+
+(defgeneric space-reserve (space bytes &optional owner)
+  (:documentation "Reserve BYTES in SPACE; returns (VALUES address present-p)."))
+(defmethod space-reserve ((space allocator) bytes &optional owner)
+  (reserve space bytes owner))
+
+(defgeneric space-charge (space)
+  (:documentation "Metadata byte footprint owned by SPACE."))
+(defmethod space-charge ((space allocator)) 0)
 
 (defgeneric allocator-tlab-supported-p (allocator)
   (:documentation "Cold proof that ALLOCATOR supports contiguous TLAB span leasing."))
@@ -534,13 +522,116 @@ Successful initialization must preserve any newborn-state facts established here
    ;; :IDLE, :RUNNING (pre-mutation), :MUTATING, :COMPLETE or :FAILED.
    (phase :type t :initform :idle :reader collector-phase)))
 
+(defmethod owner-failed-p ((owner collector))
+  (eq (collector-phase owner) :failed))
+
 (defclass precise-collector (collector)
   ((model :type object-model :initarg :model :reader collector-model)))
 
-(defgeneric visitor-domain (visitor)
-  (:documentation "Protection domain for this root/reference visitor. Borrowed
-phase visitors need not adopt a collector's lifecycle or authority fields."))
-(defmethod visitor-domain ((collector collector)) (collector-domain collector))
+;;; Shared atomic counter record & lean composable COLLECTOR-PLAN (14 effective slots total).
+(defclass collector-stats ()
+  ((words :type (simple-array (unsigned-byte 64) (8))
+          :initform (make-array 8 :element-type '(unsigned-byte 64) :initial-element 0)
+          :reader %stats-words)))
+
+(defun make-collector-stats ()
+  (make-instance 'collector-stats))
+
+(define-atomic-counters (%stats-words 8 :read %stat-get :inc %stat-inc :add %stat-add :write %stat-set)
+  (stats-minor-count :const +cstat-minors+)
+  (stats-major-count :const +cstat-majors+)
+  (stats-evacuated   :const +cstat-evacuated+)
+  (stats-reclaimed   :const +cstat-reclaimed+))
+
+(defclass collector-plan (precise-collector)
+  ((family       :initarg :family       :initform nil :reader plan-family)
+   (nursery      :initarg :nursery      :initform nil :reader plan-nursery)
+   (mature       :initarg :mature       :initform nil :reader plan-mature)
+   (large        :initarg :large        :initform nil :reader plan-large)
+   (barriers     :initarg :barriers     :initform nil :reader plan-barriers)
+   (coordination :initarg :coordination :initform nil :reader plan-coordination)
+   (forwarding   :initarg :forwarding   :initform nil :reader plan-forwarding)
+   (conditionals :initarg :conditionals :initform nil :reader plan-conditionals)
+   (policy       :initarg :policy       :initform nil :reader plan-policy)
+   (stats        :type collector-stats  :initarg :stats
+                 :initform (make-collector-stats) :reader plan-stats)))
+
+(defgeneric collector-collect-minor (collector roots &key owner)
+  (:documentation "Run a minor/local/nursery collection under the collector's protection protocol."))
+(defmethod collector-collect-minor ((collector collector) roots &key owner)
+  (declare (ignore owner))
+  (with-protection ((collector-domain collector) collector)
+    (collect collector roots)))
+(defmethod collector-collect-minor ((plan collector-plan) roots &key owner)
+  (if owner
+      (policy-collect-minor (plan-policy plan) plan roots :owner owner)
+      (with-protection ((collector-domain plan) plan)
+        (collect plan roots))))
+
+(defgeneric collector-collect-major (collector roots)
+  (:documentation "Run a full/major collection under the collector's protection protocol."))
+(defmethod collector-collect-major ((collector collector) roots)
+  (with-protection ((collector-domain collector) collector)
+    (collect-major collector roots)))
+
+(defgeneric collector-charge (collector)
+  (:documentation "Total metadata byte footprint across all spaces and strata of COLLECTOR."))
+(defmethod collector-charge ((collector collector)) 0)
+(defmethod collector-charge ((plan collector-plan))
+  (+ (if (plan-nursery plan) (space-charge (plan-nursery plan)) 0)
+     (if (plan-mature plan) (space-charge (plan-mature plan)) 0)
+     (if (plan-large plan) (space-charge (plan-large plan)) 0)
+     (if (plan-forwarding plan) (forwarding-charge (plan-forwarding plan)) 0)))
+
+;;; Pure CLOS Policy Double-Dispatch Protocol on COLLECTOR-PLAN (Zero TYPEP!)
+(defgeneric policy-admits-size-p (policy plan bytes))
+(defmethod policy-admits-size-p (policy plan bytes)
+  (declare (ignore policy))
+  (let ((n (plan-nursery plan)) (m (plan-mature plan)))
+    (or (and n (allocation-request-valid-p n bytes))
+        (and m (allocation-request-valid-p m bytes)))))
+
+(defgeneric policy-reserve (policy plan bytes owner))
+(defmethod policy-reserve (policy plan bytes owner)
+  (declare (ignore policy))
+  (reserve (or (plan-nursery plan) (plan-mature plan)) bytes owner))
+
+(defgeneric policy-reserve-shared (policy plan bytes owner))
+(defmethod policy-reserve-shared (policy plan bytes owner)
+  (declare (ignore policy))
+  (reserve (plan-mature plan) bytes owner))
+
+(defgeneric policy-format-reference (policy plan address))
+(defmethod policy-format-reference (policy plan address)
+  (declare (ignore policy))
+  (reference-at (collector-model plan) address))
+
+(defgeneric policy-publish-shared (policy plan value owner))
+(defmethod policy-publish-shared (policy plan value owner)
+  (declare (ignore policy plan owner))
+  value)
+
+(defgeneric policy-make-mutator-context (policy plan id))
+(defmethod policy-make-mutator-context (policy plan id)
+  (declare (ignore policy plan id))
+  nil)
+
+(defgeneric policy-live-count (policy plan))
+(defmethod policy-live-count (policy plan)
+  (declare (ignore policy))
+  (+ (if (plan-nursery plan) (allocated-count (plan-nursery plan)) 0)
+     (if (plan-mature plan) (allocated-count (plan-mature plan)) 0)
+     (if (plan-large plan) (allocated-count (plan-large plan)) 0)))
+
+(defgeneric policy-contains-start-p (policy plan address))
+(defmethod policy-contains-start-p (policy plan address)
+  (declare (ignore policy))
+  (or (and (plan-nursery plan) (allocator-start-p (plan-nursery plan) address))
+      (and (plan-mature plan) (allocator-start-p (plan-mature plan) address))
+      (and (plan-large plan) (allocator-start-p (plan-large plan) address))))
+
+(defgeneric policy-collect-minor (policy plan roots &key owner))
+(defgeneric policy-collect-major (policy plan roots))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Pluggable Forwarding Storage Core Protocol (Concept 5)
@@ -578,6 +669,7 @@ Returns (VALUES winner-destination won-p)."))
 (defgeneric collector-forwarding (collector)
   (:documentation "Return the FORWARDING-STORAGE used by moving COLLECTOR, or NIL for non-moving collectors."))
 (defmethod collector-forwarding ((collector collector)) nil)
+(defmethod collector-forwarding ((plan collector-plan)) (plan-forwarding plan))
 
 (defgeneric collector-admits-size-p (collector bytes)
   (:documentation "True iff COLLECTOR can admit a single allocation of BYTES."))
@@ -612,10 +704,14 @@ Defaults to (REFERENCE-AT MODEL ADDRESS); colored collectors (e.g. C4) attach th
 (defgeneric collector-minor-count (collector)
   (:documentation "Total minor/local/RC/nursery collection pauses completed by COLLECTOR."))
 (defmethod collector-minor-count ((collector collector)) 0)
+(defmethod collector-minor-count ((plan collector-plan))
+  (stats-minor-count (plan-stats plan)))
 
 (defgeneric collector-major-count (collector)
   (:documentation "Total major/full/backup-trace collections completed by COLLECTOR."))
 (defmethod collector-major-count ((collector collector)) 0)
+(defmethod collector-major-count ((plan collector-plan))
+  (stats-major-count (plan-stats plan)))
 
 (defgeneric collector-make-mutator-context (collector id)
   (:documentation "Register and return a per-mutator context (e.g. Iso actor or Claimore nursery), or NIL."))
@@ -643,6 +739,31 @@ reservation for BYTES. Returns (VALUES address present-p)."))
         (when (major-collection-supported-p collector)
           (with-protection (domain collector)
             (collect-major collector roots))
+          (multiple-value-bind (addr ok) (try-reserve)
+            (when ok (return-from collector-refill (values addr t)))))))
+    (values nil nil)))
+
+(defmethod collector-refill ((plan collector-plan) bytes roots &key owner shared context-roots)
+  (flet ((try-reserve ()
+           (if shared
+               (collector-reserve-shared plan bytes owner)
+               (collector-reserve plan bytes owner))))
+    (multiple-value-bind (addr ok) (try-reserve)
+      (when ok (return-from collector-refill (values addr t))))
+    ;; Try independent actor-local / nursery scoped collection FIRST (no global STW!)
+    (when (and owner (not shared) (or context-roots roots))
+      (policy-collect-minor (plan-policy plan) plan (or context-roots roots) :owner owner)
+      (multiple-value-bind (addr ok) (try-reserve)
+        (when ok (return-from collector-refill (values addr t)))))
+    (when roots
+      (let ((domain (collector-domain plan)))
+        (with-protection (domain plan)
+          (collect plan roots))
+        (multiple-value-bind (addr ok) (try-reserve)
+          (when ok (return-from collector-refill (values addr t))))
+        (when (major-collection-supported-p plan)
+          (with-protection (domain plan)
+            (collect-major plan roots))
           (multiple-value-bind (addr ok) (try-reserve)
             (when ok (return-from collector-refill (values addr t)))))))
     (values nil nil)))
@@ -692,6 +813,26 @@ failure is terminal because the heap or collector state cannot be replayed."
     (:mutating nil)
     (t (error "Collection mutation started outside a collection"))))
 
+(defun call-in-collection-phase (collector thunk)
+  "Execute THUNK inside a valid :RUNNING collection phase if COLLECTOR is not already active."
+  (let ((cur (collector-phase collector)))
+    (if (member cur '(:running :mutating))
+        (funcall thunk)
+        (let ((done nil))
+          (unless (member cur '(:idle :complete))
+            (error "Collector is in terminal failed state"))
+          (setf (slot-value collector 'phase) :running)
+          (unwind-protect
+               (multiple-value-prog1 (funcall thunk)
+                 (setf (slot-value collector 'phase) :complete
+                       done t))
+            (unless done
+              (if (eq (collector-phase collector) :mutating)
+                  (setf (slot-value collector 'phase) :failed)
+                  (progn
+                    (abort-collection collector)
+                    (setf (slot-value collector 'phase) cur)))))))))
+
 (defgeneric abort-collection (collector)
   (:documentation "Restore collector-local state after an error before
 BEGIN-COLLECTION-MUTATION. The heap is intact. Implementations must not mutate
@@ -716,7 +857,7 @@ first irreversible change on every copying route."
           (install-forwarding model value target)
           (rebuild-reference model value target)))))
 
-(defmethod visit-reference ((collector precise-collector) owner location)
+(defun %trace-location (collector owner location)
   (let* ((old (load-reference owner location))
          (new (trace-reference collector old)))
     (unless (eql old new)
@@ -724,16 +865,15 @@ first irreversible change on every copying route."
       (store-reference owner location new))
     new))
 
-(defgeneric scan-object (collector reference)
-  (:documentation "Scan one retained object using the family's location visitor."))
-(defmethod scan-object ((collector precise-collector) reference)
-  (map-object-references (collector-model collector) reference collector))
-
 (defun drain-pending (collector)
-  (loop
-    (multiple-value-bind (object present) (next-pending-object collector)
-      (unless present (return))
-      (scan-object collector object))))
+  (let ((model (collector-model collector)))
+    (flet ((visit-loc (location)
+             (%trace-location collector model location)))
+      (declare (dynamic-extent #'visit-loc))
+      (loop
+        (multiple-value-bind (object present) (next-pending-object collector)
+          (unless present (return))
+          (map-object-references model object #'visit-loc))))))
 
 (defun run-collection (collector roots body)
   "The common whole-invocation boundary for fixed named family operations."
@@ -801,9 +941,34 @@ change."))
 
 (defmethod collect-body ((collector precise-collector) roots)
   (prepare-collection collector)
-  (map-root-references roots collector)
+  (flet ((visit-root (owner location)
+           (%trace-location collector owner location)))
+    (declare (dynamic-extent #'visit-root))
+    (map-root-references roots #'visit-root))
   (drain-pending collector)
   (finish-collection collector))
+
+;;; Pure CLOS policy double-dispatch methods for COLLECTOR-PLAN (defined after all DEFGENERICs).
+(defmethod collector-admits-size-p ((plan collector-plan) bytes)
+  (policy-admits-size-p (plan-policy plan) plan bytes))
+(defmethod collector-reserve ((plan collector-plan) bytes &optional owner)
+  (policy-reserve (plan-policy plan) plan bytes owner))
+(defmethod collector-reserve-shared ((plan collector-plan) bytes &optional owner)
+  (policy-reserve-shared (plan-policy plan) plan bytes owner))
+(defmethod collector-format-reference ((plan collector-plan) address)
+  (policy-format-reference (plan-policy plan) plan address))
+(defmethod collector-publish-shared ((plan collector-plan) value &optional owner)
+  (policy-publish-shared (plan-policy plan) plan value owner))
+(defmethod collector-make-mutator-context ((plan collector-plan) id)
+  (policy-make-mutator-context (plan-policy plan) plan id))
+(defmethod collector-live-count ((plan collector-plan))
+  (policy-live-count (plan-policy plan) plan))
+(defmethod collector-contains-start-p ((plan collector-plan) address)
+  (policy-contains-start-p (plan-policy plan) plan address))
+(defmethod collect-body ((plan collector-plan) roots)
+  (policy-collect-minor (plan-policy plan) plan roots))
+(defmethod collect-major-body ((plan collector-plan) roots)
+  (policy-collect-major (plan-policy plan) plan roots))
 
 (defmethod release-protection ((domain local-domain) (owner collector))
   (require-protection domain owner)
@@ -819,20 +984,18 @@ change."))
 
 (defclass vector-roots (reference-participant)
   ((values :type vector :initarg :values :reader root-values)
-   (domain :type protection-domain :initarg :domain)))
+   (domain :type protection-domain :initarg :domain :reader roots-domain)))
 
 (defun make-vector-roots (domain values)
   (make-instance 'vector-roots :domain domain :values (coerce values 'vector)))
 
-(defmethod participant-seed-roots ((roots vector-roots) scope visitor)
+(defmethod participant-seed-roots ((roots vector-roots) scope fn)
   (declare (ignore scope))
-  (map-root-references roots visitor))
+  (map-root-references roots fn))
 
-(defmethod map-root-references ((roots vector-roots) visitor)
-  (unless (eq (slot-value roots 'domain) (visitor-domain visitor))
-    (error "Roots are not covered by this protection domain"))
+(defmethod map-root-references ((roots vector-roots) fn)
   (dotimes (index (length (root-values roots)))
-    (visit-reference visitor roots index)))
+    (funcall fn roots index)))
 (defmethod load-reference ((roots vector-roots) location)
   (aref (root-values roots) location))
 (defmethod store-reference ((roots vector-roots) location value)

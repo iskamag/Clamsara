@@ -13,8 +13,11 @@
    ;; Concrete 1D & 2D Backings
    #:host-bit-stratum #:shared-host-bit-stratum #:make-host-bit-stratum
    #:host-byte-stratum #:shared-host-byte-stratum #:make-host-byte-stratum
+   #:host-u16-stratum #:make-host-u16-stratum
    #:host-word-stratum #:shared-host-word-stratum #:make-host-word-stratum
    #:host-saturating-rc-stratum #:make-host-saturating-rc-stratum
+   #:inline-header-stratum #:make-inline-header-stratum
+   #:header-bit-ref
    #:+rc-stuck+
    #:va-bit-stratum #:shared-va-bit-stratum #:make-va-bit-stratum #:va-bit-stratum-required-bytes
    #:va-byte-stratum #:shared-va-byte-stratum #:make-va-byte-stratum #:va-byte-stratum-required-bytes

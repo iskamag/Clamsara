@@ -181,7 +181,7 @@
            (p1 (reserve pool 24))
            (p2 (reserve pool 24))
            (i1 (reserve immix 64))
-           (r0 (acquire-free-region rspace :eden))
+           (r0 (region-acquire-free rspace :role :eden))
            (ro (region-reserve rspace r0 48)))
       (format-raw-object model b1 1 2 32)
       (format-raw-object model b2 1 4 48)
@@ -344,7 +344,8 @@ humongous-cont, retry-before-pre-store ordering, and participant-retire-dead."
       (declare (ignore s))
       (check (not ok)))
     ;; Multi-region humongous object: interior address in :humongous-cont resolves to :humongous-start!
-    (multiple-value-bind (head haddr) (acquire-humongous-regions rspace 8192)
+    (let* ((head (region-acquire-humongous rspace 8192))
+           (haddr (when head (region-base head))))
       (check (not (null head)))
       (format-raw-object model haddr 1 1022 8192)
       (multiple-value-bind (s ok) (containing-object-start rspace (+ haddr 4096 64))
@@ -385,7 +386,7 @@ support-root mapping, model-bound participant-retire-dead, and :SHARED-P thread 
         (check (= 1 (conditional-fin-count reg)))
         (rejects (resolve-conditionals reg model #'live-p #'mark #'drain))
         ;; CRITICAL P0 FIX: f2 MUST still be active with target & support untouched!
-        (check (= 1 (sbit (conditional-fin-active reg) fid)))
+        (check (= 1 (stratum-ref (conditional-fin-active reg) fid)))
         (check (= f2 (aref (conditional-fin-targets reg) fid)))
         (check (= s2 (aref (conditional-fin-support reg) fid)))
         ;; Pop 1st pending finalizer, retry resolve-conditionals -> f2 now queues & resurrects cleanly!
@@ -454,7 +455,8 @@ support-root mapping, model-bound participant-retire-dead, and :SHARED-P thread 
         (check (member (reference-address model o-sup) visited)))
       ;; RC pinning with external key o-ext-key MUST still pin in-heap ephemeron value o-moved!
       (let ((pinned nil))
-        (conditionals-pin-for-rc reg model alloc
+        (conditionals-pin-for-rc reg model
+                                 (lambda (addr) (<= (allocator-base alloc) addr (1- (bump-cursor alloc))))
                                  (lambda (addr) (declare (ignore addr)) t)
                                  (lambda (addr) (push addr pinned)))
         (check (member (reference-address model o-moved) pinned))

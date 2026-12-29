@@ -180,12 +180,27 @@
 ;;; Compatibility subclass for profiler tools (constructed directly via :CLASS, zero change-class).
 (defclass guest-family (genimmix) ())
 
-;;; Open EQL-specialized collector-heap construction protocol (all 7 collectors, zero ecase).
+;;; Open EQL-specialized collector-heap construction protocol over BUILD-COLLECTOR-PLAN
+;;; (all 8 v21 collectors: :genimmix, :g1, :iso-g1, :iso-dlg-r, :claimore, :claimore-dlg-r, :c4, :lxr).
 (defun make-guest-memory-instance (domain bytes &optional shared-tables)
   (let ((memory (gm:make-guest-memory domain bytes :class 'guest-memory)))
     (when shared-tables
       (setf (memory-shared-tables memory) shared-tables))
     memory))
+
+(defun round-claimore-bytes (region-size region-count &optional (blocks-per-sb 8))
+  (let ((blocks (* blocks-per-sb (max 1 (ceiling region-count blocks-per-sb)))))
+    (* region-size blocks)))
+
+(defgeneric mutator-context-id (context)
+  (:method ((ctx iso-actor)) (iso-actor-id ctx))
+  (:method ((ctx claimore-nursery)) (nursery-id ctx))
+  (:method (ctx) ctx))
+
+(defgeneric mutator-context-initarg (context)
+  (:method ((ctx iso-actor)) :actor)
+  (:method ((ctx claimore-nursery)) :nursery)
+  (:method (ctx) (declare (ignore ctx)) nil))
 
 (defgeneric make-guest-collector-heap (collector &key nursery-bytes mature-bytes
                                                    region-size region-count
@@ -210,11 +225,10 @@
   (let* ((domain (adapter:make-scoped-lisp-domain))
          (end (* region-size region-count))
          (memory (make-guest-memory-instance domain end shared-tables))
-         (rspace (make-region-space memory 0 end :region-size region-size :grain 16 :card-size 256))
-         (barrier (make-g1-barrier rspace)))
-    (bind-write-barrier memory barrier)
-    (values (make-g1-collector rspace barrier :max-eden-regions 2 :tenuring-threshold 2)
-            memory nil)))
+         (plan (build-collector-plan :g1 memory domain
+                                     :base 0 :total-bytes end
+                                     :region-size region-size :card-size 256 :grain 16)))
+    (values plan memory nil)))
 
 (defmethod make-guest-collector-heap ((collector (eql :iso-g1))
                                       &key (region-size 32768) (region-count 24)
@@ -222,12 +236,11 @@
   (let* ((domain (adapter:make-scoped-lisp-domain))
          (end (* region-size region-count))
          (memory (make-guest-memory-instance domain end shared-tables))
-         (rspace (make-region-space memory 0 end :region-size region-size :grain 16 :card-size 256))
-         (barrier (make-iso-g1-barrier rspace))
-         (family (progn (bind-write-barrier memory barrier)
-                        (make-iso-g1-collector rspace barrier :max-eden-regions 2 :tenuring-threshold 2)))
-         (actor (collector-make-mutator-context family :main)))
-    (values family memory (list :actor actor))))
+         (plan (build-collector-plan :iso-g1 memory domain
+                                     :base 0 :total-bytes end
+                                     :region-size region-size :card-size 256 :grain 16))
+         (actor (collector-make-mutator-context plan :main)))
+    (values plan memory (list :actor actor))))
 
 (defmethod make-guest-collector-heap ((collector (eql :iso-dlg-r))
                                       &key (region-size 32768) (region-count 24)
@@ -235,29 +248,37 @@
   (let* ((domain (adapter:make-scoped-lisp-domain))
          (end (* region-size region-count))
          (memory (gm:provision-color-banks (make-guest-memory-instance domain end shared-tables) '(1)))
-         (rspace (make-region-space memory 0 end :region-size region-size :grain 16 :card-size 256))
-         (pub-roots (make-dlg-r-published-roots :capacity 4096 :guard-color 1))
-         (wb (make-iso-dlg-r-g1-barrier rspace pub-roots))
-         (rb (make-dlg-r-read-barrier rspace pub-roots :reader-actor :main))
-         (family (progn (bind-write-barrier memory wb)
-                        (bind-read-barrier memory rb)
-                        (make-iso-g1-collector rspace wb :max-eden-regions 2 :tenuring-threshold 2
-                                               :dlg-r-roots pub-roots)))
-         (actor (collector-make-mutator-context family :main)))
-    (values family memory (list :actor actor))))
+         (plan (build-collector-plan :iso-dlg-r memory domain
+                                     :base 0 :total-bytes end
+                                     :region-size region-size :card-size 256 :grain 16))
+         (actor (collector-make-mutator-context plan :main)))
+    (values plan memory (list :actor actor))))
 
 (defmethod make-guest-collector-heap ((collector (eql :claimore))
                                       &key (region-size 32768) (region-count 24)
                                            shared-tables &allow-other-keys)
   (let* ((domain (adapter:make-scoped-lisp-domain))
-         (end (* region-size region-count))
+         (end (round-claimore-bytes region-size region-count 8))
          (memory (make-guest-memory-instance domain end shared-tables))
-         (cspace (make-claimore-space memory 0 end :block-size region-size :grain 16 :blocks-per-mb 8))
-         (barrier (make-claimore-barrier cspace))
-         (family (progn (bind-write-barrier memory barrier)
-                        (make-claimore-collector cspace barrier)))
-         (nursery (collector-make-mutator-context family :main)))
-    (values family memory (list :nursery nursery))))
+         (plan (build-collector-plan :claimore memory domain
+                                     :base 0 :total-bytes end
+                                     :block-size region-size :grain 16
+                                     :blocks-per-mb 4 :mbs-per-sb 2))
+         (nursery (collector-make-mutator-context plan :main)))
+    (values plan memory (list :nursery nursery))))
+
+(defmethod make-guest-collector-heap ((collector (eql :claimore-dlg-r))
+                                      &key (region-size 32768) (region-count 24)
+                                           shared-tables &allow-other-keys)
+  (let* ((domain (adapter:make-scoped-lisp-domain))
+         (end (round-claimore-bytes region-size region-count 8))
+         (memory (gm:provision-color-banks (make-guest-memory-instance domain end shared-tables) '(1)))
+         (plan (build-collector-plan :claimore-dlg-r memory domain
+                                     :base 0 :total-bytes end
+                                     :block-size region-size :grain 16
+                                     :blocks-per-mb 4 :mbs-per-sb 2))
+         (nursery (collector-make-mutator-context plan :main)))
+    (values plan memory (list :nursery nursery))))
 
 (defmethod make-guest-collector-heap ((collector (eql :c4))
                                       &key (region-size 32768) (region-count 24)
@@ -265,11 +286,10 @@
   (let* ((domain (adapter:make-scoped-lisp-domain))
          (end (* region-size region-count))
          (memory (gm:provision-color-banks (make-guest-memory-instance domain end shared-tables) '(1 2 3)))
-         (rspace (make-region-space memory 0 end :region-size region-size :grain 16 :card-size 256))
-         (lvb (make-c4-lvb-barrier rspace)))
-    (bind-read-barrier memory lvb)
-    (values (make-c4-collector rspace lvb :reloc-live-percent 85 :work-capacity 16384)
-            memory nil)))
+         (plan (build-collector-plan :c4 memory domain
+                                     :base 0 :total-bytes end
+                                     :region-size region-size :card-size 256 :grain 16)))
+    (values plan memory nil)))
 
 (defmethod make-guest-collector-heap ((collector (eql :lxr))
                                       &key (region-size 32768) (region-count 24)
@@ -277,20 +297,18 @@
   (let* ((domain (adapter:make-scoped-lisp-domain))
          (end (* region-size region-count))
          (memory (make-guest-memory-instance domain end shared-tables))
-         (immix (make-immix-allocator memory 0 end :block-size region-size :line-size 128
-                                      :grain 16 :track-line-counts t))
-         (barrier (make-lxr-coalescing-barrier immix :buffer-capacity 16384 :satb-capacity 65536)))
-    (bind-write-barrier memory barrier)
-    (values (make-lxr-collector immix barrier :buffer-capacity 16384 :work-capacity 16384)
-            memory nil)))
+         (plan (build-collector-plan :lxr memory domain
+                                     :base 0 :total-bytes end
+                                     :block-size region-size :line-size 128 :grain 16)))
+    (values plan memory nil)))
 
 (defun make-guest-runtime (&key (collector :genimmix)
                                 (nursery-bytes 32768) (mature-bytes (* 16 32768))
                                 (region-size 32768) (region-count 24)
                                 (client-class 'guest-runtime)
                                 (stack-size 65536))
-  "Construct a Maclina guest runtime backed by any of the 7 collectors:
-:GENIMMIX (default), :G1, :ISO-G1, :ISO-DLG-R, :CLAIMORE, :C4, or :LXR."
+  "Construct a Maclina guest runtime backed by any of the 8 v21 collectors:
+:GENIMMIX (default), :G1, :ISO-G1, :ISO-DLG-R, :CLAIMORE, :CLAIMORE-DLG-R, :C4, or :LXR."
   (multiple-value-bind (family memory initargs)
       (make-guest-collector-heap collector
                                  :nursery-bytes nursery-bytes :mature-bytes mature-bytes
@@ -307,37 +325,43 @@
    (mode :initarg :mode :initform :strong-dlg :reader cluster-mode)
    (actors :initarg :actors :reader cluster-actors)))
 
+(defgeneric cluster-mode-family (mode)
+  (:method ((mode (eql :strong-dlg))) :iso-g1)
+  (:method ((mode (eql :dlg-r))) :iso-dlg-r)
+  (:method ((mode (eql :claimore-dlg-r))) :claimore-dlg-r))
+
 (defun make-iso-maclina-cluster (&key (actor-ids '(:actor-1 :actor-2))
                                       (mode :strong-dlg)
                                       (region-size 32768) (region-count 32)
                                       (max-local-regions 2) (stack-size 65536))
-  "Create a multi-actor Maclina Lisp cluster sharing one Iso+G1 (:STRONG-DLG) or Iso+DLG-r (:DLG-R) heap."
+  "Create a multi-actor Maclina Lisp cluster sharing one Iso+G1 (:STRONG-DLG),
+Iso+DLG-r (:DLG-R), or Claimore+DLG-r (:CLAIMORE-DLG-R) heap."
+  (declare (ignore max-local-regions))
   (let* ((domain (adapter:make-scoped-lisp-domain))
-         (end (* region-size region-count))
+         (fam-kw (cluster-mode-family mode))
+         (dlg-r-p (member mode '(:dlg-r :claimore-dlg-r)))
+         (end (if (eq fam-kw :claimore-dlg-r)
+                  (round-claimore-bytes region-size region-count 8)
+                  (* region-size region-count)))
          (tables (make-instance 'guest-shared-tables))
          (memory (make-guest-memory-instance domain end tables))
-         (rspace (make-region-space memory 0 end :region-size region-size :grain 16 :card-size 256))
-         (pub-roots (when (eq mode :dlg-r)
-                      (gm:provision-color-banks memory '(1))
-                      (make-dlg-r-published-roots :capacity 4096 :guard-color 1)))
-         (barrier (if pub-roots
-                      (make-iso-dlg-r-g1-barrier rspace pub-roots)
-                      (make-iso-g1-barrier rspace)))
          (family (progn
-                   (bind-write-barrier memory barrier)
-                   (when pub-roots
-                     (bind-read-barrier memory (make-dlg-r-read-barrier rspace pub-roots)))
-                   (make-iso-g1-collector rspace barrier :max-eden-regions 2 :tenuring-threshold 2
-                                          :dlg-r-roots pub-roots)))
+                   (when dlg-r-p (gm:provision-color-banks memory '(1)))
+                   (build-collector-plan fam-kw memory domain
+                                         :base 0 :total-bytes end
+                                         :region-size region-size :card-size 256
+                                         :block-size region-size :grain 16
+                                         :blocks-per-mb 4 :mbs-per-sb 2)))
          (clients nil))
     (dolist (id actor-ids)
-      (let* ((actor (iso-register-actor family (make-iso-actor id :max-local-regions max-local-regions)))
+      (let* ((ctx (collector-make-mutator-context family id))
+             (kw (mutator-context-initarg ctx))
              (client (adapter:make-client family memory :class 'guest-runtime
                                           :stack-size stack-size
-                                          :initargs (list :actor actor :shared-tables tables))))
+                                          :initargs (list kw ctx :shared-tables tables))))
         (install-guest-primitives client)
-        (when pub-roots
-          ;; Public :OLD mailbox cell so DLG-r guards stored private references lazily.
+        (when dlg-r-p
+          ;; Public shared mailbox cell so DLG-r guards stored private references lazily.
           (setf (svref (guest-mailbox client) 0) (allocate client gm:+cons+ 32 t)))
         (push (cons id client) clients)))
     (make-instance 'iso-maclina-cluster
@@ -355,45 +379,46 @@
 
 (defun iso-send-value (from-client to-client value)
   "Publish VALUE from FROM-CLIENT and deliver to TO-CLIENT's inbox.
-Under Strong DLG (:ISO-G1), eagerly publishes VALUE; under DLG-r (:ISO-DLG-R),
-stores VALUE into TO-CLIENT's public mailbox cell so the write barrier guards it lazily."
+Under Strong DLG (:ISO-G1), eagerly publishes VALUE; under DLG-r (:ISO-DLG-R or
+:CLAIMORE-DLG-R), stores VALUE into TO-CLIENT's public mailbox cell so the write
+barrier guards it lazily."
   (let* ((family (adapter:runtime-family from-client))
          (domain (collector-domain family))
-         (from-actor (guest-actor from-client))
-         (to-actor (guest-actor to-client))
+         (from-ctx (guest-mutator-context from-client))
+         (to-ctx (guest-mutator-context to-client))
          (memory (adapter:runtime-memory from-client))
-         (rspace (g1-space family)))
+         (space (plan-mature family)))
     (unless (eq family (adapter:runtime-family to-client))
-      (error "Actors do not share one Iso+G1 cluster"))
+      (error "Actors do not share one multi-actor cluster"))
     (language:check-value from-client value)
     (require-access domain nil)
-    (check-actor-domain-access domain (iso-actor-id from-actor))
-    (check-actor-domain-access domain (iso-actor-id to-actor))
+    (check-actor-domain-access domain (mutator-context-id from-ctx))
+    (check-actor-domain-access domain (mutator-context-id to-ctx))
     (multiple-value-bind (addr ptr) (reference-address memory value)
-      (when (and ptr (not (region-object-public-p rspace addr)))
-        (let ((r (region-of rspace addr)))
-          (unless (eql (region-owner-actor r) (iso-actor-id from-actor))
-            (error 'clamsara-error
-                   :message "Iso isolation violation: cannot send another actor's private object")))))
+      (when (and ptr (not (pub-object-public-p space addr)))
+        (unless (eql (pub-owner-actor space addr) (mutator-context-id from-ctx))
+          (error 'clamsara-error
+                 :message "Actor isolation violation: cannot send another actor's private object"))))
     (let ((mailbox (svref (guest-mailbox to-client) 0)))
       (if mailbox
           (setf (field from-client mailbox 16) value)
           (progn
-            (iso-publish-value family value from-actor)
+            (collector-publish-shared family value from-ctx)
             (setf (aref (guest-inbox to-client) 0) value))))
     value))
 
 (defun cluster-collect-actor (cluster actor-id)
-  "Run an independent actor-local GC on ACTOR-ID without pausing other actors."
+  "Run an independent actor-local / nursery GC on ACTOR-ID without pausing other actors."
   (let* ((client (cluster-actor cluster actor-id))
          (family (cluster-family cluster)))
     (maclina.vm-cross:call-with-execution
      (adapter:runtime-execution client)
      (lambda ()
-       (iso-collect-local family (guest-actor client) (guest-actor-root-source client))))))
+       (collector-collect-minor family (guest-actor-root-source client)
+                                :owner (guest-mutator-context client))))))
 
 (defun cluster-collect-global (cluster &key (major nil))
-  "Run a global G1 Young/Mixed or Full GC across all actors in CLUSTER."
+  "Run a global Young/Minor or Full/Major GC across all actors in CLUSTER."
   (let ((family (cluster-family cluster))
         (domain (cluster-domain cluster)))
     (with-protection (domain family)

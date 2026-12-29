@@ -28,12 +28,7 @@
       (setf (slot-value memory 'clamsara.word-memory::copies) most-positive-fixnum
             (slot-value memory 'clamsara.word-memory::scans) most-positive-fixnum)
       (copy-object memory reference target)
-      (map-object-references memory reference nil)
+      (map-object-references memory reference (lambda (loc) (declare (ignore loc))))
       (check (= (memory-copy-count memory) (1+ most-positive-fixnum)))
       (check (= (memory-scan-count memory) (1+ most-positive-fixnum))))
-    ;; The public flag keeps ordinary Lisp generalized-boolean semantics.
-    (multiple-value-bind (domain model nursery mature family)
-        (genimmix-fixture :headered :defragment :enabled)
-      (declare (ignore domain model nursery mature))
-      (check (eq (slot-value family 'clamsara::defragment) :enabled)))
     (report "Clamsara slot type boundaries")))

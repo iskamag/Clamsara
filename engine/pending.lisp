@@ -35,7 +35,9 @@ smaller proven frontier may supply its own work storage explicitly."))
                  (>= (pending-capacity storage) minimum)
                  (or (null (slot-value storage 'domain)) (eq domain (slot-value storage 'domain)))
                  (every (lambda (allocator) (eq t (pending-covers-p storage allocator))) allocators))
-      (error "Pending storage lacks coverage, capacity, or shares another protection domain"))))
+      (error "Pending storage lacks coverage, capacity, or shares another protection domain"))
+    (setf (slot-value storage 'domain) domain)
+    storage))
 
 ;;; Unified fixed-array LIFO work buffer (with fast SIMPLE-VECTOR path and
 ;;; compatibility support for rank-one non-simple VECTOR backings).

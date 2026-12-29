@@ -309,7 +309,11 @@ MODE is :FLAT, :PAGED-57BIT, or :HIGH-HALF-64BIT (#xffff800000000000)."
           (remember-store barrier2 (reference-address model p2))
           (acquire-protection domain collector)
           (prepare-collection collector)
-          (map-dirty-objects barrier2 collector)
+          (map-dirty-objects barrier2
+                             (lambda (obj)
+                               (map-object-references model obj
+                                 (lambda (loc)
+                                   (trace-reference collector (load-reference model loc))))))
           (release-protection domain collector)
           (check (marked-p (mark-storage-of collector) (reference-address model p0)))
           (check (marked-p (mark-storage-of collector) (reference-address model p1))))))))
@@ -425,16 +429,6 @@ MODE is :FLAT, :PAGED-57BIT, or :HIGH-HALF-64BIT (#xffff800000000000)."
 ;;; ---------------------------------------------------------------------------
 ;;; Adversarial Wave 2B Regression & Multi-Threaded Concurrency Tests
 ;;; ---------------------------------------------------------------------------
-(defclass %test-satb-visitor ()
-  ((words :initform nil :accessor %satb-v-words)
-   (fail-on :initarg :fail-on :initform nil :accessor %satb-v-fail-on)))
-
-(defmethod satb-visit-word ((v %test-satb-visitor) word)
-  (when (and (%satb-v-fail-on v) (= word (%satb-v-fail-on v)))
-    (error "planned-satb-visitor-unwind"))
-  (push word (%satb-v-words v))
-  (values))
-
 (defclass %test-rollback-barrier (write-barrier)
   ((admits :initform 0 :accessor %rb-admits)
    (rollbacks :initform 0 :accessor %rb-rollbacks)
@@ -513,14 +507,20 @@ and FLUSH-SATB-BUFFER-TO-VISITOR drains with zero closures."
         (error () nil))
       (check refill-blocked)
       (check (= (satb-buffer-count satb) 2)))
-    ;; Zero-closure visitor protocol drains BOTH entries in FIFO order!
-    (let ((v (make-instance '%test-satb-visitor :fail-on #x2000)))
-      (handler-case (flush-satb-buffer-to-visitor satb v) (error () nil))
-      (check (equal (%satb-v-words v) (list #x1000)))
+    ;; Downward closure flush drains entries in FIFO order and preserves unvisited entries on unwind!
+    (let ((seen nil)
+          (fail-on #x2000))
+      (handler-case
+          (flush-satb-buffer satb (lambda (word)
+                                    (when (and fail-on (= word fail-on))
+                                      (error "planned-satb-closure-unwind"))
+                                    (push word seen)))
+        (error () nil))
+      (check (equal seen (list #x1000)))
       (check (= (satb-buffer-count satb) 1))
-      (setf (%satb-v-fail-on v) nil)
-      (check (= 1 (flush-satb-buffer-to-visitor satb v)))
-      (check (equal (%satb-v-words v) (list #x2000 #x1000)))
+      (setf fail-on nil)
+      (check (= 1 (flush-satb-buffer satb (lambda (word) (push word seen)))))
+      (check (equal seen (list #x2000 #x1000)))
       (check (satb-buffer-empty-p satb)))))
 
 (defun test-barrier-cas-rollback-and-tlab-alignment ()

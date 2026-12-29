@@ -1,13 +1,16 @@
-# Clamsara Architecture Specification (SICL-Shaped v20)
+# Clamsara Architecture Specification (v21)
 
 Clamsara is a composable garbage collection framework for Common Lisp with
-Mezzano supervisor execution as a primary target.
+Mezzano supervisor execution as a primary target. See [`paper-v21/`](../paper-v21/README.md)
+for the complete v21 design paper, Claimore v21 proof, AMOP family metaclass
+specification, protocol reference, and acceptance gates.
 
 It is organized as **small, acyclic, SICL-shaped protocol systems** paired with
-zero-allocation, Snowgrave-closable realizations. Collectors are not fixed
-taxonomy labels wrapping monoliths; they are composed from six orthogonal,
-lawful concepts whose Level-1 CLOS semantics lower into Level-0 raw machine
-operations and are differentially validated against the Level-1 reference.
+zero-allocation, Snowgrave-closable realizations. Collectors are composed from
+orthogonal, lawful concepts via `family-class` / `deffamily` and assembled into
+a uniform `collector-plan` using pure CLOS policy double-dispatch (zero
+`*-visitor` singletons, zero hot-path `typep`/`ecase` monoliths, and `<= 17`
+effective slots per runtime class).
 
 ---
 
@@ -34,20 +37,25 @@ zero dependencies on concrete collectors, schedulers, pagers, or hosted models:
           Transactions, Liveness/Participants, Classic GCs)
                       /       |        |       \
                      v        v        v        v
-          clamsara/regions  raw-meta  concurrency  ...
-                     |                  |
-                     +--------+---------+
-                              v
-          clamsara/g1 -> clamsara/iso (+ DLG-r)
-          clamsara/claimore
-          clamsara/c4
-          clamsara/lxr
+          clamsara/regions  raw-meta  concurrency -> clamsara/publication
+                     |                  |               (Strong-DLG & DLG-r)
+                     +--------+---------+--------------+
+                              |                        |
+                              v                        v
+                  clamsara/g1 -> clamsara/iso     clamsara/claimore
+                  clamsara/c4                     (v21 + Claimore+DLG-r)
+                  clamsara/lxr
+                              \                        /
+                               v                      v
+                                  clamsara/families
+                       (AMOP family-class, deffamily, 10 families,
+                        build-collector-plan)
 ```
 
 Capabilities are proved directly on the **actual objects** (`memory-space`
-capability mixins, `protection-domain` mixins, `stratum` precision /
-atomicity / destructiveness mixins, `object-model` layout) — never on a
-detached boolean host descriptor.
+capability mixins verified via `verify-capability-methods`, `protection-domain`
+mixins, `stratum` precision/atomicity/destructiveness mixins, `object-model`
+layout) — never on a detached boolean descriptor.
 
 ---
 
@@ -56,44 +64,36 @@ detached boolean host descriptor.
 A running program mutates **References** stored in **Locations** denoting
 **Objects** in an address space.
 
-### 1.1 Object Model (Pure Layout)
+### 1.1 Object Model & Downward Lexical Closures
 `object-model` describes physical object layout only (`allocation-quantum`,
 `model-covers-extent-p`, `reference-target`, `rebuild-reference`,
 `reference-at`, `object-span`, `copy-object`, `map-object-references`).
 Forwarding is **not** an intrinsic law of `object-model`; it is a
-`forwarding-storage` Stratum (Section 2 & 5).
+`forwarding-storage` Stratum.
+
+All hot traversal protocols take downward `dynamic-extent` lexical closures
+(zero `*-visitor` singletons, zero heap allocation under SBCL, CCL, and
+Snowgrave `bind-entry`):
+- `(map-object-references model ref fn)` calls `(funcall fn location)`
+- `(map-root-references provider fn)` calls `(funcall fn owner location)`
+- `(map-dirty-objects barrier fn)` calls `(funcall fn reference)`
+- `(flush-satb-buffer buffer fn)` calls `(funcall fn word)`
 
 ### 1.2 References (Target + Offset + Edge State)
 - `reference-target (model value)` -> `(values base-address interior-offset pointer-p)`.
-  Ordinary object-start pointers return `interior-offset = 0`. Derived or
-  interior pointers return their offset relative to `base-address` (or resolve
-  enclosing start through Geometry's `containing-object-start`).
 - **Edge State (In-Pointer Metadata):** `reference-color (model value)` and
   `with-reference-color (model value color)` project collector-owned bits
-  carried inside a reference word itself (e.g. C4/ZGC `marked0`/`marked1`/
-  `remapped` color bits). Models without colored pointers return `0` and
-  passthrough. Edge state is distinct from node state: two references to the
-  same object may carry different colors simultaneously.
+  carried inside a reference word (C4 `marked0`/`marked1`/`remapped`; DLG-r
+  `+dlg-r-guard-color+`).
 
-### 1.3 Locations (Strength, Ordering, Pairing, Stable Handles)
-Every reference location `(owner, location)` supports:
-- `load-reference` / `store-reference`
-- `load-reference-ordered (owner location order)` / `store-reference-ordered (owner location value order)`
-- `cas-reference (owner location expected new &optional order)` -> `(values old-value won-p)`
-- `location-strength (owner location)` -> `:strong | :weak | :ephemeron-key | :ephemeron-value | :finalizer`
-- Optional `reference-location-address (model location)` for address-indexed
-  barriers and `describe-reference-location (owner location)` for stable
-  re-addressable handles (DLG-r published roots, Evha exact directories).
-
-### 1.4 Reference Participants
-External roots, weak/ephemeron/finalizer registries, DLG-r published-root
-sets, and cross-heap directories implement one uniform protocol:
-- `participant-seed-roots (participant scope visitor)`
-- `participant-resolve-conditionals (participant collector live-p-fn mark-fn drain-fn)`
-  (and zero-allocation `resolve-conditionals-for-collector` dispatching directly on
-  `collector-word-live-p`, `collector-mark-word`, and `collector-drain-mark-work` with zero closures)
-- `participant-repair-forwarded (participant model forwarding)`
-- `participant-retire-dead (participant live-p-fn)`
+### 1.3 Locations & Reference Participants
+Every reference location `(owner, location)` supports `load-reference`,
+`store-reference`, `load-reference-ordered`, `store-reference-ordered`,
+`cas-reference`, `location-strength`, and `reference-location-address`.
+External roots, weak/ephemeron/finalizer registries (`conditional-registry`),
+and `dlg-r-published-roots` implement `reference-participant`
+(`participant-seed-roots`, `participant-repair-forwarded`,
+`participant-retire-dead`).
 
 ---
 
@@ -102,173 +102,106 @@ sets, and cross-heap directories implement one uniform protocol:
 A **Stratum** is a finite map `Domain -> Value` with default `⊥` (1D spatial
 `Index -> Value`, or 2D relational `Row × Column -> Value`).
 
-### 2.1 Composable Mixin Laws
-Every Stratum declares its contract via orthogonal CLOS mixins:
-- **Precision:** `exact-stratum` vs. `conservative-stratum` (over-approximating:
-  sound for remembered/dirty sets, never sound for direct reclamation without
-  an exact filter).
-- **Destructiveness:** `nondestructive-stratum` vs. `destructive-stratum`
-  (in-header forwarding destroys the source header; concurrent relocation
-  MUST require `nondestructive-stratum`).
-- **Concurrency:** `private-stratum`, `monotone-shared-stratum` (`0 -> 1`
-  idempotent writes), `atomic-stratum` (CAS / atomic-OR / fetch-add),
-  `double-buffered-stratum` (generation swap), `versioned-stratum` (seal vs.
-  dirty generation, e.g. Claimore Fine).
-- **Value Algebra:** `bit-stratum`, `byte-stratum`, `word-stratum`,
-  `saturating-rc-stratum` (`{0, 1, 2, 3=⊤}` where `⊤ ± 1 = ⊤`),
-  `address-stratum`, `record-stratum`.
-
-### 2.2 Algebraic Operations
-- Cell ops: `stratum-ref`, `(setf stratum-ref)`, `stratum-cas`,
-  `stratum-atomic-or`, `stratum-atomic-add`, `stratum-clear`,
-  `stratum-clear-range`.
-- Word/bulk ops: `stratum-word-count`, `stratum-word`, `(setf stratum-word)`,
-  `stratum-combine! (dst src op)` (`:ior`, `:and`, `:andc2`, `:xor`, `:add`,
-  `:sat-add`), `stratum-project! (source destination ratio op)` (`:ior`, `:sum`).
-- 2D Slicing: `stratum-rows`, `stratum-columns`, `stratum-edge-ref`,
-  `(setf stratum-edge-ref)`, `stratum-slice (matrix row &optional target-view)`
-  returning a zero-allocation 1D slice view over row `row`.
-- Sparse discovery: `stratum-next-set-cell (stratum start)` ->
-  `(values index present-p)` and `stratum-map-set-cells (stratum visitor)`.
-- Lifecycle & accounting: `stratum-phase` (`:open`, `:sealed`, `:in-use`,
-  `:retired`, `:failed`), `seal-stratum`, `begin-stratum-use`,
-  `retire-stratum`, `fail-stratum`, `flip-stratum`, `stratum-charge` (exact
-  physical bytes across backing + summary/index storage).
-
-### 2.3 Realizations (Zero Hash Tables, Zero Adjustable Arrays, Zero `etypecase`)
-- Backings: `host-bit-stratum`, `host-byte-stratum`, `host-word-stratum`,
-  `host-saturating-rc-stratum`, `va-bit-stratum`, `va-byte-stratum`,
-  `va-word-stratum`, `va-sparse-word-stratum` (preallocated directory +
-  demand-committed VA chunks), `pte-dirty-stratum` (0-byte hardware Tier 0),
-  `bitmatrix-stratum`, `double-buffered-stratum-pair`.
-- Coarsened summary views (towers of projected Strata):
-  - `radix-summary-stratum`: recursive 32-ary / 64-ary OR-projected bit tower
-    (generalizes `index-set`).
-  - `count-summary-stratum`: recursive SUM-projected occupancy/tournament tree.
-  - `bounded-active-stratum`: collector-private fixed-capacity active index
-    (cold-rejected on shared strata!).
-  - `two-tier-rset-stratum`: bounded sparse card list overflowing into a
-    coarsened source-region bit-stratum.
+- **Mixin Laws:** `exact-stratum` vs. `conservative-stratum`;
+  `nondestructive-stratum` vs. `destructive-stratum`; `private-stratum`,
+  `monotone-shared-stratum`, `atomic-stratum`, `double-buffered-stratum`,
+  `versioned-stratum`; `bit-stratum`, `byte-stratum`, `u16-stratum`,
+  `word-stratum`, `saturating-rc-stratum` (`{0,1,2,3=⊤}`), `address-stratum`.
+- **Algebra:** `stratum-ref`, `stratum-cas`, `stratum-atomic-or`,
+  `stratum-atomic-add`, `stratum-clear`, `stratum-combine!`,
+  `stratum-project!`, `stratum-edge-ref`, `stratum-slice`,
+  `stratum-next-set-cell`, `stratum-map-set-cells`, `stratum-map-set-range`,
+  and exact `stratum-charge`.
+- **Realizations (Zero Hash Tables, Zero Adjustable Arrays):**
+  `host-bit-stratum`, `host-byte-stratum`, `host-u16-stratum`,
+  `host-word-stratum`, `host-saturating-rc-stratum`, `va-bit-stratum`,
+  `va-byte-stratum`, `va-word-stratum`, `va-sparse-word-stratum`,
+  `pte-dirty-stratum`, `bitmatrix-stratum`, `radix-summary-stratum`,
+  `count-summary-stratum`, `bounded-active-stratum`, and `two-tier-rset-stratum`.
 
 ---
 
 ## 3. Concept 3: Geometry & Granules
 
-Heap spaces are hierarchical compositions of nested granules addressed by an
-open **`granule-indexer`** protocol (never restricted to one contiguous
-power-of-two range):
-- `shift-indexer`: power-of-two stride over `[base, limit)` (evaporates to `ash`).
-- `stride-indexer`: arbitrary exact stride (e.g. 24B/48B segregated pools).
-- `segmented-indexer`: discontiguous multi-segment virtual address maps
-  (Mezzano multi-area spaces, ZGC sparse VA).
-
-Core Geometry operations:
-- `indexer-address->index` / `indexer-index->address` / `indexer-contains-p`
-- `same-granule-p (indexer a b)`
-- `containing-object-start (space address)` (uses Start-Stratum / BOT / fixed
-  stride; unifies interior root resolution, Iso source lookup, and G1 card scan).
-- Four carving laws: contiguous bump (with TLAB sub-granule leasing +
-  parseability/filler contract), free-run bump (Immix/Claimore/LXR),
-  free-list/segregated pool, and multi-granule contiguous span (humongous).
-- Per-granule metadata (`role`, `age`, `tams`, `owner-actor`, `public-count`,
-  `in-cset`, `external-rc`, `dirty-gen`, `seal-gen`) are modeled as Strata at
-  that granule level.
+Heap spaces compose nested granules via an open `granule-indexer` protocol
+(`shift-indexer`, `stride-indexer`, `segmented-indexer`):
+- `bump-allocator`, `pool-allocator`, `immix-allocator` (lines + blocks +
+  `host-u16-stratum` live counts), `region-space` (uniform regions + cards +
+  humongous spans + public/owner metadata), and `superblock-space` (Claimore
+  3-level `Block` / `Metablock` / `Superblock` hierarchy).
 
 ---
 
 ## 4. Concept 4: Barrier Transactions & Staged Lowering (`clamsara/lowering`)
 
-Mutator graph events are `alloc/init-store`, `load`, `store`, `cas`, and
-`bulk-copy`.
-
-### 4.1 Unified Read & Write Transaction Pipelines
-There is **one** `read-barrier` protocol (wired into `mutator-load-reference`
-and `barrier-cas-reference`) and **one** `write-barrier` / `barrier-pipeline`
-protocol:
-
-- **Store / CAS Transaction:**
-  1. `pre-admit` (reserve capacity / join epoch guard)
-  2. `[raw old-load]` (emitted **only** when `barrier-needs-old-value-p` is true)
-  3. `pre-transform` (may transform stored value, e.g. DLG-r stand-in, enforce
-     Strong DLG publication, or request `:retry` before commitment `χ`)
-  4. `commit` (sole raw `store-reference` or `cas-reference`)
-  5. `post-win` (non-failing completion: SATB push, card dirty, RC/object-log,
-     Evha install) OR `post-loss` (rollback reservations + read-barrier heal!)
-- **Load Transaction:**
-  1. `pre-load-admit`
-  2. `raw-load`
-  3. `post-load-validate` (may request `:retry` if target sealed, e.g. Evha)
-  4. `post-load-heal` (C4 LVB color check -> off-heap forwarding heal ->
-     writable-slot CAS heal -> incremental-update mark; DLG-r foreign read trap)
-  5. `post-load-release` (in `unwind-protect`: leaves reader epoch cleanly on return or unwind)
-- **Object-Level Coalescing Trigger:** `barrier-needs-source-object-p` requests
-  `containing-object-start` without requiring `old` or `new` (LXR coalescing
-  object snapshot, Steele barrier, object-cards).
-
-### 4.2 Staged Lowering & Differential Validation (`clamsara/lowering`)
-Barriers and Strata support two aligned execution levels:
-- **Level 1:** Direct CLOS protocol execution (reference semantics).
-- **Level 0:** Effect-annotated IR graph (`ir-node` with read/write resource
-  footprints & `χ` barriers) -> CLOS optimization passes:
-  - **Dead-op elision** (PTE writes evaporate to 0 ops; unused `old` loads and
-    unreachable slow paths vanish),
-  - **GVN / CSE fusion** (composed `Iso + SATB + Card` computes `src-addr`,
-    `dst-addr`, `src-region`, `dst-region`, and immediate tests once),
-  - **Stratum evaporation** (shifts, masks, direct raw-memory ops),
-  -> `lower-barrier-fast-spec` compiles real collector `barrier-fast-spec`
-  declarations directly through this pipeline into standard Common Lisp emission
-  + **`verify-lowering-equivalence`** differential checking against Level 1!
+There is one unified `read-barrier` protocol (`mutator-load-reference`,
+`barrier-cas-reference`) and one `write-barrier` / `barrier-pipeline` protocol:
+- **Store / CAS Transaction:** `pre-admit` -> optional old-load (only when
+  `barrier-needs-old-value-p` is true; Claimore's source-local barrier returns
+  `NIL`) -> `pre-transform` -> `commit` -> `post-win` / `post-loss`.
+- **Load Transaction:** `pre-load-admit` -> `raw-load` -> `post-load-validate`
+  -> `post-load-heal` (C4 LVB or DLG-r lazy promotion trap) -> `post-load-release`.
+- **Staged Lowering (`clamsara/lowering`):** Effect-annotated IR, dead-op
+  elision, GVN/CSE fusion, stratum evaporation, and `verify-lowering-equivalence`
+  against Level-1 CLOS semantics.
 
 ---
 
-## 5. Concept 5: Liveness, Forwarding, Conditionals & Reclamation
+## 5. Concept 5: Liveness, Publication, Claimore v21 & AMOP Families
 
-### 5.1 Partial Collection Scope
-Every partial or full collection is defined by `(Scope C, Boundary Proof,
-Exposure Proof)`:
-- Full GC (`C = All`), GenImmix Minor (`C = Nursery`), G1 (`C = CSet`),
-  Iso (`C = Actor Private`, Strong DLG empty boundary), DLG-r (`C = Actor
-  Private`, published-root locations + sealed pub epoch), Claimore
-  (`C = Block/MB/SB`, `external-rc` + 256×256 matrices), C4 (`C = Relocation
-  Pages`, LVB + off-heap forwarding), LXR (`C = Immix Space`, 2-bit saturating
-  RC + concurrent SATB cycle backup).
+### 5.1 Orthogonal Publication (`clamsara/publication`)
+`pub-owner-actor`, `pub-in-private-p`, `pub-object-public-p`, and
+`pub-mark-public` decouple actor isolation from heap geometry. Both
+`region-space` (`:iso-g1`, `:iso-dlg-r`) and `superblock-space`
+(`:claimore-dlg-r`) plug directly into `strong-dlg-barrier` and
+`dlg-r-guard-barrier` + `dlg-r-read-barrier` + `dlg-r-published-roots`.
 
-### 5.2 Pluggable Forwarding Storage
-`forwarding-storage` decouples relocation tables from `object-model`:
-- `in-header-forwarding` (`destructive-stratum`, STW moving collectors)
-- `off-heap-forwarding-table` (`nondestructive-stratum`, atomic CAS over
-  `va-word-stratum` or `host-word-stratum`, required for C4 concurrent relocation).
+### 5.2 Real Claimore v21 (`clamsara/claimore`)
+- **Strictly Source-Local Write Barrier:** Reads 0 old slot values, writes 0
+  target metadata words, and maintains **zero** target-RC or pointed-by slots
+  (`mb-blk-points-to`, `mb-blk-points-to-foreign`, `mb-blk-points-forward`,
+  `sb-fine-metablocks`, `sb-mb-points-to`, `sb-mb-points-to-foreign`, plus
+  superblock-only `sb-rc`).
+- **Dynamic Cross-SB Worklist:** Computes exact cross-metablock/superblock
+  liveness per collection (reclaiming dead cycles spanning live superblocks
+  with 0 payload reads in dead or internal non-escaping blocks), self-heals
+  stale `blk-points-to-foreign` bits, and supports `:forward-cutoff` scoped
+  searches.
+- **Triaged Compaction:** Sparse metablocks compact via **Map PTE compaction**
+  (`va-remap-capability` + `tlb-shootdown-capability` -> 0 object bytes copied,
+  same physical frame, transparent CLOS Copy fallback on non-VA spaces);
+  fragmented single blocks use rare **Move compaction** with epoch grace.
+- **Thread-Local Nurseries:** Pooled 256×256 line-bitmatrix MGC peeling and
+  OVC evacuation, orthogonally composable with DLG-r (`:claimore-dlg-r`).
 
-### 5.3 Unified Conditionals (`L` vs. `S`)
-`conditional-registry` implements `reference-participant` with explicit
-`:weak-before-finalizer` (clear against logical `L`) vs.
-`:weak-after-finalizer` (clear against physical survivor `S`), Hayes ephemeron
-least fixed point, callback support-root ownership, and forwarding repair.
+### 5.3 Pluggable Forwarding & Conditionals
+- `in-header-forwarding` (`destructive-stratum`) and `off-heap-forwarding-table`
+  (`nondestructive-stratum`, required for C4 concurrent relocation).
+- `conditional-registry` with `:weak-before-finalizer` (`L`) vs.
+  `:weak-after-finalizer` (`S`), Hayes ephemerons, and forwarding repair.
 
-### 5.4 Fallible Relocation
-Every relocating collector treats movement as partial/fallible per object
-(`Moved(dst)` vs. `Pinned-in-Place`), unifying pinning, humongous objects,
-Iso stationary public objects, and evacuation failure.
+### 5.4 AMOP Family Metaclass (`clamsara/families`)
+`family-class` validates axis compatibility at `finalize-inheritance` for every
+`deffamily` declaration (nursery, structure, reclaim, moving, barrier, scope,
+and concurrency axes). `build-collector-plan` checks host `memory-space`
+capabilities via `validate-component` and assembles any of the 10 built-in
+families (`:cheney`, `:mark-sweep`, `:genimmix`, `:g1`, `:iso-g1`,
+`:iso-dlg-r`, `:claimore`, `:claimore-dlg-r`, `:c4`, `:lxr`).
 
 ---
 
 ## 6. Concept 6: Coordination, Commitment `χ`, & Authority
 
-- **Pre-`χ` (Speculative / Staged):** Failure restores collector phase cleanly
-  (`abort-collection`) and leaves the heap untouched.
-- **Post-`χ` (`begin-collection-mutation`):** Failure poisons the collector to
-  `:failed` and retains protection until `abandon-protection`.
-- **Concurrent Grace before Erasure:** Physical storage reuse requires
-  (1) producer termination (`termination-coordinator` over `work-packet-pool`
-  and mutator logs), (2) reader quiescence (`epoch-domain`), and
-  (3) hardware coherency (`mem-fence` + `shootdown-tlb` before VA reuse).
-- **External Seams:** `clamsara/threst-hosted` remains an optional adapter;
-  Clamsara core has zero dependency on Threst, Wonderworld, or Capabara.
-- **AMOP Collector-Mutator Protocol (`clamsara`):** Runtimes (such as
-  `clamsara/maclina` or native supervisors) interact with any collector through
-  one uniform, open CLOS protocol without collector-specific `ecase`/`typep`
-  branching: `domain-idle-p`, `call-with-protection` / `with-protection`,
+- **Pre-`χ` vs. Post-`χ`:** Failure before `begin-collection-mutation` aborts
+  cleanly (`abort-collection`); failure after poisons the collector to `:failed`
+  until `abandon-protection`.
+- **Concurrent Grace:** Physical reuse requires producer termination
+  (`concurrent-mark-coordinator` / `work-packet-ring`), reader quiescence
+  (`epoch-domain`), and hardware coherency (`mem-fence` + `shootdown-tlb`).
+- **Collector-Mutator Protocol (`clamsara`):** Runtimes (`clamsara/maclina`,
+  supervisors) interact with any collector through uniform CLOS methods:
   `collector-admits-size-p`, `collector-reserve`, `collector-reserve-shared`,
   `collector-format-reference`, `collector-refill`, `collector-publish-shared`,
-  `collector-minor-count`, `collector-major-count`, and
-  `collector-make-mutator-context`.
+  `collector-collect-minor`, `collector-collect-major`, `collector-live-count`,
+  `collector-contains-start-p`, `collector-minor-count`, `collector-major-count`,
+  and `collector-make-mutator-context`.

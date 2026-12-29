@@ -41,19 +41,19 @@ borrowed for the whole call and repaired in place. This is a cold factory."
       (setf (slot-value domain 'allocation-context) context)
       context)))
 
-(defmethod map-root-references ((domain allocation-domain) visitor)
+(defmethod map-root-references ((domain allocation-domain) fn)
   ;; The primary authenticates/accesses the actual borrowed actor selection.
   (call-next-method)
   (let ((context (slot-value domain 'allocation-context)))
     (when context
       (let* ((roots (allocation-roots context))
              (inputs (slot-value context 'inputs)))
-        (map-root-references roots visitor)
+        (map-root-references roots fn)
         ;; Simple vectors have no displaced-storage alias. An identical bank
         ;; is already covered; never enumerate that same location twice.
         (when (and inputs (not (eq inputs (root-values roots))))
           (dotimes (index (length inputs))
-            (visit-reference visitor context index)))))))
+            (funcall fn context index)))))))
 
 (defmethod load-reference ((context allocation-context) location)
   (borrowed-coverage (collector-domain (slot-value context 'family)))

@@ -26,8 +26,9 @@ With this checkout and Threst registered with ASDF:
 
 `make-hosted-allocation-context` connects a collector family to an idle
 `allocation-domain`. Caller roots live in a simple-vector bank. Collections
-visit the bank alongside Threst's actor roots; actor roots remain unsigned
-16-bit, while the bank stores full word-format values.
+visit the bank alongside Threst's actor roots via downward lexical closures;
+actor roots remain unsigned 16-bit, while the bank stores full word-format
+values.
 
 - `allocation-roots` returns the bank as `vector-roots`; `root-values` reads the
   repaired caller roots.
@@ -58,13 +59,13 @@ The fast path calls `allocate-pair` or `allocate-node` directly. When capacity
 runs out, the host registers the inputs as roots, runs one complete collection,
 and retries with repaired values.
 
-- Sticky: one normal attempt, then one full attempt.
-- Other families: one normal collection. Region-age may escalate to a major when
-  promotion capacity requires it.
+- `genimmix`: one minor attempt, escalating to major when promotion capacity
+  requires it (`(:normal :major)`).
+- `cheney` and `mark-sweep`: one normal collection (`(:normal)`).
 
 Allocation and initialization use the normal mutator route and write barrier.
-`allocation-request-valid-p` checks request geometry only, so a valid
-request can still run out of live capacity.
+`allocation-request-valid-p` checks request geometry only, so a valid request
+can still run out of live capacity.
 
 ## Failure
 
@@ -80,22 +81,8 @@ Keep other scheduler and heap operations out of the call.
 ## Tests
 
 Run `(asdf:test-system :clamsara/threst-hosted-allocation)`. Tests cover moving
-roots, aliasing, refill, OOM, and injected failures, isolated cleanly via
+roots, aliasing, refill, OOM, and injected failures (including 0-byte host
+allocation on the fast path), isolated cleanly via
 `threst:with-isolated-model-state` without mutating caller scheduler state.
 
-## Workload
-
-For a sustained region-age workload, register this checkout and Threst, then
-run:
-
-```sh
-sbcl --no-sysinit --no-userinit --script tools/generation-workload.lisp
-```
-
-The workload allocates 20,001 objects in each word format and keeps a 24-element
-sliding list behind a long-lived anchor. Allocation pressure drives every
-collection; the runner requires minors and automatic majors and checks each list
-value. Final explicit majors retain 25 objects, then reclaim all after the roots
-are released. Reported heap bytes measure the managed address range.
-
-For source execution, see the [Maclina client](maclina.md).
+For source execution across all 8 runtime collectors, see the [Maclina client](maclina.md).

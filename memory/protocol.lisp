@@ -206,6 +206,13 @@ Each spec is READER-NAME or (READER-NAME &key CONST INC ADD WRITER BOOLEAN)."
 (defclass va-remap-capability () ())
 (defclass tlb-shootdown-capability () ())
 
+;;; Cold-time capability admission protocol.
+;;; Concrete MOP primary-method verification lives in memory/admission.lisp
+;;; (cold-only) so memory/protocol.lisp stays 100% Snowgrave-closable.
+(defgeneric validate-component (component host)
+  (:method-combination progn)
+  (:documentation "Cold admission verifying COMPONENT's required capabilities on HOST."))
+
 (defun require-capability (space capability-class)
   "Cold admission proof that SPACE provides CAPABILITY-CLASS."
   (unless (typep space capability-class)
@@ -317,3 +324,88 @@ Each spec is READER-NAME or (READER-NAME &key CONST INC ADD WRITER BOOLEAN)."
   (:documentation "Purge stale TLB entries for [BASE, BASE+BYTES) across SCOPE (coordinated with Threst)."))
 (defgeneric tlb-epoch (space)
   (:documentation "Monotonic count of completed TLB shootdowns in SPACE."))
+
+;;; ---------------------------------------------------------------------------
+;;; CLOS Strategy Dispatch Over Capabilities (Zero Hot-Path TYPEP / Flags)
+;;; Fallbacks specialize on T so capability mixins ALWAYS win regardless of
+;;; superclass order in host classes (SIMULATED-MEMORY-SPACE, Wonderworld, Mezzano).
+;;; Snowgrave statically folds every call below for the closed SPACE class.
+;;; ---------------------------------------------------------------------------
+(defgeneric zero-memory-range (space base bytes)
+  (:documentation "Zero [BASE, BASE+BYTES) using ZERO-PAGES when paged & aligned, else MEM-ZERO."))
+(defmethod zero-memory-range (space base bytes)
+  (mem-zero space base bytes))
+(defmethod zero-memory-range ((space paged-memory-capability) base bytes)
+  (let ((pmask (1- (the fixnum (page-size space)))))
+    (if (and (zerop (logand base pmask)) (zerop (logand bytes pmask)))
+        (zero-pages space base bytes)
+        (mem-zero space base bytes))))
+
+(defgeneric memory-protect-range (space base bytes mode)
+  (:documentation "Apply page protection MODE on [BASE, BASE+BYTES) if SPACE supports page protection; returns T if applied."))
+(defmethod memory-protect-range (space base bytes mode)
+  (declare (ignore space base bytes mode))
+  nil)
+(defmethod memory-protect-range ((space page-protection-capability) base bytes mode)
+  (protect-pages space base bytes mode)
+  t)
+
+(defgeneric memory-shootdown-if-capable (space base bytes &key scope)
+  (:documentation "Issue TLB shootdown on [BASE, BASE+BYTES) if SPACE supports TLB shootdown; returns T if issued."))
+(defmethod memory-shootdown-if-capable (space base bytes &key (scope :all))
+  (declare (ignore space base bytes scope))
+  nil)
+(defmethod memory-shootdown-if-capable ((space tlb-shootdown-capability) base bytes &key (scope :all))
+  (shootdown-tlb space base bytes :scope scope)
+  t)
+
+(defgeneric memory-decommit-if-mapped (space base bytes)
+  (:documentation "Decommit any mapped pages in [BASE, BASE+BYTES) if SPACE is paged."))
+(defmethod memory-decommit-if-mapped (space base bytes)
+  (declare (ignore space base bytes))
+  nil)
+(defmethod memory-decommit-if-mapped ((space paged-memory-capability) base bytes)
+  (let ((psize (page-size space)))
+    (declare (type fixnum psize))
+    (loop for addr from base below (+ base bytes) by psize do
+      (when (address-mapped-p space addr)
+        (decommit-pages space addr psize))))
+  t)
+
+(defgeneric memory-remap-or-copy (space dst-base src-base bytes)
+  (:documentation "Relocate [SRC-BASE, SRC-BASE+BYTES) to DST-BASE via zero-copy VA remap when
+SPACE supports VA-REMAP-CAPABILITY and the range is page-aligned, else MEM-COPY. Returns :REMAPPED or :COPIED."))
+(defmethod memory-remap-or-copy (space dst-base src-base bytes)
+  (mem-copy space dst-base src-base bytes)
+  :copied)
+(defmethod memory-remap-or-copy ((space va-remap-capability) dst-base src-base bytes)
+  (let ((pmask (1- (the fixnum (page-size space)))))
+    (if (and (zerop (logand dst-base pmask))
+             (zerop (logand src-base pmask))
+             (zerop (logand bytes pmask)))
+        (progn
+          (memory-decommit-if-mapped space dst-base bytes)
+          (remap-pages space dst-base src-base bytes)
+          (memory-shootdown-if-capable space src-base bytes :scope :all)
+          (memory-shootdown-if-capable space dst-base bytes :scope :all)
+          :remapped)
+        (progn
+          (mem-copy space dst-base src-base bytes)
+          :copied))))
+
+(defgeneric memory-page-dirty-p (space address)
+  (:documentation "Query hardware PTE dirty bit for ADDRESS if supported, else NIL."))
+(defmethod memory-page-dirty-p (space address)
+  (declare (ignore space address))
+  nil)
+(defmethod memory-page-dirty-p ((space pte-access-bits-capability) address)
+  (page-dirty-p space address))
+
+(defgeneric memory-clear-page-dirty (space address)
+  (:documentation "Clear hardware PTE dirty bit for ADDRESS if supported."))
+(defmethod memory-clear-page-dirty (space address)
+  (declare (ignore space address))
+  nil)
+(defmethod memory-clear-page-dirty ((space pte-access-bits-capability) address)
+  (clear-page-dirty space address)
+  t)

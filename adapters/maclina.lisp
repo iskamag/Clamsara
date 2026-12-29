@@ -69,7 +69,7 @@
   (make-instance 'client-root-source :client client))
 
 (defclass root-bridge ()
-  ((visitor :initform nil :accessor bridge-visitor)
+  ((callback :initform nil :accessor bridge-callback)
    (source :initform nil :accessor bridge-source)
    (active :initform nil :accessor bridge-active)))
 (defmethod load-reference ((bridge root-bridge) location)
@@ -82,31 +82,25 @@
   ;; Only the current borrowed location is needed by the collector callback.
   (when (bridge-active bridge) (error "Root bridge is already borrowed"))
   (setf (bridge-source bridge) source (bridge-active bridge) t)
-  (unwind-protect (visit-reference (bridge-visitor bridge) bridge location)
+  (unwind-protect (funcall (bridge-callback bridge) bridge location)
     (setf (bridge-source bridge) nil (bridge-active bridge) nil)))
-(defun map-single-client-roots (client visitor)
+(defun map-single-client-roots (client fn)
   (let ((bridge (runtime-bridge client))
         (execution (runtime-execution client)))
-    (setf (bridge-visitor bridge) visitor)
+    (setf (bridge-callback bridge) fn)
     (unwind-protect
          (maclina.vm-cross:call-with-execution
           execution
           (lambda ()
             (maclina.vm-cross:map-execution-roots execution bridge)))
-      (setf (bridge-visitor bridge) nil))))
-(defmethod map-root-references ((source client-root-source) visitor)
-  (let* ((client (root-source-client source))
-         (domain (collector-domain (runtime-family client))))
-    (unless (eq domain (visitor-domain visitor))
-      (error "Client root source domain does not match visitor domain"))
-    (map-single-client-roots client visitor)))
-(defmethod map-root-references ((domain scoped-lisp-domain) visitor)
-  (unless (eq domain (visitor-domain visitor))
-    (error "Scoped Lisp domain does not match visitor domain"))
+      (setf (bridge-callback bridge) nil))))
+(defmethod map-root-references ((source client-root-source) fn)
+  (map-single-client-roots (root-source-client source) fn))
+(defmethod map-root-references ((domain scoped-lisp-domain) fn)
   (dolist (client (domain-clients domain))
-    (map-single-client-roots client visitor)))
-(defmethod map-root-references :after ((domain lisp-domain) visitor)
-  (map-single-client-roots (domain-client domain) visitor))
+    (map-single-client-roots client fn)))
+(defmethod map-root-references :after ((domain lisp-domain) fn)
+  (map-single-client-roots (domain-client domain) fn))
 
 ;;; Clostrum's public cell factories and access protocol own global storage.
 ;;; No environment hash tables or VM slots are inspected here.

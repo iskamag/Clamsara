@@ -28,7 +28,9 @@
    #:stratum-mark-dirty #:stratum-seal-version! #:stratum-fine-p
    ;; Cell operations
    #:stratum-ref #:stratum-cas #:stratum-atomic-or #:stratum-atomic-add
-   #:stratum-clear #:stratum-clear-range
+   #:stratum-test-and-set!
+   #:stratum-clear #:stratum-clear-range #:stratum-fill-range
+   #:stratum-count-set #:stratum-copy!
    ;; Packed word & algebraic bulk operations
    #:stratum-word-count #:stratum-word
    #:stratum-combine! #:stratum-project!
@@ -37,8 +39,12 @@
    #:stratum-edge-ref #:stratum-clear-row
    #:stratum-slice #:make-stratum-slice-view
    #:stratum-slice-source #:stratum-slice-row #:stratum-slice-word-offset
-   ;; Sparse discovery
-   #:stratum-next-set-cell #:stratum-map-set-cells
+   #:bitmatrix-set-edge #:bitmatrix-edge-p #:bitmatrix-clear-row
+   #:bitmatrix-row-slice #:bitmatrix-map-row #:bitmatrix-map-column
+   #:bitmatrix-row-empty-p #:bitmatrix-column-nonempty-p
+   ;; Sparse discovery & word-scan protocol
+   #:stratum-next-set-cell #:stratum-map-set-cells #:stratum-map-set-range
+   #:stratum-next-set #:stratum-next-clear #:stratum-prev-set
    ;; Granule Indexer protocol & spatial strata
    #:granule-indexer
    #:indexer-address->index #:indexer-index->address #:indexer-contains-p

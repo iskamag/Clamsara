@@ -1,5 +1,6 @@
 (defpackage #:clamsara.maclina-guest
   (:use #:cl #:clamsara #:clamsara.threst-hosted #:clamsara.concurrency
+        #:clamsara.families #:clamsara.publication
         #:clamsara.regions #:clamsara.g1 #:clamsara.iso #:clamsara.claimore
         #:clamsara.c4 #:clamsara.lxr)
   (:local-nicknames (#:gm #:clamsara.guest-memory)
@@ -236,7 +237,7 @@
 
 ;;; Managed guest packages, symbols, records, and functions
 (defun maybe-publish-shared (client value)
-  (collector-publish-shared (adapter:runtime-family client) value (guest-actor client)))
+  (collector-publish-shared (adapter:runtime-family client) value (guest-mutator-context client)))
 
 (defun import-package (client package)
   (when package

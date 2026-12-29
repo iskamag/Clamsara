@@ -10,13 +10,12 @@
   (:documentation "Pure query for the current ordinary allocation route."))
 (defmethod mutator-allocator ((family cheney)) (cheney-source family))
 (defmethod mutator-allocator ((family mark-sweep)) (sweep-allocator family))
-(defmethod mutator-allocator ((family copying-generation)) (generation-eden family))
 (defmethod mutator-allocator ((family genimmix)) (genimmix-nursery family))
 
 (defgeneric allocation-refill-actions (family)
   (:documentation "Cold finite refill policy: (:NORMAL) or (:NORMAL :MAJOR)."))
 (defmethod allocation-refill-actions ((family collector)) '(:normal))
-(defmethod allocation-refill-actions ((family sticky-mark-sweep)) '(:normal :major))
+(defmethod allocation-refill-actions ((family genimmix)) '(:normal :major))
 
 ;;; One exclusive event-driving owner, using Threst's explicit hosted model.
 ;;; This is not a native safepoint, stack-rootmap or atomic release binding.
@@ -104,14 +103,12 @@ This is not a spin/wait implementation for asynchronous native execution."))
          :ok)
     (setf (slot-value domain 'coverage) nil)))
 
-(defmethod map-root-references ((domain hosted-domain) visitor)
+(defmethod map-root-references ((domain hosted-domain) fn)
   (let ((coverage (borrowed-coverage domain)))
-    (unless (eq domain (visitor-domain visitor))
-      (error "Root visitor belongs to another protection domain"))
     (dotimes (index (threst:coverage-count coverage))
       ;; The token denotes the actual model root cell. Do not copy its value
       ;; or allocate a descriptor around it. Major marking/transport reuse it.
-      (visit-reference visitor domain (aref (threst:coverage-roots coverage) index)))))
+      (funcall fn domain (aref (threst:coverage-roots coverage) index)))))
 
 (defmethod load-reference ((domain hosted-domain) location)
   (borrowed-coverage domain)

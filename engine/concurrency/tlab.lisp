@@ -65,6 +65,22 @@
   (declare (type fixnum stride alignment offset))
   (zerop (logand offset (1- (min stride alignment)))))
 
+(defgeneric allocator-format-tlab-gap (allocator start end)
+  (:documentation "Format an unused interior TLAB alignment/tail gap if ALLOCATOR requires contiguous scans."))
+(defmethod allocator-format-tlab-gap ((allocator allocator) start end)
+  (declare (ignore start end)) (values))
+(defmethod allocator-format-tlab-gap ((allocator bump-allocator) start end)
+  (when (< start end)
+    (format-tlab-filler (allocator-model allocator) start (- end start))))
+
+(defgeneric allocator-format-tlab-tail (allocator cursor limit)
+  (:documentation "Format an unrewound retired TLAB tail if ALLOCATOR requires contiguous scans."))
+(defmethod allocator-format-tlab-tail ((allocator allocator) cursor limit)
+  (declare (ignore cursor limit)) (values))
+(defmethod allocator-format-tlab-tail ((allocator bump-allocator) cursor limit)
+  (when (< limit (bump-cursor allocator))
+    (format-tlab-filler (allocator-model allocator) cursor (- limit cursor))))
+
 (defun mutator-tlab-bump (mutator bytes &optional (alignment 8) (offset 0))
   (unless (and (typep bytes 'fixnum) (plusp bytes)
                (power-of-two-p alignment) (typep offset 'fixnum) (>= offset 0))
@@ -82,8 +98,7 @@
         (error 'clamsara-error :message "TLAB aligned start violates allocator start-stride alignment"))
       (if (<= end limit)
           (progn
-            (when (and (> start cursor) (typep alloc 'bump-allocator))
-              (format-tlab-filler (allocator-model alloc) cursor (- start cursor)))
+            (when (> start cursor) (allocator-format-tlab-gap alloc cursor start))
             (tlab-publish-object alloc start bytes)
             (setf (mutator-tlab-cursor mutator) end)
             (values start t))
@@ -91,11 +106,12 @@
 
 (defmethod mutator-route-allocator ((f cheney)) (cheney-source f))
 (defmethod mutator-route-allocator ((f mark-sweep)) (sweep-allocator f))
-(defmethod mutator-route-allocator ((f copying-generation)) (generation-eden f))
 (defmethod mutator-route-allocator ((f genimmix)) (genimmix-nursery f))
-(defmethod distinct-major-collection-p ((f full-copying-generation)) t)
-(defmethod distinct-major-collection-p ((f sticky-mark-sweep)) t)
+(defmethod mutator-route-allocator ((f collector-plan))
+  (or (plan-nursery f) (plan-mature f)))
 (defmethod distinct-major-collection-p ((f genimmix)) t)
+(defmethod distinct-major-collection-p ((f collector-plan))
+  (not (null (plan-nursery f))))
 
 (defgeneric retire-tlab (family mutator))
 (defmethod retire-tlab ((family collector) (mutator mutator-context))
@@ -103,8 +119,7 @@
         (alloc (mutator-tlab-allocator mutator)))
     (when (and alloc (< cursor limit))
       (retire-tlab-span alloc cursor limit)
-      (when (and (typep alloc 'bump-allocator) (< limit (bump-cursor alloc)))
-        (format-tlab-filler (allocator-model alloc) cursor (- limit cursor))))
+      (allocator-format-tlab-tail alloc cursor limit))
     (setf (mutator-tlab-cursor mutator) 0 (mutator-tlab-limit mutator) 0
           (mutator-tlab-allocator mutator) nil))
   (values))

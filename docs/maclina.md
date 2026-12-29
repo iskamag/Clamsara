@@ -8,10 +8,11 @@ closures, lexical cells, control handles, and literal modules.
 
 All objects live in an unsigned 64-bit word arena (`clamsara/guest-memory`)
 supporting colored edge metadata (bits 61..63), atomic CAS, and unified
-read/write barriers. Any of Clamsara's **7 collectors** can back a guest
-runtime through the open EQL-specialized `make-guest-collector-heap` and AMOP
-collector-mutator protocols (`:genimmix`, `:g1`, `:iso-g1`, `:iso-dlg-r`,
-`:claimore`, `:c4`, `:lxr`).
+read/write barriers. Any of Clamsara v21's **8 runtime collectors** can back a
+guest runtime through `build-collector-plan`, EQL-specialized
+`make-guest-collector-heap`, and the uniform CLOS collector-mutator protocol
+(`:genimmix`, `:g1`, `:iso-g1`, `:iso-dlg-r`, `:claimore`, `:claimore-dlg-r`,
+`:c4`, `:lxr`).
 
 The language layer (`clamsara/lisp-client`) follows SICL's client-protocol approach.
 
@@ -27,8 +28,8 @@ Threst with ASDF.
 (defparameter *runtime*
   (clamsara.maclina:make-runtime :collector :genimmix
                                  :nursery-bytes 32768 :mature-bytes 131072))
-;; Also supports :g1, :iso-g1, :iso-dlg-r, :claimore, :c4, :lxr:
-;; (clamsara.maclina:make-runtime :collector :c4 :region-size 16384 :region-count 32)
+;; Also supports :g1, :iso-g1, :iso-dlg-r, :claimore, :claimore-dlg-r, :c4, :lxr:
+;; (clamsara.maclina:make-runtime :collector :claimore-dlg-r :region-size 16384 :region-count 32)
 (clamsara.maclina:load-program *runtime*
   (asdf:system-relative-pathname :clamsara "bench/gabriel/reference/div2.cl"))
 (clamsara.maclina:evaluate *runtime* '(testdiv2))
@@ -38,21 +39,23 @@ Threst with ASDF.
 ```
 
 When calling loaded definitions, read and evaluate forms in the same package.
-The default constructor uses `:genimmix` under a serialized Threst stop. Multi-actor
-clusters are constructed via `make-iso-maclina-cluster` in either `:strong-dlg`
-(Iso+G1 eager publication) or `:dlg-r` (Iso+DLG-r lazy guarded publication) mode.
+The default constructor uses `:genimmix` under a serialized Threst stop.
+Multi-actor clusters are constructed via `make-iso-maclina-cluster` in
+`:strong-dlg` (Iso+G1 eager publication), `:dlg-r` (Iso+DLG-r lazy guarded
+publication), or `:claimore-dlg-r` (Claimore v21 + DLG-r lazy guarded
+publication) mode.
 
 ## Object model
 
 - Guest values are tagged 64-bit words. Fixnums (`signed-byte 61`), characters,
   `NIL`, and `T` are immediate. Pointer words carry 3-bit edge color metadata in
-  bits 61..63 (used by C4 LVB and Iso+DLG-r guarded stand-ins).
+  bits 61..63 (used by C4 LVB and DLG-r guarded stand-ins).
 - Host code sees a guest reference as a preallocated `(memory, offset, color)`
   handle. It keeps the object alive only while stored in a visited root.
 - Field reads execute through `mutator-load-reference` (activating C4 LVB and
-  Iso+DLG-r read barriers with zero overhead when unbound) and field stores
-  execute through `mutator-store-field` (passing the source object directly to
-  LXR's coalescing barrier).
+  DLG-r read barriers with zero overhead when unbound) and field stores execute
+  through `mutator-store-field` (passing the source object directly to
+  Claimore and LXR barriers).
 - Compiler, interpreter, and VM bookkeeping stay on the host.
 - `APPLY` borrows argument locations. List code that allocates runs in the guest
   with repairable locals.
@@ -77,8 +80,8 @@ The adapter runs on host CLOS, outside the Mezzano supervisor.
   closures, captured lexical cells, and shared or cyclic literals.
 - `defmacro`, `defconstant`, backquote/quasiquote, keyword arguments, `PROGV`,
   `UNWIND-PROTECT`, non-local exits, and expired control targets.
-- Multi-actor Iso+G1 and Iso+DLG-r clusters with independent actor-local GCs,
-  foreign-actor isolation checks, and global G1 pauses.
+- Multi-actor Iso+G1, Iso+DLG-r, and Claimore+DLG-r clusters with independent
+  actor-local / nursery GCs, foreign-actor isolation checks, and global pauses.
 - Guest `PRINT`/`PRINC` through a diagnostic printer from managed fields.
 
 ## Limits
@@ -102,13 +105,14 @@ The adapter runs on host CLOS, outside the Mezzano supervisor.
 ## Root enumeration
 
 `map-execution-roots` streams writable stack, argument, binding, activation, and
-client roots directly, with no census or per-root objects. Each callback borrows
-one root location; its designator expires when the callback returns.
+client roots directly through downward dynamic-extent lexical closures, with no
+census or per-root objects. Each callback borrows one root location; its
+designator expires when the callback returns.
 
 - Locations may repeat; marking and forwarding must be idempotent on repaired
   values.
 - Root storage and control topology stay stable while stopped.
-- The visitor must not keep a borrowed designator.
+- The callback must not retain a borrowed designator.
 - Compiler trace maps can be enumerated directly.
 
 Host modules, templates, closures, and lexical cells have two traversal slots.
@@ -116,7 +120,7 @@ A linked worklist walks shared and cyclic control graphs once without
 allocating, then clears the slots on exit. Users of shared host controls must
 be stopped; overlapping custody is rejected.
 
-A provider or visitor may fail after partial repair; the collector then keeps
+A provider or callback may fail after partial repair; the collector then keeps
 protection and refuses execution.
 
 ## Verification
@@ -127,12 +131,12 @@ Gabriel benchmarks**: **TAK, TAKR, TAKL, CTAK, STAK, DIV2, DESTRU, DERIV**
 (differential-audited against native Lisp AND an independent host-backed Maclina
 oracle matching exact cons construction and CAR/CDR event digests) plus
 **DDERIV, BOYER, BROWSE, TRIANG, FRPOLY, TRAVERSE** (matched against native
-Lisp). `:clamsara/maclina` additionally runs Gabriel benchmarks, hash-table
-GC-rehash regressions, deep C4/LXR workloads, and Iso+G1 / Iso+DLG-r
-multi-actor clusters across **all 7 collectors** (`:genimmix`, `:g1`, `:iso-g1`,
-`:iso-dlg-r`, `:claimore`, `:c4`, `:lxr`).
+Lisp). `:clamsara/maclina` additionally runs Gabriel benchmarks, hostile
+cyclic-churn workloads, 2,000-entry hash-table GC-rehash regressions, deep
+C4/LXR workloads, and Iso+G1 / Iso+DLG-r / Claimore+DLG-r multi-actor clusters
+across **all 8 collectors** (`:genimmix`, `:g1`, `:iso-g1`, `:iso-dlg-r`,
+`:claimore`, `:claimore-dlg-r`, `:c4`, `:lxr`).
 
 Tests cover repeated locations, cycles, foreign custody, interrupted walks,
-visitor-failure recovery, and more than 131,072 roots. `test/stream-roots.lisp`
-provides the bitmap root fixture, also run through Snowgrave and configured
-execution.
+callback-failure recovery, and more than 131,072 roots. `test/stream-roots.lisp`
+provides the bitmap root fixture, also run through Snowgrave closed execution.

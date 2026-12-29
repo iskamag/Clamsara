@@ -69,6 +69,8 @@
       (snowgrave:write-unit-source unit out))
     (with-open-file (out "/tmp/clamsara-current-replay.lisp" :direction :output :if-exists :supersede)
       (let ((*print-readably* t))
+        (write `(load ,(namestring (asdf:system-relative-pathname :clamsara "memory/package.lisp"))) :stream out) (terpri out)
+        (write `(load ,(namestring (asdf:system-relative-pathname :clamsara "memory/host-atomics.lisp"))) :stream out) (terpri out)
         (write '(load "/tmp/clamsara-current-closed.lisp") :stream out) (terpri out)
         (write `(assert (= ,expected (funcall (find-symbol ,(second key) ,(first key))))) :stream out)
         (terpri out)

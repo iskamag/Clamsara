@@ -256,6 +256,10 @@
 (defgeneric epoch-quiescent-p (domain target-epoch))
 (defgeneric advance-and-await-epoch (domain owner &key space shootdown-base shootdown-bytes max-spins))
 
+(defmethod await-domain-grace ((domain epoch-domain) owner)
+  (advance-and-await-epoch domain owner)
+  (values))
+
 (defmethod acquire-epoch-slot ((domain epoch-domain) &optional (owner :epoch-slot))
   (unless owner
     (error 'protection-contract-error :domain domain :message "Epoch slot owner must be non-NIL"))

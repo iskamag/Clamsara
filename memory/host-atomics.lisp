@@ -30,7 +30,19 @@ Returns the previous 64-bit word observed at INDEX."
            (type fixnum index)
            (type (unsigned-byte 64) expected new))
   #+sbcl
-  (sb-ext:cas (aref words index) expected new)
+  (macrolet ((%sbcl-cas-u64 (vec idx exp val)
+               (if (fboundp '(sb-ext:cas aref))
+                   `(sb-ext:cas (aref ,vec ,idx) ,exp ,val)
+                   `(progn
+                      (unless (and (<= 0 ,idx) (< ,idx (length ,vec)))
+                        (error "Index ~D out of bounds for u64 vector of length ~D"
+                               ,idx (length ,vec)))
+                      (sb-sys:with-pinned-objects (,vec)
+                        (sb-ext:cas (sb-sys:sap-ref-64
+                                     (sb-sys:vector-sap ,vec)
+                                     (the fixnum (ash (the (unsigned-byte 29) ,idx) 3)))
+                                    ,exp ,val))))))
+    (%sbcl-cas-u64 words index expected new))
   #+ccl
   (let ((lock (svref (the simple-vector *ccl-atomic-locks*) (logand index 63))))
     (ccl:with-lock-grabbed (lock)
@@ -47,6 +59,8 @@ spin-wait pause/relax hint when ORDER is :PAUSE."
   #+sbcl
   (cond
     ((eq order :pause) (sb-ext:spin-loop-hint))
+    ((eq order :acquire) (sb-thread:barrier (:read)))
+    ((eq order :release) (sb-thread:barrier (:write)))
     ((not (eq order :relaxed)) (sb-thread:barrier (:memory))))
   #+ccl
   (cond

@@ -29,7 +29,11 @@
    #:pte-access-bits-capability
    #:va-remap-capability
    #:tlb-shootdown-capability
-   #:require-capability
+   ;; Cold-time capability validation & CLOS strategy dispatch
+   #:validate-component #:require-capability #:verify-capability-methods
+   #:zero-memory-range #:memory-remap-or-copy
+   #:memory-protect-range #:memory-shootdown-if-capable
+   #:memory-page-dirty-p #:memory-clear-page-dirty
    ;; Raw 64-bit scalar & bulk access
    #:mem-u8 #:mem-u32 #:mem-u64
    #:mem-copy #:mem-move #:mem-zero #:address-mapped-p

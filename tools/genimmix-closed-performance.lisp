@@ -28,24 +28,29 @@
   '((clamsara:collector clamsara::domain)
     (clamsara:precise-collector clamsara::model)
     (clamsara:genimmix clamsara::nursery clamsara::mature clamsara::barrier
-                       clamsara::mature-marks clamsara::nursery-marks
-                       clamsara::forwarding clamsara::promoted-blocks)
+                       clamsara::mature-marks clamsara::nursery-marks clamsara::forwarding
+                       clamsara::promoted-blocks)
     (clamsara:bounded-marking clamsara::work)
-    (clamsara:region-pending-storage clamsara::model clamsara::gray)
-    (clamsara::index-set clamsara::summary)
+    (clamsara:region-pending-storage clamsara::allocators clamsara::strata)
     (clamsara.strata:radix-summary-stratum clamsara.strata::backing
                                            clamsara.strata::leaf
                                            clamsara.strata::root)
+    (clamsara.strata:bounded-active-stratum clamsara.strata::backing)
+    (clamsara.strata:count-summary-stratum clamsara.strata::backing)
+    (clamsara.strata:versioned-seal-stratum clamsara.strata::dirty clamsara.strata::seal)
     (clamsara.strata::radix-summary-level clamsara.strata::parent clamsara.strata::child)
     (clamsara:in-header-forwarding clamsara::model)
-    (clamsara:bit-marks clamsara::stratum)
-    (clamsara:immix-allocator clamsara::starts-stratum clamsara::lines-stratum
-                              clamsara::live-lines-stratum clamsara::candidates-stratum)
+    (clamsara:bit-marks clamsara.strata-protocol:stratum)
+    (clamsara:bump-allocator clamsara::starts)
+    (clamsara:immix-allocator clamsara::alloc-state
+                              clamsara::starts-stratum clamsara::lines-stratum
+                              clamsara::live-lines-stratum clamsara::candidates-stratum
+                              clamsara::line-counts)
     (clamsara::immix-region-barrier clamsara::dirty)
-    (clamsara:allocator clamsara::model clamsara::requests)
+    (clamsara:allocator clamsara::model clamsara::requests clamsara::indexer)
     (clamsara:object-model clamsara::domain)
-    (clamsara:write-barrier clamsara::allocator)
-    (clamsara:remembering-model clamsara::cards clamsara::read-barrier)))
+    (clamsara:write-barrier clamsara:allocator clamsara:collector)
+    (clamsara:remembering-model clamsara::cards clamsara:read-barrier)))
 
 (defun sample (run rounds &optional require-zero-allocation)
   (multiple-value-bind (scans copies) (funcall run)

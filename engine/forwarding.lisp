@@ -80,10 +80,10 @@ demand-paged VA-SPARSE-WORD-STRATUM."
 
 (defgeneric scope-contains-address-p (scope address)
   (:documentation "True iff ADDRESS belongs to the collected subset C."))
-(defgeneric scope-boundary-seed (scope visitor)
-  (:documentation "Seed incoming boundary references from Outside(C) -> C into VISITOR."))
-(defmethod scope-boundary-seed ((scope collection-scope) visitor)
-  (declare (ignore visitor)) (values))
+(defgeneric scope-boundary-seed (scope fn)
+  (:documentation "Invoke downward closure FN(reference) for incoming boundary references from Outside(C) -> C."))
+(defmethod scope-boundary-seed ((scope collection-scope) fn)
+  (declare (ignore fn)) (values))
 
 (defclass full-heap-scope (collection-scope) ())
 (defun make-full-heap-scope () (make-instance 'full-heap-scope))
@@ -92,7 +92,8 @@ demand-paged VA-SPARSE-WORD-STRATUM."
 
 (defclass allocator-scope (collection-scope)
   ((allocator :type allocator :initarg :allocator :reader %scope-allocator)
-   (boundary-barrier :type (or null dirty-object-barrier) :initarg :boundary :initform nil)))
+   (boundary-barrier :type (or null dirty-object-barrier) :initarg :boundary :initform nil
+                     :reader %scope-boundary-barrier)))
 
 (defun make-allocator-scope (allocator &key boundary)
   (make-instance 'allocator-scope :allocator allocator :boundary boundary))
@@ -100,20 +101,20 @@ demand-paged VA-SPARSE-WORD-STRATUM."
 (defmethod scope-contains-address-p ((scope allocator-scope) address)
   (in-allocator-p (%scope-allocator scope) address))
 
-(defmethod scope-boundary-seed ((scope allocator-scope) visitor)
-  (let ((b (slot-value scope 'boundary-barrier)))
-    (when b (map-dirty-objects b visitor))))
+(defmethod scope-boundary-seed ((scope allocator-scope) fn)
+  (let ((b (%scope-boundary-barrier scope)))
+    (when b (map-dirty-objects b fn))))
 
 (defclass predicate-scope (collection-scope)
-  ((contains-fn :type function :initarg :contains-fn)
-   (seed-fn :type (or null function) :initarg :seed-fn :initform nil)))
+  ((contains-fn :type function :initarg :contains-fn :reader %scope-contains-fn)
+   (seed-fn :type (or null function) :initarg :seed-fn :initform nil :reader %scope-seed-fn)))
 
 (defun make-predicate-scope (contains-fn &key seed-fn)
   (make-instance 'predicate-scope :contains-fn contains-fn :seed-fn seed-fn))
 
 (defmethod scope-contains-address-p ((scope predicate-scope) address)
-  (funcall (slot-value scope 'contains-fn) address))
+  (funcall (%scope-contains-fn scope) address))
 
-(defmethod scope-boundary-seed ((scope predicate-scope) visitor)
-  (let ((fn (slot-value scope 'seed-fn)))
-    (when fn (funcall fn visitor))))
+(defmethod scope-boundary-seed ((scope predicate-scope) fn)
+  (let ((sfn (%scope-seed-fn scope)))
+    (when sfn (funcall sfn fn))))

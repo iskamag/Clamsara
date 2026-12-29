@@ -3,7 +3,8 @@
         #:clamsara.strata-protocol #:clamsara.strata #:clamsara.concurrency)
   (:export
    #:heap-region #:region-index #:region-base #:region-limit #:region-cursor
-   #:region-role #:region-owner-actor #:region-age #:region-live-bytes
+   #:region-role #:region-young-role-p #:region-owner-actor #:region-age
+   #:region-live-bytes #:region-atomic-add-live-bytes
    #:region-allocated-objects #:region-humongous-span #:region-in-cset-p
    #:region-starts #:region-public-bits #:region-rset #:region-tams
    #:region-space #:make-region-space #:region-space-regions #:region-space-count

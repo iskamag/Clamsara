@@ -20,6 +20,10 @@
 #+ccl
 (defparameter *ccl-fence-cell* (vector 0))
 
+#+sbcl
+(defparameter *sbcl-cas-u64-zero*
+  (make-array 1 :element-type '(unsigned-byte 64) :initial-element 0))
+
 (declaim (inline cas-u64-vector memory-fence-primitive))
 
 (defun cas-u64-vector (words index expected new)
@@ -31,17 +35,29 @@ Returns the previous 64-bit word observed at INDEX."
            (type (unsigned-byte 64) expected new))
   #+sbcl
   (macrolet ((%sbcl-cas-u64 (vec idx exp val)
-               (if (fboundp '(sb-ext:cas aref))
-                   `(sb-ext:cas (aref ,vec ,idx) ,exp ,val)
-                   `(progn
-                      (unless (and (<= 0 ,idx) (< ,idx (length ,vec)))
-                        (error "Index ~D out of bounds for u64 vector of length ~D"
-                               ,idx (length ,vec)))
-                      (sb-sys:with-pinned-objects (,vec)
-                        (sb-ext:cas (sb-sys:sap-ref-64
-                                     (sb-sys:vector-sap ,vec)
-                                     (the fixnum (ash (the (unsigned-byte 29) ,idx) 3)))
-                                    ,exp ,val))))))
+               ;; Force VAL into a non-constant GPR TN so SBCL 2.6.9's x86-64 CMPXCHG VOP
+               ;; never hits AVER: (GPR-P SRC) when inlined with a 64-bit literal constant.
+               (let ((nv (gensym "NV")))
+                 (if (fboundp '(sb-ext:cas aref))
+                     `(let ((,nv (logxor ,val
+                                         (aref (the (simple-array (unsigned-byte 64) (1))
+                                                    *sbcl-cas-u64-zero*)
+                                               0))))
+                        (declare (type (unsigned-byte 64) ,nv))
+                        (sb-ext:cas (aref ,vec ,idx) ,exp ,nv))
+                     `(let ((,nv (logxor ,val
+                                         (aref (the (simple-array (unsigned-byte 64) (1))
+                                                    *sbcl-cas-u64-zero*)
+                                               0))))
+                        (declare (type (unsigned-byte 64) ,nv))
+                        (unless (and (<= 0 ,idx) (< ,idx (length ,vec)))
+                          (error "Index ~D out of bounds for u64 vector of length ~D"
+                                 ,idx (length ,vec)))
+                        (sb-sys:with-pinned-objects (,vec)
+                          (sb-ext:cas (sb-sys:sap-ref-64
+                                       (sb-sys:vector-sap ,vec)
+                                       (the fixnum (ash (the (unsigned-byte 29) ,idx) 3)))
+                                      ,exp ,nv)))))))
     (%sbcl-cas-u64 words index expected new))
   #+ccl
   (let ((lock (svref (the simple-vector *ccl-atomic-locks*) (logand index 63))))

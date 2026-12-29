@@ -396,11 +396,11 @@ support-root mapping, model-bound participant-retire-dead, and :SHARED-P thread 
         (resolve-conditionals reg model #'live-p #'mark #'drain)
         (check (live-p (reference-address model f2)))
         (check (live-p (reference-address model s2)))
-        ;; High-water mark shrunk to 0 after f2 moved to pending!
-        (check (= 0 (conditional-fin-count reg)))
+        ;; Active finalizer count is 0 after f2 moved to pending!
+        (check (= 0 (stratum-count-set (conditional-fin-active reg))))
         (multiple-value-bind (pt tag ok ps) (pop-pending-finalizer reg)
           (check (and ok (= pt f2) (= tag 20) (= ps s2)))))))
-  ;; 2. O(1) slot reuse + high-water mark shrinkage + model-bound participant-retire-dead
+  ;; 2. O(1) lock-free slot reuse + model-bound participant-retire-dead
   (let* ((domain (make-local-domain))
          (mem (make-flat-memory-space 4096 :base 0))
          (model (make-raw-word-model domain mem 0 4096))
@@ -414,7 +414,7 @@ support-root mapping, model-bound participant-retire-dead, and :SHARED-P thread 
           (w2 (register-weak-cell reg c)))
       (check (= 3 (conditional-weak-count reg)))
       (unregister-weak-cell reg w1)
-      (check (= 3 (conditional-weak-count reg)))
+      (check (= 2 (stratum-count-set (conditional-weak-active reg))))
       ;; Re-registering reuses freed slot w1 in O(1) without growing HWM!
       (let ((w-reused (register-weak-cell reg b)))
         (check (= w-reused w1))
@@ -425,10 +425,9 @@ support-root mapping, model-bound participant-retire-dead, and :SHARED-P thread 
         (check (= a (weak-cell-value reg w0)))
         (check (= +raw-nil+ (weak-cell-value reg w1)))
         (check (= +raw-nil+ (weak-cell-value reg w2)))
-        ;; Trailing dead slots shrunk HWM from 3 down to 1!
-        (check (= 1 (conditional-weak-count reg))))
+        (check (= 1 (stratum-count-set (conditional-weak-active reg)))))
       (unregister-weak-cell reg w0)
-      (check (= 0 (conditional-weak-count reg)))))
+      (check (= 0 (stratum-count-set (conditional-weak-active reg))))))
   ;; 3. Color-normalizing repair (C4-P0-5) + RC pin/retire (LXR-P0-4) + support-root map (P0-10)
   (let* ((domain (make-local-domain))
          (mem (make-flat-memory-space 4096 :base 0))
@@ -479,11 +478,11 @@ support-root mapping, model-bound participant-retire-dead, and :SHARED-P thread 
                     (= (reference-address model pt) dst)
                     (= (reference-color model pt) 2)
                     (= (reference-color model ps) 2))))
-      ;; RC retirement clears dead weak/ephemeron entries & shrinks HWM
+      ;; RC retirement clears dead weak/ephemeron entries
       (conditionals-retire-dead-rc reg model (lambda (addr) (declare (ignore addr)) nil))
       (check (= +raw-nil+ (weak-cell-value reg wid)))
-      (check (= 0 (conditional-weak-count reg)))
-      (check (= 0 (conditional-eph-count reg)))))
+      (check (= 0 (stratum-count-set (conditional-weak-active reg))))
+      (check (= 0 (stratum-count-set (conditional-eph-active reg))))))
   ;; 4. :SHARED-P T concurrent multi-threaded stress on conditional-registry
   #+sb-thread
   (let* ((reg (make-conditional-registry :nil-word +raw-nil+ :max-weak 128 :shared-p t))
@@ -503,7 +502,7 @@ support-root mapping, model-bound participant-retire-dead, and :SHARED-P thread 
               threads)))
     (dolist (th threads) (sb-thread:join-thread th))
     (check (null (car err-box)))
-    (check (= 0 (conditional-weak-count reg)))))
+    (check (= 0 (stratum-count-set (conditional-weak-active reg))))))
 
 (defun run ()
   (let ((*checks* 0))

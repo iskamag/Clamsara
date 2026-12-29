@@ -112,31 +112,37 @@
     (clamsara.regions::region-free-pool clamsara.regions::in-free-stack)
     (clamsara.regions:heap-region clamsara.regions::starts clamsara.regions::public-bits
                                   clamsara.regions::rset)
-    (clamsara.g1:g1-barrier space clamsara.g1::dirty-cards clamsara.g1::coord)
+    (clamsara.g1:g1-barrier space clamsara.g1::dirty-cards clamsara.g1::dirty-queue clamsara.g1::coord)
     (clamsara.g1:g1-policy clamsara.g1::evac-failed clamsara.g1::humongous-ref
                            clamsara.g1::evac-work)
+    (clamsara.iso:iso-actor clamsara.iso::cset-bits clamsara.iso::evac-failed
+                            clamsara.iso::evac-work)
     (clamsara.iso:iso-policy clamsara.iso::published-roots clamsara:read-barrier)
     (clamsara.publication:strong-dlg-barrier space)
     (clamsara.publication:dlg-r-published-roots clamsara.publication::active)
     (clamsara.publication:dlg-r-guard-barrier space clamsara.publication::roots)
     (clamsara.publication:dlg-r-read-barrier space clamsara.publication::roots
                                              clamsara.publication::domain)
-    ;; Claimore v21
+    ;; Claimore v21 (Lock-Free, Per-SB Sharded, STW-Free)
     (clamsara.claimore:superblock-space clamsara.claimore::geometry clamsara.claimore::free-pool
                                         clamsara.claimore::superblocks
                                         clamsara.claimore::metablocks
                                         clamsara.claimore::blocks
                                         clamsara.claimore::sb-rc
                                         clamsara.claimore::nursery-matrices)
-    (clamsara.claimore::claimore-free-pool clamsara.claimore::in-free-stack)
+    (clamsara.claimore::claimore-free-pool clamsara.claimore::bm-pool
+                                           clamsara.claimore::bm-in-use
+                                           clamsara.claimore::active-policy)
     (clamsara.claimore:claimore-superblock clamsara.claimore::mb-occupied
                                            clamsara.claimore::fine-metablocks
                                            clamsara.claimore::mb-points-to
-                                           clamsara.claimore::mb-points-to-foreign)
+                                           clamsara.claimore::mb-points-to-foreign
+                                           clamsara.claimore::free-blocks)
     (clamsara.claimore:claimore-metablock clamsara.claimore::blk-occupied
                                           clamsara.claimore::blk-points-to
                                           clamsara.claimore::blk-points-to-foreign
-                                          clamsara.claimore::blk-points-forward)
+                                          clamsara.claimore::blk-points-forward
+                                          clamsara.claimore::blk-dirty-gen)
     (clamsara.claimore:claimore-block clamsara.claimore::starts
                                       clamsara.claimore::lines
                                       clamsara.claimore::public-bits)
@@ -147,7 +153,12 @@
                                         clamsara.claimore::mgc-roots
                                         clamsara.claimore::ovc-cset)
     (clamsara.claimore:claimore-policy clamsara.claimore::published-roots
-                                       clamsara:read-barrier)
+                                       clamsara:read-barrier
+                                       clamsara.claimore::coord
+                                       clamsara.claimore::live-mbs
+                                       clamsara.claimore::live-blks
+                                       clamsara.claimore::scanned-blks
+                                       clamsara.claimore::born-live-blks)
     ;; C4
     (clamsara.c4:c4-policy clamsara.c4::mark-bits clamsara.c4::relocating-regions
                            clamsara.c4::dead-regions clamsara.c4::pinned-regions

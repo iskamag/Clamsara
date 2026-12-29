@@ -1,7 +1,8 @@
 (in-package #:clamsara.regions)
 
 ;;; ---------------------------------------------------------------------------
-;;; Equal-Size Shift-Indexed Region Space Over Pure Strata (<= 16 Effective Slots)
+;;; Lock-Free Equal-Size Shift-Indexed Region Space Over Pure Strata
+;;; (<= 16 Effective Slots, Zero Spin-Locks, Hardware-Atomic CAS Everywhere)
 ;;; Shared cleanly by G1, Iso+G1, Iso+DLG-r, and C4.
 ;;; ---------------------------------------------------------------------------
 
@@ -11,30 +12,64 @@
    (grain-shift         :type (integer 1 16) :initarg :grain-shift  :reader %rg-grain-shift)
    (humongous-threshold :type fixnum :initarg :humongous-threshold  :reader %rg-humongous-threshold)))
 
+;;; Lock-free bitmap-backed region pool (2 slots, zero ABA, zero spin-locks!)
+;;; state[0] = atomic free-region count; state[1] = allocation scan rotor
 (defclass region-free-pool ()
-  ((lock-word     :type (simple-array (unsigned-byte 64) (1))
-                  :initform (make-array 1 :element-type '(unsigned-byte 64) :initial-element 0)
-                  :reader %rfp-lock)
-   (free-stack    :type (simple-array (unsigned-byte 32) (*)) :initarg :free-stack :reader %rfp-stack)
-   (free-top      :type fixnum :initarg :free-top :accessor %rfp-top)
-   (in-free-stack :type host-bit-stratum :initarg :in-free-stack :reader %rfp-in-stack)))
+  ((state         :type (simple-array (unsigned-byte 64) (2)) :initarg :state :reader %rfp-state)
+   (in-free-stack :type shared-host-bit-stratum :initarg :in-free-stack :reader %rfp-in-stack)))
+
+;;; Heap Region (13 effective slots! Atomic words pack cursor / allocated-objects / live-bytes)
+(defconstant +reg-word-cursor+ 0)
+(defconstant +reg-word-allocated+ 1)
+(defconstant +reg-word-live-bytes+ 2)
+
+(defun %make-region-atomic-words (base)
+  (let ((w (make-array 3 :element-type '(unsigned-byte 64) :initial-element 0)))
+    (setf (aref w +reg-word-cursor+) (the (unsigned-byte 64) base))
+    w))
 
 (defclass heap-region ()
-  ((index             :type fixnum :initarg :index :reader region-index)
-   (base              :type address :initarg :base :reader region-base)
-   (limit             :type address-limit :initarg :limit :reader region-limit)
-   (cursor            :type (integer 0 #x10000000000000000) :initarg :cursor :accessor region-cursor)
-   (role              :type symbol :initform :free :accessor region-role)
-   (owner-actor       :initform nil :accessor region-owner-actor)
-   (age               :type fixnum :initform 0 :accessor region-age)
-   (live-bytes        :type fixnum :initform 0 :accessor region-live-bytes)
-   (allocated-objects :type fixnum :initform 0 :accessor region-allocated-objects)
-   (humongous-span    :type fixnum :initform 0 :accessor region-humongous-span)
-   (in-cset-p         :type boolean :initform nil :accessor region-in-cset-p)
-   (tams              :type (integer 0 #x10000000000000000) :initarg :tams :accessor region-tams)
-   (starts            :type shared-host-bit-stratum :initarg :starts :reader region-starts)
-   (public-bits       :type shared-host-bit-stratum :initarg :public-bits :reader region-public-bits)
-   (rset              :type shared-two-tier-rset-stratum :initarg :rset :reader region-rset)))
+  ((index          :type fixnum :initarg :index :reader region-index)
+   (base           :type address :initarg :base :reader region-base)
+   (limit          :type address-limit :initarg :limit :reader region-limit)
+   (atomic-words   :type (simple-array (unsigned-byte 64) (3)) :initarg :atomic-words
+                   :reader %region-atomic-words)
+   (role           :type symbol :initform :free :accessor region-role)
+   (owner-actor    :initform nil :accessor region-owner-actor)
+   (age            :type fixnum :initform 0 :accessor region-age)
+   (humongous-span :type fixnum :initform 0 :accessor region-humongous-span)
+   (in-cset-p      :type boolean :initform nil :accessor region-in-cset-p)
+   (tams           :type (integer 0 #x10000000000000000) :initarg :tams :accessor region-tams)
+   (starts         :type shared-host-bit-stratum :initarg :starts :reader region-starts)
+   (public-bits    :type shared-host-bit-stratum :initarg :public-bits :reader region-public-bits)
+   (rset           :type shared-two-tier-rset-stratum :initarg :rset :reader region-rset)))
+
+(declaim (inline region-cursor (setf region-cursor)
+                 region-allocated-objects (setf region-allocated-objects)
+                 region-live-bytes (setf region-live-bytes)
+                 region-atomic-add-live-bytes region-young-role-p))
+
+(defun region-cursor (region)
+  (aref (%region-atomic-words region) +reg-word-cursor+))
+(defun (setf region-cursor) (value region)
+  (setf (aref (%region-atomic-words region) +reg-word-cursor+) (the (unsigned-byte 64) value)))
+
+(defun region-allocated-objects (region)
+  (the fixnum (aref (%region-atomic-words region) +reg-word-allocated+)))
+(defun (setf region-allocated-objects) (value region)
+  (setf (aref (%region-atomic-words region) +reg-word-allocated+) (the (unsigned-byte 64) value)))
+
+(defun region-live-bytes (region)
+  (the fixnum (aref (%region-atomic-words region) +reg-word-live-bytes+)))
+(defun (setf region-live-bytes) (value region)
+  (setf (aref (%region-atomic-words region) +reg-word-live-bytes+) (the (unsigned-byte 64) value)))
+
+(defun region-atomic-add-live-bytes (region delta)
+  (declare (type fixnum delta))
+  (atomic-add-u64 (%region-atomic-words region) +reg-word-live-bytes+ delta))
+
+(defun region-young-role-p (role)
+  (or (eq role :eden) (eq role :young) (eq role :survivor)))
 
 (defclass region-space (allocator)
   ((geometry       :type region-geometry :initarg :geometry :reader %rspace-geom)
@@ -47,7 +82,8 @@
 
 (declaim (inline region-space-shift region-space-card-shift region-space-grain-shift
                  region-space-size region-space-card-size region-space-grain
-                 region-space-humongous-threshold region-space-count region-at))
+                 region-space-humongous-threshold region-space-count region-space-free-count
+                 region-at))
 (defun region-space-shift (s) (%rg-region-shift (%rspace-geom s)))
 (defun region-space-card-shift (s) (%rg-card-shift (%rspace-geom s)))
 (defun region-space-grain-shift (s) (%rg-grain-shift (%rspace-geom s)))
@@ -56,7 +92,8 @@
 (defun region-space-grain (s) (ash 1 (the (integer 0 16) (region-space-grain-shift s))))
 (defun region-space-humongous-threshold (s) (%rg-humongous-threshold (%rspace-geom s)))
 (defun region-space-count (s) (length (the simple-vector (region-space-regions s))))
-(defun region-space-free-count (s) (%rfp-top (%rspace-pool s)))
+(defun region-space-free-count (s)
+  (the fixnum (aref (%rfp-state (%rspace-pool s)) 0)))
 (defun region-at (regions idx)
   (declare (type simple-vector regions) (type fixnum idx))
   (the heap-region (svref regions idx)))
@@ -89,25 +126,25 @@
          (cards-per-reg (ash region-size (- cshift)))
          (total-grains (exact-stride-index limit base grain))
          (regs (make-array rcount))
-         (fstack (make-array rcount :element-type '(unsigned-byte 32) :initial-element 0))
-         (in-fstack (make-host-bit-stratum rcount))
+         (in-fstack (make-host-bit-stratum rcount :shared-p t))
+         (pstate (make-array 2 :element-type '(unsigned-byte 64) :initial-element 0))
          (lang (or requests (make-quantized-requests grain grain (- limit base)))))
+    (setf (aref pstate 0) (the (unsigned-byte 64) rcount)
+          (aref pstate 1) 0)
     (dotimes (i rcount)
       (let* ((rbase (+ base (* i region-size)))
              (rlimit (+ rbase region-size)))
         (setf (svref regs i)
               (make-instance 'heap-region
-                             :index i :base rbase :limit rlimit :cursor rbase :tams rbase
+                             :index i :base rbase :limit rlimit
+                             :atomic-words (%make-region-atomic-words rbase)
+                             :tams rbase
                              :starts (make-host-bit-stratum grains-per-reg :shared-p t)
                              :public-bits (make-host-bit-stratum grains-per-reg :shared-p t)
                              :rset (make-two-tier-rset-stratum rcount cards-per-reg
                                                                :sparse-capacity rset-sparse-capacity
-                                                               :shared-p t)))))
-    ;; Push free stack in reverse order so pop yields region 0, 1, 2, ...
-    (dotimes (i rcount)
-      (let ((idx (- rcount 1 i)))
-        (setf (aref fstack i) idx
-              (stratum-ref in-fstack idx) 1)))
+                                                               :shared-p t)))
+        (stratum-atomic-or in-fstack i 1)))
     (admit-allocator
      (make-instance 'region-space
                     :model model :base base :limit limit :requests lang
@@ -115,7 +152,7 @@
                                              :region-shift rshift :card-shift cshift :grain-shift gshift
                                              :humongous-threshold (ash region-size -1))
                     :free-pool (make-instance 'region-free-pool
-                                              :free-stack fstack :free-top rcount :in-free-stack in-fstack)
+                                              :state pstate :in-free-stack in-fstack)
                     :regions regs
                     :region-indexer (make-shift-indexer base limit region-size)
                     :card-indexer (make-shift-indexer base limit card-size)
@@ -169,7 +206,6 @@
     (cond
       ((eq role :free) (values 0 nil))
       ((eq role :humongous-cont)
-       ;; Walk back to :humongous-start
        (let ((regs (region-space-regions s)))
          (loop for idx of-type fixnum from (1- (region-index r)) downto 0 do
            (let ((hr (region-at regs idx)))
@@ -199,130 +235,177 @@
   (reset-shared-stratum (region-rset region))
   region)
 
-(defun %region-acquire-free-unlocked (space role owner-actor)
+(defun region-acquire-free (space &key (role :eden) owner-actor)
+  "Lock-free region acquisition via atomic bitmap claim (zero spin-locks, zero ABA)."
   (let* ((pool (%rspace-pool space))
+         (st (%rfp-state pool))
+         (in-st (%rfp-in-stack pool))
          (regs (region-space-regions space))
-         (top (%rfp-top pool))
-         (stack (%rfp-stack pool))
-         (in-st (%rfp-in-stack pool)))
-    (loop while (plusp top) do
-      (decf top)
-      (let ((idx (aref stack top)))
-        (when (= 1 (stratum-ref in-st idx))
-          (setf (stratum-ref in-st idx) 0
-                (%rfp-top pool) top)
-          (let ((r (region-at regs idx)))
-            (%reset-region-unlocked r)
-            (setf (region-role r) role
-                  (region-owner-actor r) owner-actor)
-            (return-from %region-acquire-free-unlocked r)))))
-    (setf (%rfp-top pool) 0)
-    nil))
-
-(defun region-acquire-free (space &key (role :young) owner-actor)
-  (with-spin-lock ((%rfp-lock (%rspace-pool space)))
-    (%region-acquire-free-unlocked space role owner-actor)))
+         (rcount (length regs)))
+    (declare (type (simple-array (unsigned-byte 64) (2)) st)
+             (type simple-vector regs) (type fixnum rcount))
+    (when (zerop rcount) (return-from region-acquire-free nil))
+    (let* ((start (let ((h (aref st 1))) (if (< h rcount) (the fixnum h) 0)))
+           (wrapped nil)
+           (pos start))
+      (declare (type fixnum start pos))
+      (loop
+        (let ((hit (stratum-next-set in-st pos)))
+          (cond
+            ((and hit (or (not wrapped) (< (the fixnum hit) start)))
+             (let ((idx (the fixnum hit)))
+               (if (nth-value 1 (stratum-cas in-st idx 1 0))
+                   (progn
+                     (atomic-dec-u64 st 0)
+                     (setf (aref st 1) (if (< (1+ idx) rcount) (1+ idx) 0))
+                     (let ((r (region-at regs idx)))
+                       (%reset-region-unlocked r)
+                       (setf (region-owner-actor r) owner-actor)
+                       (memory-fence-primitive :release)
+                       (setf (region-role r) role)
+                       (memory-fence-primitive :release)
+                       (return r)))
+                   (setf pos (1+ idx)))))
+            ((not wrapped)
+             (setf wrapped t pos 0))
+            (t (return nil))))))))
 
 (defun region-acquire-humongous (space bytes &key owner-actor)
+  "Lock-free contiguous multi-region humongous reservation with atomic CAS rollback."
   (declare (type fixnum bytes))
   (let* ((rsize (region-space-size space))
          (rshift (region-space-shift space))
          (needed (ash (+ bytes (1- rsize)) (- rshift)))
          (regs (region-space-regions space))
          (rcount (length regs))
-         (pool (%rspace-pool space)))
-    (with-spin-lock ((%rfp-lock pool))
-      (let ((in-st (%rfp-in-stack pool))
-            (run-start -1)
-            (run-len 0))
-        (dotimes (i rcount)
-          (if (and (eq (region-role (region-at regs i)) :free)
-                   (= 1 (stratum-ref in-st i)))
-              (progn
-                (when (< run-start 0) (setf run-start i))
-                (incf run-len)
-                (when (= run-len needed) (return)))
-              (setf run-start -1 run-len 0)))
-        (unless (= run-len needed) (return-from region-acquire-humongous nil))
-        (dotimes (k needed)
-          (let* ((idx (+ run-start k))
-                 (r (region-at regs idx)))
-            (setf (stratum-ref in-st idx) 0)
-            (%reset-region-unlocked r)
-            (setf (region-role r) (if (zerop k) :humongous-start :humongous-cont)
-                  (region-owner-actor r) owner-actor
-                  (region-humongous-span r) (if (zerop k) needed 0)
-                  (region-cursor r) (if (< (+ (* k rsize) bytes) (* (1+ k) rsize))
-                                        (+ (region-base r) (max 0 (- bytes (* k rsize))))
-                                        (region-limit r)))))
-        ;; Rebuild free-top accurately if needed (keep stack lazy; stale entries skipped on pop)
-        (let ((head (region-at regs run-start)))
-          (stratum-atomic-or (region-starts head) 0 1)
-          (setf (region-allocated-objects head) 1)
-          (adjust-allocated-count space 1)
-          head)))))
+         (pool (%rspace-pool space))
+         (st (%rfp-state pool))
+         (in-st (%rfp-in-stack pool)))
+    (declare (type fixnum rsize rshift needed rcount)
+             (type simple-vector regs)
+             (type (simple-array (unsigned-byte 64) (2)) st))
+    (when (or (<= needed 0) (> needed rcount))
+      (return-from region-acquire-humongous nil))
+    (let ((scan 0))
+      (declare (type fixnum scan))
+      (loop while (<= (+ scan needed) rcount) do
+        ;; Find a candidate contiguous run of NEEDED free bits starting >= SCAN
+        (let ((run-start -1)
+              (run-len 0))
+          (declare (type fixnum run-start run-len))
+          (loop for i of-type fixnum from scan below rcount do
+            (if (= 1 (stratum-ref in-st i))
+                (progn
+                  (when (< run-start 0) (setf run-start i))
+                  (incf run-len)
+                  (when (= run-len needed) (return)))
+                (setf run-start -1 run-len 0)))
+          (unless (= run-len needed)
+            (return-from region-acquire-humongous nil))
+          ;; Atomically claim [run-start, run-start + needed) via CAS with rollback
+          (let ((claimed 0))
+            (declare (type fixnum claimed))
+            (dotimes (k needed)
+              (if (nth-value 1 (stratum-cas in-st (+ run-start k) 1 0))
+                  (incf claimed)
+                  (return)))
+            (if (= claimed needed)
+                (progn
+                  (dotimes (_ needed)
+                    (declare (ignorable _))
+                    (atomic-dec-u64 st 0))
+                  ;; Initialize :humongous-cont first, then publish :humongous-start LAST
+                  (loop for k of-type fixnum from (1- needed) downto 0 do
+                    (let* ((idx (+ run-start k))
+                           (r (region-at regs idx)))
+                      (%reset-region-unlocked r)
+                      (setf (region-owner-actor r) owner-actor
+                            (region-humongous-span r) (if (zerop k) needed 0)
+                            (region-cursor r) (if (< (+ (* k rsize) bytes) (* (1+ k) rsize))
+                                                  (+ (region-base r) (max 0 (- bytes (* k rsize))))
+                                                  (region-limit r)))
+                      (when (zerop k)
+                        (stratum-atomic-or (region-starts r) 0 1)
+                        (setf (region-allocated-objects r) 1))
+                      (memory-fence-primitive :release)
+                      (setf (region-role r) (if (zerop k) :humongous-start :humongous-cont))
+                      (memory-fence-primitive :release)))
+                  (adjust-allocated-count space 1)
+                  (return-from region-acquire-humongous (region-at regs run-start)))
+                ;; Contention: roll back partial claims and continue past failed bit
+                (progn
+                  (dotimes (j claimed)
+                    (stratum-cas in-st (+ run-start j) 0 1))
+                  (setf scan (+ run-start claimed 1))))))))
+    nil))
 
 (defun region-release (space region)
+  "Lock-free release of REGION (or full humongous span) back to the free bitmap."
   (let* ((pool (%rspace-pool space))
+         (st (%rfp-state pool))
+         (in-st (%rfp-in-stack pool))
          (regs (region-space-regions space))
          (idx (region-index region))
          (span (if (eq (region-role region) :humongous-start)
                    (max 1 (region-humongous-span region))
                    1)))
-    (with-spin-lock ((%rfp-lock pool))
-      (let ((stack (%rfp-stack pool))
-            (in-st (%rfp-in-stack pool)))
-        (dotimes (k span)
-          (let* ((ri (+ idx k))
-                 (r (region-at regs ri))
-                 (objs (region-allocated-objects r)))
-            (when (plusp objs) (adjust-allocated-count space (- objs)))
-            (retire-region (allocator-model space) (region-base r) (region-limit r))
-            (%reset-region-unlocked r)
-            (when (zerop (stratum-ref in-st ri))
-              (setf (stratum-ref in-st ri) 1)
-              (let ((top (%rfp-top pool)))
-                (when (< top (length stack))
-                  (setf (aref stack top) ri
-                        (%rfp-top pool) (1+ top))))))))
-      ;; If stack had stale entries from humongous acquire, compact cleanly when needed
-      (when (> (%rfp-top pool) (length regs))
-        (setf (%rfp-top pool) (length regs))))
+    (declare (type (simple-array (unsigned-byte 64) (2)) st)
+             (type simple-vector regs) (type fixnum idx span))
+    (dotimes (k span)
+      (let* ((ri (+ idx k))
+             (r (region-at regs ri))
+             (objs (region-allocated-objects r)))
+        ;; Hide region from concurrent scanners BEFORE clearing metadata!
+        (setf (region-role r) :free)
+        (memory-fence-primitive :release)
+        (when (plusp objs) (adjust-allocated-count space (- objs)))
+        (retire-region (allocator-model space) (region-base r) (region-limit r))
+        (%reset-region-unlocked r)
+        (memory-fence-primitive :release)
+        (when (nth-value 1 (stratum-cas in-st ri 0 1))
+          (atomic-inc-u64 st 0))))
     (values)))
 
-(defun %region-reserve-unlocked (space region bytes)
-  (declare (type fixnum bytes))
-  (let* ((cur (region-cursor region))
-         (lim (region-limit region)))
-    (when (> bytes (- lim cur)) (return-from %region-reserve-unlocked (values nil nil)))
-    (let ((idx (region-start-index space region cur)))
-      (stratum-atomic-or (region-starts region) idx 1)
-      (setf (region-cursor region) (+ cur bytes))
-      (incf (region-allocated-objects region))
-      (adjust-allocated-count space 1)
-      (values cur t))))
-
 (defun region-reserve (space region bytes)
+  "Lock-free CAS bump allocation within REGION (zero spin-locks)."
   (declare (type fixnum bytes))
-  (with-spin-lock ((%rfp-lock (%rspace-pool space)))
-    (%region-reserve-unlocked space region bytes)))
+  (let ((words (%region-atomic-words region))
+        (lim (region-limit region)))
+    (declare (type (simple-array (unsigned-byte 64) (3)) words))
+    (loop
+      (let ((cur (aref words +reg-word-cursor+)))
+        (when (> bytes (- lim cur))
+          (return (values nil nil)))
+        (let ((next (the (unsigned-byte 64) (+ cur bytes))))
+          (when (= cur (cas-u64-vector words +reg-word-cursor+ cur next))
+            (let ((idx (region-start-index space region cur)))
+              (stratum-atomic-or (region-starts region) idx 1)
+              (atomic-inc-u64 words +reg-word-allocated+)
+              (adjust-allocated-count space 1)
+              (return (values cur t))))
+          (spin-loop-hint))))))
 
-(defun region-reserve-object (space bytes &key (role :old) owner-actor)
+(defun region-reserve-object (space bytes &key (role :old) owner-actor exclude-bits)
+  "Lock-free object reservation matching ROLE and OWNER-ACTOR (or humongous),
+skipping any region marked in global REGION-IN-CSET-P or private EXCLUDE-BITS."
   (declare (type fixnum bytes))
   (when (> bytes (region-space-humongous-threshold space))
     (let ((hr (region-acquire-humongous space bytes :owner-actor owner-actor)))
       (return-from region-reserve-object (if hr (values (region-base hr) t) (values nil nil)))))
-  (with-spin-lock ((%rfp-lock (%rspace-pool space)))
+  (dotimes (attempt 4 (values nil nil))
+    (declare (ignorable attempt))
     (do-regions (r space)
       (when (and (eq (region-role r) role)
                  (not (region-in-cset-p r))
+                 (or (null exclude-bits) (zerop (stratum-ref exclude-bits (region-index r))))
                  (eql (region-owner-actor r) owner-actor)
                  (<= bytes (- (region-limit r) (region-cursor r))))
-        (return-from region-reserve-object (%region-reserve-unlocked space r bytes))))
-    (let ((fresh (%region-acquire-free-unlocked space role owner-actor)))
-      (if fresh
-          (%region-reserve-unlocked space fresh bytes)
-          (values nil nil)))))
+        (multiple-value-bind (addr ok) (region-reserve space r bytes)
+          (when ok (return-from region-reserve-object (values addr t))))))
+    (let ((fresh (region-acquire-free space :role role :owner-actor owner-actor)))
+      (unless fresh (return-from region-reserve-object (values nil nil)))
+      (multiple-value-bind (addr ok) (region-reserve space fresh bytes)
+        (when ok (return-from region-reserve-object (values addr t)))))))
 
 (defmethod reserve ((space region-space) bytes &optional owner)
   (require-access (allocator-domain space) owner)
@@ -338,21 +421,16 @@
       (stratum-atomic-or (region-rset target-region) card-idx 1))))
 
 (defun region-map-rset-cards (space region fn)
-  "Invoke downward closure FN(card-base-addr card-end-addr) for every card in REGION's RSet."
+  "Invoke downward closure FN(card-base-addr card-end-addr) for every card in REGION's RSet.
+100% lock-free & safe while concurrent refinement calls REGION-RSET-ADD (never toggles phase!)."
   (let* ((cidx (region-space-card-indexer space))
          (csize (region-space-card-size space))
-         (rset (region-rset region))
-         (was-open (eq (stratum-phase rset) :open)))
-    (when was-open (seal-stratum rset))
-    (unwind-protect
-         (flet ((visit-card (card-idx)
-                  (let ((base (indexer-index->address cidx card-idx)))
-                    (funcall fn base (+ base csize)))))
-           (declare (dynamic-extent #'visit-card))
-           (rset-map-cards rset #'visit-card))
-      (when was-open
-        (setf (stratum-phase rset) :open
-              (stratum-phase (rset-coarse-regions rset)) :open)))))
+         (rset (region-rset region)))
+    (flet ((visit-card (card-idx)
+             (let ((base (indexer-index->address cidx card-idx)))
+               (funcall fn base (+ base csize)))))
+      (declare (dynamic-extent #'visit-card))
+      (rset-map-cards-concurrent rset #'visit-card))))
 
 (defun region-map-starts (space region fn)
   "Invoke downward closure FN(reference) for every live object start in REGION."
@@ -389,7 +467,6 @@
           (cond
             ((eq role :free) nil)
             ((eq role :humongous-cont)
-             ;; Find owning :humongous-start head if not yet scanned
              (loop for hi of-type fixnum downfrom (1- ri) to 0 do
                (let ((hr (region-at regs hi)))
                  (when (eq (region-role hr) :humongous-start)

@@ -73,6 +73,20 @@ demand-paged VA-SPARSE-WORD-STRATUM."
     (stratum-clear st))
   s)
 
+(defmethod forwarding-clear-range ((s off-heap-forwarding-table) base limit)
+  (let* ((idxr (forwarding-table-indexer s))
+         (st (forwarding-table-stratum s))
+         (n (stratum-cell-count st)))
+    (multiple-value-bind (i0 ok0) (indexer-address->index idxr base)
+      (when ok0
+        (let ((i1 (multiple-value-bind (e oke) (indexer-address->index idxr limit)
+                    (if oke e n))))
+          (declare (type fixnum i0 i1))
+          (loop for i of-type fixnum from i0 below (min i1 n) do
+            (unless (zerop (stratum-ref st i))
+              (setf (stratum-ref st i) 0)))))))
+  s)
+
 ;;; ---------------------------------------------------------------------------
 ;;; Partial Collection Scope Protocol: (Scope C, Boundary Proof)
 ;;; ---------------------------------------------------------------------------

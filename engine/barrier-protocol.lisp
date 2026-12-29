@@ -275,107 +275,66 @@ BARRIER-POST-LOAD-HEAL (e.g., C4 LVB marking/healing stale-colored overwritten r
   (map nil #'initialize-write-barrier (barrier-pipeline-stages pipeline))
   pipeline)
 
-(defun %pipe-remember-step (stages n index location-address)
-  (declare (type simple-vector stages) (type fixnum n index))
-  (if (= index n)
-      (values)
-      (progn
-        (remember-store (svref stages index) location-address)
-        (%pipe-remember-step stages n (1+ index) location-address))))
-
 (defmethod remember-store ((pipeline barrier-pipeline) location-address)
   (let ((stages (barrier-pipeline-stages pipeline)))
     (declare (type simple-vector stages))
-    (%pipe-remember-step stages (length stages) 0 location-address)))
-
-(defun %pipe-transform-step (stages n index model location old-value new-value)
-  (declare (type simple-vector stages) (type fixnum n index))
-  (if (= index n)
-      (values new-value nil)
-      (multiple-value-bind (next retry-p)
-          (barrier-transform-store-value (svref stages index) model location old-value new-value)
-        (if retry-p
-            (values next t)
-            (%pipe-transform-step stages n (1+ index) model location old-value next)))))
+    (dotimes (i (length stages))
+      (remember-store (svref stages i) location-address)))
+  (values))
 
 (defmethod barrier-transform-store-value ((pipeline barrier-pipeline) (model object-model)
                                           location old-value new-value)
-  (let ((stages (barrier-pipeline-stages pipeline)))
+  (let ((stages (barrier-pipeline-stages pipeline))
+        (current new-value))
     (declare (type simple-vector stages))
-    (%pipe-transform-step stages (length stages) 0 model location old-value new-value)))
-
-(defun %pipe-pre-store-step (stages n index model location old-value new-value)
-  (declare (type simple-vector stages) (type fixnum n index))
-  (if (= index n)
-      (values)
-      (progn
-        (record-reference-pre-store (svref stages index) model location old-value new-value)
-        (%pipe-pre-store-step stages n (1+ index) model location old-value new-value))))
+    (dotimes (i (length stages) (values current nil))
+      (multiple-value-bind (next retry-p)
+          (barrier-transform-store-value (svref stages i) model location old-value current)
+        (when retry-p
+          (return (values next t)))
+        (setf current next)))))
 
 (defmethod record-reference-pre-store ((pipeline barrier-pipeline) (model object-model)
                                        location old-value new-value)
   (let ((stages (barrier-pipeline-stages pipeline)))
     (declare (type simple-vector stages))
-    (%pipe-pre-store-step stages (length stages) 0 model location old-value new-value)))
-
-(defun %pipe-pre-store-source-step (stages n index model source-object location old-value new-value)
-  (declare (type simple-vector stages) (type fixnum n index))
-  (if (= index n)
-      (values)
-      (progn
-        (record-reference-pre-store-with-source (svref stages index) model source-object
-                                                location old-value new-value)
-        (%pipe-pre-store-source-step stages n (1+ index) model source-object
-                                     location old-value new-value))))
+    (dotimes (i (length stages))
+      (record-reference-pre-store (svref stages i) model location old-value new-value)))
+  (values))
 
 (defmethod record-reference-pre-store-with-source ((pipeline barrier-pipeline) (model object-model)
                                                    source-object location old-value new-value)
   ;; Stages without a source hook fall back to RECORD-REFERENCE-PRE-STORE by default.
   (let ((stages (barrier-pipeline-stages pipeline)))
     (declare (type simple-vector stages))
-    (%pipe-pre-store-source-step stages (length stages) 0 model source-object
-                                 location old-value new-value)))
-
-(defun %pipe-post-store-step (stages n index model location old-value new-value)
-  (declare (type simple-vector stages) (type fixnum n index))
-  (if (= index n)
-      (values)
-      (progn
-        (record-reference-post-store (svref stages index) model location old-value new-value)
-        (%pipe-post-store-step stages n (1+ index) model location old-value new-value))))
+    (dotimes (i (length stages))
+      (record-reference-pre-store-with-source (svref stages i) model source-object
+                                              location old-value new-value)))
+  (values))
 
 (defmethod record-reference-post-store ((pipeline barrier-pipeline) (model object-model)
                                         location old-value new-value)
   (let ((stages (barrier-pipeline-stages pipeline)))
     (declare (type simple-vector stages))
-    (%pipe-post-store-step stages (length stages) 0 model location old-value new-value)))
-
-(defun %pipe-init-store-step (stages n index model location new-value)
-  (declare (type simple-vector stages) (type fixnum n index))
-  (if (= index n)
-      (values)
-      (progn
-        (record-reference-init-store (svref stages index) model location new-value)
-        (%pipe-init-store-step stages n (1+ index) model location new-value))))
+    (dotimes (i (length stages))
+      (record-reference-post-store (svref stages i) model location old-value new-value)))
+  (values))
 
 (defmethod record-reference-init-store ((pipeline barrier-pipeline) (model object-model)
                                         location new-value)
   (let ((stages (barrier-pipeline-stages pipeline)))
     (declare (type simple-vector stages))
-    (%pipe-init-store-step stages (length stages) 0 model location new-value)))
-
-(defun %pipe-post-load-heal-step (stages n index model location raw-value)
-  (declare (type simple-vector stages) (type fixnum n index))
-  (if (= index n)
-      raw-value
-      (%pipe-post-load-heal-step stages n (1+ index) model location
-                                 (barrier-post-load-heal (svref stages index) model location raw-value))))
+    (dotimes (i (length stages))
+      (record-reference-init-store (svref stages i) model location new-value)))
+  (values))
 
 (defmethod barrier-post-load-heal ((pipeline read-barrier-pipeline) (model object-model)
                                    location raw-value)
-  (let ((stages (barrier-pipeline-stages pipeline)))
+  (let ((stages (barrier-pipeline-stages pipeline))
+        (current raw-value))
     (declare (type simple-vector stages))
-    (%pipe-post-load-heal-step stages (length stages) 0 model location raw-value)))
+    (dotimes (i (length stages) current)
+      (setf current (barrier-post-load-heal (svref stages i) model location current)))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; The One Stack-Framed Transaction Engine (stores, field stores, CAS, loads)

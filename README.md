@@ -35,18 +35,26 @@ Clamsara is a composable, AMOP- and SICL-shaped garbage collection framework for
      (segregated pool), `:genimmix` (generational bump nursery + Immix mature
      with direct promotion and opportunistic defragmentation).
    - **Region & Actor-Isolated (`clamsara/regions`, `clamsara/g1`, `clamsara/iso`)**:
-     `:g1` (concurrent SATB marking + card refinement + young/mixed/full
-     evacuation + humongous reclamation), `:iso-g1` (actor-local isolated
-     regions + Strong-DLG), and `:iso-dlg-r` (actor-local regions + DLG-r lazy
-     guarded publication).
-   - **Real Claimore v21 (`clamsara/claimore`)**:
-     `:claimore` and `:claimore-dlg-r` (ELS27 Mezzano target) — strictly
-     source-local write barrier (0 old-value reads, 0 target writes, 0 target-RC
-     slots), 3-level permanent `Block`/`Metablock`/`Superblock` Strata, dynamic
-     cross-superblock worklist reclaiming dead cycles across live superblocks
-     with forward-scoped search and stale-foreign self-healing, Map PTE
-     compaction (0 B copied via `va-remap-capability` with transparent Copy
-     fallback) + rare Move compaction, and pooled thread-local MGC/OVC nurseries.
+     `:g1` (real canonical G1: lock-free deferred card-queue post-write barrier
+     with zero eager RSet mutation, parallel concurrent refinement
+     `g1-refine-step`, parallel SATB marking, Garbage-First cost-ordered CSet
+     selection `g1-select-cset` within pause budgets across incremental mixed
+     pauses, canonical `:eden`/`:survivor`/`:old`/`:humongous-*` roles, and
+     eager humongous reclaim in young pauses), `:iso-g1` (lock-free parallel
+     actor-local collections + Strong-DLG), and `:iso-dlg-r` (lock-free
+     parallel actor-local collections + DLG-r lazy guarded publication).
+   - **Real STW-Free Concurrent + Parallel Claimore (`clamsara/claimore`)**:
+     `:claimore` and `:claimore-dlg-r` (ELS27 Mezzano target) — **zero
+     spin-locks, zero global stop-the-world**, per-Superblock NUMA-sharded
+     lock-free free-block pools, strictly source-local lock-free write barrier
+     (0 old-value reads, 0 target writes, 0 target-RC slots, linearizable
+     `blk-dirty-gen` self-healing + concurrent incremental-update enqueue +
+     born-live blocks), parallel multi-threaded mature workers
+     (`claimore-start-concurrent-mature` / `claimore-mature-worker-step` /
+     `claimore-finish-concurrent-mature`) with private per-worker edge sinks,
+     epoch-grace reclamation across live superblocks, Map PTE compaction (0 B
+     copied via `va-remap-capability` with transparent Copy fallback) + rare
+     Move compaction, and parallel lock-free thread-local MGC/OVC nurseries.
    - **Concurrent Relocating (`clamsara/c4`)**:
      `:c4` (3-state colored LVB with self-healing + incremental-update mark +
      cooperative concurrent relocation over off-heap forwarding).

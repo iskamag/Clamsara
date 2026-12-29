@@ -7,12 +7,9 @@
 (defclass large-object-space (allocator)
   ((block-size  :type (and fixnum (integer 1 *)) :initarg :block-size :reader los-block-size)
    (block-shift :type (and fixnum (integer 0 *)) :initarg :block-shift :reader %los-block-shift)
-   (occupied    :type host-bit-stratum :initarg :occupied :reader los-occupied-stratum)
+   (occupied    :type shared-host-bit-stratum :initarg :occupied :reader los-occupied-stratum)
    (starts      :type shared-host-bit-stratum :initarg :starts :reader los-starts-stratum)
-   (spans       :type host-word-stratum :initarg :spans :reader los-spans-stratum)
-   (lock-word   :type (simple-array (unsigned-byte 64) (1))
-                :initform (make-array 1 :element-type '(unsigned-byte 64) :initial-element 0)
-                :reader %los-lock-word)))
+   (spans       :type host-word-stratum :initarg :spans :reader los-spans-stratum)))
 
 (defun make-large-object-space (model base limit &key (block-size 4096) requests)
   (validate-extent model base limit)
@@ -29,9 +26,9 @@
      (make-instance 'large-object-space
                     :model model :base base :limit limit :requests lang
                     :block-size block-size :block-shift bshift
-                    :occupied (make-host-bit-stratum bcount)
+                    :occupied (make-host-bit-stratum bcount :shared-p t)
                     :starts (make-host-bit-stratum bcount :shared-p t)
-                    :spans (make-host-word-stratum bcount)))))
+                    :spans (make-host-word-stratum bcount :shared-p t)))))
 
 (defmethod allocator-start-stride ((space large-object-space)) (los-block-size space))
 (defmethod allocation-capacity ((space large-object-space)) (stratum-cell-count (los-starts-stratum space)))
@@ -45,7 +42,8 @@
      (stratum-charge (los-starts-stratum space))
      (stratum-charge (los-spans-stratum space))))
 
-(defun %los-find-free-run (occupied needed)
+(defun %los-claim-free-run-lock-free (occupied needed)
+  "Lock-free contiguous bit-run claim in SHARED-HOST-BIT-STRATUM OCCUPIED with atomic rollback."
   (declare (type fixnum needed))
   (let ((total (stratum-cell-count occupied))
         (cursor 0))
@@ -53,9 +51,21 @@
     (loop for start = (stratum-next-clear occupied cursor total) while start do
       (let ((stop (or (stratum-next-set occupied start total) total)))
         (declare (type fixnum stop))
-        (when (>= (- stop (the fixnum start)) needed)
-          (return-from %los-find-free-run start))
-        (setf cursor stop)))
+        (if (>= (- stop (the fixnum start)) needed)
+            (let ((claimed 0))
+              (declare (type fixnum claimed))
+              (loop for k of-type fixnum below needed do
+                (if (zerop (stratum-atomic-or occupied (+ (the fixnum start) k) 1))
+                    (incf claimed)
+                    (return)))
+              (if (= claimed needed)
+                  (return-from %los-claim-free-run-lock-free (the fixnum start))
+                  (progn
+                    ;; Contended: atomically rollback claimed prefix and advance!
+                    (loop for k of-type fixnum below claimed do
+                      (stratum-cas occupied (+ (the fixnum start) k) 1 0))
+                    (setf cursor (+ (the fixnum start) claimed 1)))))
+            (setf cursor stop))))
     nil))
 
 (defmethod reserve ((space large-object-space) bytes &optional owner)
@@ -64,16 +74,14 @@
     (error "Invalid LARGE-OBJECT-SPACE request"))
   (let* ((bsize (los-block-size space))
          (bshift (%los-block-shift space))
-         (needed (ash (+ bytes (1- bsize)) (- bshift))))
+         (needed (ash (+ bytes (1- bsize)) (- bshift)))
+         (first (%los-claim-free-run-lock-free (los-occupied-stratum space) needed)))
     (declare (type fixnum bsize bshift needed))
-    (with-spin-lock ((%los-lock-word space))
-      (let ((first (%los-find-free-run (los-occupied-stratum space) needed)))
-        (unless first (return-from reserve (values nil nil)))
-        (stratum-fill-range (los-occupied-stratum space) first (+ first needed) 1)
-        (stratum-atomic-or (los-starts-stratum space) first 1)
-        (setf (stratum-ref (los-spans-stratum space) first) needed)
-        (adjust-allocated-count space 1)
-        (values (+ (allocator-base space) (ash (the fixnum first) bshift)) t)))))
+    (unless first (return-from reserve (values nil nil)))
+    (setf (stratum-ref (los-spans-stratum space) first) needed)
+    (stratum-atomic-or (los-starts-stratum space) first 1)
+    (adjust-allocated-count space 1)
+    (values (+ (allocator-base space) (ash (the fixnum first) bshift)) t)))
 
 (defmethod allocator-start-p ((space large-object-space) address)
   (declare (type (unsigned-byte 64) address))

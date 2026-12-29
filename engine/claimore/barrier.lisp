@@ -1,25 +1,29 @@
 (in-package #:clamsara.claimore)
 
 ;;; ---------------------------------------------------------------------------
-;;; Claimore v21 Strictly Source-Local Mutator Write Barrier (4 Effective Slots)
+;;; Claimore v21 Strictly Source-Local Mutator Write Barrier (5 Effective Slots)
 ;;; Law (paper-v21/claimore-v21.md §3):
 ;;;   - NEVER loads old slot value (BARRIER-NEEDS-OLD-VALUE-P = NIL)
 ;;;   - NEVER writes target block, target MB, target SB, or sb-rc!
-;;;   - ONLY updates source-local strata:
-;;;       1. fine-metablocks[src-SB][src-MB] := 0  (Fine demotion)
+;;;   - ONLY updates source-local strata (+ NUMA-local blk-dirty-gen):
+;;;       0. blk-dirty-gen[src-MB][src-B]++ (linearizable concurrent self-healing)
+;;;       1. fine-metablocks[src-SB][src-MB] := 0  (atomic Fine demotion)
 ;;;       2. blk-points-forward[src-MB][src-B] := 1 if dst-B > src-B
 ;;;       3. Same MB: blk-points-to[src-MB][src-B, dst-B] := 1 (or nursery line matrix)
 ;;;       4. Same SB, diff MB: blk-points-to-foreign[src-MB][src-B] := 1,
 ;;;                            mb-points-to[src-SB][src-MB, dst-MB] := 1
 ;;;       5. Diff SB: blk-points-to-foreign[src-MB][src-B] := 1,
 ;;;                   mb-points-to-foreign[src-SB][src-MB] := 1
+;;;   - When a STW-free concurrent mature cycle is active, runs O(1) Dijkstra
+;;;     incremental-update shading into the lock-free work-packet pool!
 ;;; ---------------------------------------------------------------------------
 
 (defclass claimore-source-barrier (write-barrier)
-  ((space :type superblock-space :initarg :space :reader %csb-space)))
+  ((space  :type superblock-space :initarg :space :reader %csb-space)
+   (policy :initarg :policy :initform nil :accessor %csb-policy)))
 
-(defun make-claimore-source-barrier (space)
-  (make-instance 'claimore-source-barrier :allocator space :space space))
+(defun make-claimore-source-barrier (space &optional policy)
+  (make-instance 'claimore-source-barrier :allocator space :space space :policy policy))
 
 (defmethod barrier-covers-p ((b claimore-source-barrier) (a superblock-space))
   (eq (%csb-space b) a))
@@ -27,7 +31,7 @@
 (defmethod barrier-needs-old-value-p ((b claimore-source-barrier)) nil)
 
 (defun record-source-local-edge (space src-addr dst-addr)
-  "Strictly source-local OR-only metadata update for pointer store SRC-ADDR -> DST-ADDR."
+  "Strictly source-local atomic metadata update for pointer store SRC-ADDR -> DST-ADDR."
   (declare (type (unsigned-byte 64) src-addr dst-addr))
   (unless (in-allocator-p space src-addr) (return-from record-source-local-edge (values)))
   (let* ((src-blk (sb-space-normalize-block space (sb-space-block-of space src-addr)))
@@ -36,8 +40,11 @@
          (src-mb (mb-at (sb-space-metablocks space) src-mb-idx))
          (src-sb (sb-at (sb-space-superblocks space) src-sb-idx))
          (src-loc (block-local-index src-blk)))
-    ;; 1. Source-local Fine demotion (even when storing an immediate or nil, MB was mutated)
-    (setf (stratum-ref (sb-fine-metablocks src-sb) (mb-local-index src-mb)) 0)
+    ;; 0. Release store-order & bump NUMA-local blk-dirty-gen for linearizable self-healing
+    (memory-fence-primitive :release)
+    (stratum-atomic-add (mb-blk-dirty-gen src-mb) src-loc 1)
+    ;; 1. Source-local atomic Fine demotion (even when storing an immediate or nil, MB was mutated)
+    (stratum-cas (sb-fine-metablocks src-sb) (mb-local-index src-mb) 1 0)
     (unless (in-allocator-p space dst-addr) (return-from record-source-local-edge (values)))
     (let* ((dst-blk (sb-space-normalize-block space (sb-space-block-of space dst-addr)))
            (src-bi (block-index src-blk))
@@ -69,7 +76,11 @@
         ;; ZERO writes to dst-blk, dst-mb, dst-sb, or sb-rc!
         (t
          (stratum-atomic-or (mb-blk-points-to-foreign src-mb) src-loc 1)
-         (stratum-atomic-or (sb-mb-points-to-foreign src-sb) (mb-local-index src-mb) 1)))))
+         (stratum-atomic-or (sb-mb-points-to-foreign src-sb) (mb-local-index src-mb) 1)))
+      ;; 3. Concurrent mature-cycle Dijkstra incremental-update hook (active ONLY during mature cycle)
+      (let ((pol (%cfp-active-policy (%sbs-pool space))))
+        (when pol
+          (%claimore-barrier-on-edge pol space src-blk dst-blk)))))
   (values))
 
 (defmethod record-reference-post-store ((b claimore-source-barrier) (model object-model)

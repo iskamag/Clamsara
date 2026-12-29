@@ -11,6 +11,7 @@
    #:claimore-metablock #:mb-index #:mb-sb-index #:mb-local-index
    #:mb-block-start #:mb-block-count
    #:mb-blk-occupied #:mb-blk-points-to #:mb-blk-points-to-foreign #:mb-blk-points-forward
+   #:mb-blk-dirty-gen
    #:claimore-superblock #:sb-index #:sb-mb-start #:sb-mb-count
    #:sb-mb-occupied #:sb-fine-metablocks #:sb-mb-points-to #:sb-mb-points-to-foreign
    #:superblock-space #:make-superblock-space
@@ -18,7 +19,7 @@
    #:sb-space-grain #:sb-space-grain-shift #:sb-space-large-threshold
    #:sb-space-blocks-per-mb #:sb-space-mbs-per-sb
    #:sb-space-superblocks #:sb-space-metablocks #:sb-space-blocks
-   #:sb-space-block-count #:sb-space-free-count #:sb-space-sb-rc
+   #:sb-space-block-count #:sb-space-free-count #:sb-space-sb-free-count #:sb-space-sb-rc
    #:sb-space-block-of #:sb-space-block-index-of #:sb-space-start-p
    #:sb-space-nursery-matrix #:sb-space-line-of
    #:do-blocks #:do-metablocks #:do-superblocks
@@ -28,9 +29,11 @@
    #:claimore-nursery #:make-claimore-nursery #:nursery-id #:nursery-owned-count
    #:nursery-mgc-count #:nursery-ovc-count #:nursery-peeled-objects
    #:claimore-register-nursery #:claimore-reserve #:claimore-collect-nursery
-   ;; Mature Concurrent Engine + Triaged Compaction (Map PTE / Copy Fallback + Move)
+   ;; Mature STW-Free Concurrent + Parallel Engine + Triaged Compaction (Map PTE / Copy Fallback + Move)
    #:claimore-policy #:make-claimore-policy
    #:claimore-make-collector-plan #:claimore-make-dlg-r-plan
+   #:claimore-start-concurrent-mature #:claimore-make-worker-edge-sink
+   #:claimore-mature-worker-step #:claimore-finish-concurrent-mature
    #:claimore-collect-mature
    #:claimore-compact-metablock #:claimore-move-compact-block
    #:claimore-verify-invariants

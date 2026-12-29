@@ -458,20 +458,14 @@ MODE is :FLAT, :PAGED-57BIT, or :HIGH-HALF-64BIT (#xffff800000000000)."
   (values))
 
 (defun test-unstopped-fastpath-zero-spinlock ()
-  "Adversarial proof: SCOPED-PROTECTION-DOMAIN unstopped fast path takes ZERO spinlocks!"
-  (let* ((domain (make-scoped-protection-domain))
-         (lock (slot-value domain 'clamsara.concurrency::stop-lock)))
-    ;; Deliberately hold stop-lock externally: if DOMAIN-ACCESS-PERMITTED-P or
-    ;; ENTITY-STOPPED-P tried to acquire stop-lock when stop-count==0, this would deadlock!
-    (check (= 0 (cas-u64-vector lock 0 0 1)))
-    (unwind-protect
-         (progn
-           (check (zerop (domain-active-stop-count domain)))
-           (check (domain-access-permitted-p domain nil))
-           (check (not (domain-access-permitted-p domain :some-gc)))
-           (check (not (entity-stopped-p domain 42)))
-           (check (domain-continue-service-admitted-p domain :pager)))
-      (cas-u64-vector lock 0 1 0))))
+  "Adversarial proof: SCOPED-PROTECTION-DOMAIN has ZERO spinlock slots (pure 3-state CAS)!"
+  (let ((domain (make-scoped-protection-domain)))
+    (check (not (slot-exists-p domain 'clamsara.concurrency::stop-lock)))
+    (check (zerop (domain-active-stop-count domain)))
+    (check (domain-access-permitted-p domain nil))
+    (check (not (domain-access-permitted-p domain :some-gc)))
+    (check (not (entity-stopped-p domain 42)))
+    (check (domain-continue-service-admitted-p domain :pager))))
 
 (defun test-satb-reservation-visitor-and-full-unwind ()
   "Verify SATB-RESERVE-SLOT prevents TOCTOU, held-slot prevents drop on unwind under refill,

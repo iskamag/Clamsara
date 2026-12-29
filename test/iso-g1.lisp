@@ -1,45 +1,162 @@
 (defpackage #:clamsara.iso-g1-tests
   (:use #:cl #:clamsara #:clamsara.memory-protocol #:clamsara.memory-sim
-        #:clamsara.concurrency #:clamsara.regions #:clamsara.publication
-        #:clamsara.g1 #:clamsara.iso #:clamsara.families
+        #:clamsara.strata-protocol #:clamsara.concurrency #:clamsara.regions
+        #:clamsara.publication #:clamsara.g1 #:clamsara.iso #:clamsara.families
         #:clamsara.raw-word-model #:clamsara.test-harness)
   (:export #:run))
 (in-package #:clamsara.iso-g1-tests)
 
 (defun alloc-node (plan model ctx nrefs payload &key shared)
-  (multiple-value-bind (addr ok)
-      (if shared
-          (collector-reserve-shared plan 32)
-          (collector-reserve plan 32 ctx))
-    (assert ok () "Reservation failed")
-    (let ((ref (format-raw-object model addr nrefs 1 32)))
-      (setf (raw-payload-word model ref 0) payload)
-      ref)))
+  (let ((bytes (* 16 (ceiling (+ 8 (* 8 nrefs) 8) 16))))
+    (multiple-value-bind (addr ok)
+        (if shared
+            (collector-reserve-shared plan bytes)
+            (collector-reserve plan bytes ctx))
+      (assert ok () "Reservation failed")
+      (let ((ref (format-raw-object model addr nrefs 1 bytes)))
+        (setf (raw-payload-word model ref 0) payload)
+        ref))))
 
-(defun test-g1-young-satb-mixed-humongous-and-full ()
+;;; ---------------------------------------------------------------------------
+;;; 1. Real Canonical G1: Deferred Refinement (ZERO Eager RSet in Post-Write!)
+;;; ---------------------------------------------------------------------------
+(defun test-g1-canonical-deferred-refinement ()
+  (let* ((domain (make-scoped-protection-domain))
+         (total (* 16384 12))
+         (mem (make-flat-memory-space total :base 0))
+         (model (make-raw-word-model domain mem 0 total))
+         (plan (build-collector-plan :g1 model domain :base 0 :total-bytes total
+                                     :region-size 16384 :card-size 256 :grain 16))
+         (rspace (plan-mature plan))
+         (bar (plan-barriers plan))
+         (r-src (region-acquire-free rspace :role :old))
+         (r-dst (region-acquire-free rspace :role :old))
+         (a-src (region-reserve rspace r-src 32))
+         (a-dst (region-reserve rspace r-dst 32))
+         (o-src (format-raw-object model a-src 1 1 32))
+         (o-dst (format-raw-object model a-dst 1 1 32)))
+    (setf (raw-payload-word model o-src 0) 11
+          (raw-payload-word model o-dst 0) 22)
+    ;; Cross-region mutator store: post-write barrier MUST dirty card & enqueue,
+    ;; and MUST NOT eagerly populate r-dst's RSet!
+    (setf (raw-ref-slot model o-src 0) o-dst)
+    (let ((rset-cards-before 0))
+      (region-map-rset-cards rspace r-dst
+        (lambda (cb ce) (declare (ignore cb ce)) (incf rset-cards-before)))
+      (check (= 0 rset-cards-before)))
+    ;; Concurrent refinement drains dirty-card queue and populates r-dst's RSet!
+    (let ((refined (g1-refine-step bar :budget 16)))
+      (check (>= refined 1)))
+    (let ((rset-cards-after 0))
+      (region-map-rset-cards rspace r-dst
+        (lambda (cb ce) (declare (ignore cb ce)) (incf rset-cards-after)))
+      (check (>= rset-cards-after 1)))))
+
+;;; ---------------------------------------------------------------------------
+;;; 2. Real Canonical G1: Garbage-First Cost-Ordered CSet & Incremental Mixed
+;;; ---------------------------------------------------------------------------
+(defun test-g1-garbage-first-cost-ordered-cset ()
+  (let* ((domain (make-scoped-protection-domain))
+         (rsize 16384)
+         (total (* rsize 16))
+         (mem (make-flat-memory-space total :base 0))
+         (model (make-raw-word-model domain mem 0 total))
+         (plan (build-collector-plan :g1 model domain :base 0 :total-bytes total
+                                     :region-size rsize :card-size 256 :grain 16))
+         (rspace (plan-mature plan))
+         ;; Build 4 old regions with sharply distinct live ratios:
+         ;; r-sparse (1 live / 200 dead -> ~99% reclaimable, lowest cost)
+         ;; r-med-a  (20 live / 180 dead -> ~90% reclaimable)
+         ;; r-med-b  (80 live / 120 dead -> ~60% reclaimable)
+         ;; r-dense  (300 live / 0 dead  -> ~0% reclaimable, highest cost)
+         (r-sparse (region-acquire-free rspace :role :old))
+         (r-med-a  (region-acquire-free rspace :role :old))
+         (r-med-b  (region-acquire-free rspace :role :old))
+         (r-dense  (region-acquire-free rspace :role :old))
+         (live-list nil))
+    (flet ((populate (reg n-live n-dead tag-base)
+             (dotimes (i n-live)
+               (let* ((a (region-reserve rspace reg 32))
+                      (o (format-raw-object model a 1 1 32)))
+                 (setf (raw-payload-word model o 0) (+ tag-base i))
+                 (push o live-list)))
+             (dotimes (i n-dead)
+               (let ((a (region-reserve rspace reg 32)))
+                 (when a (format-raw-object model a 1 1 32))))))
+      (populate r-sparse 1   200 1000)
+      (populate r-med-a  20  180 2000)
+      (populate r-med-b  80  120 3000)
+      (populate r-dense  300 0   4000))
+    (let* ((rvec (coerce (nreverse live-list) 'vector))
+           (roots (make-vector-roots domain rvec)))
+      ;; Concurrent mark + remark records exact region-live-bytes across all 4 old regions!
+      (with-protection (domain plan)
+        (g1-start-concurrent-mark plan roots))
+      (loop while (plusp (g1-concurrent-mark-step plan :budget 64)))
+      (with-protection (domain plan)
+        (g1-remark plan roots))
+      ;; Verify Garbage-First cost / reclaimable-bytes metrics!
+      (check (> (g1-region-reclaimable-bytes rspace r-sparse)
+                (g1-region-reclaimable-bytes rspace r-dense)))
+      (check (< (g1-region-estimated-cost rspace r-sparse)
+                (g1-region-estimated-cost rspace r-dense)))
+      ;; Select ONLY 1 old region -> MUST pick r-sparse (highest reclaimable / estimated-cost)!
+      (multiple-value-bind (sel-count est-cost)
+          (g1-select-cset plan :include-young nil :include-old t :max-old-regions 1)
+        (check (= sel-count 1))
+        (check (plusp est-cost))
+        (check (region-in-cset-p r-sparse))
+        (check (not (region-in-cset-p r-dense))))
+      ;; Tight pause budget splits old candidates across incremental mixed pauses!
+      (let ((tight-budget (+ (g1-region-estimated-cost rspace r-sparse)
+                             (g1-region-estimated-cost rspace r-med-a) 16)))
+        (multiple-value-bind (sel2 cost2)
+            (g1-select-cset plan :include-young nil :include-old t :pause-budget tight-budget)
+          (check (<= cost2 tight-budget))
+          (check (<= 1 sel2 3))
+          (check (region-in-cset-p r-sparse))
+          (check (not (region-in-cset-p r-dense)))))
+      ;; Incremental mixed pause #1 evacuates r-sparse cleanly; pause #2 evacuates next best!
+      (with-protection (domain plan)
+        (g1-collect-mixed plan roots :max-old-regions 1))
+      (check (not (eq (region-role r-sparse) :old)))
+      (check (eq (region-role r-dense) :old))
+      (with-protection (domain plan)
+        (g1-collect-mixed plan roots :max-old-regions 1))
+      (check (= 1000 (raw-payload-word model (aref rvec 0) 0)))
+      (check (= 2000 (raw-payload-word model (aref rvec 1) 0)))
+      (check (= 4000 (raw-payload-word model (aref rvec 101) 0))))))
+
+;;; ---------------------------------------------------------------------------
+;;; 3. Canonical :EDEN/:SURVIVOR/:OLD + SATB + Eager Humongous Reclaim in Young!
+;;; ---------------------------------------------------------------------------
+(defun test-g1-eden-satb-and-eager-humongous-reclaim ()
   (let* ((domain (make-scoped-protection-domain))
          (total (* 16384 16))
          (mem (make-flat-memory-space total :base 0))
          (model (make-raw-word-model domain mem 0 total))
          (plan (build-collector-plan :g1 model domain :base 0 :total-bytes total :region-size 16384))
          (rspace (plan-mature plan))
+         (pol (plan-policy plan))
          (rvec (make-array 4 :initial-element +raw-nil+))
          (roots (make-vector-roots domain rvec)))
-    ;; Allocate survivor graph + dead garbage in young eden
+    ;; Allocate survivor graph + dead garbage in canonical :EDEN!
     (let* ((a (alloc-node plan model nil 2 101))
            (b (alloc-node plan model nil 1 202))
            (c (alloc-node plan model nil 1 303)))
+      (check (eq :eden (region-role (region-of rspace (reference-address model a)))))
       (setf (raw-ref-slot model a 0) b
             (raw-ref-slot model b 0) c
             (aref rvec 0) a)
       (dotimes (i 120) (alloc-node plan model nil 1 (+ 1000 i)))
-      ;; Promote across tenuring threshold via young collections
+      ;; Promote across tenuring threshold (:eden -> :survivor -> :old)
       (dotimes (cycle 3)
         (with-protection (domain plan)
           (g1-collect-young plan roots)))
       (let* ((a2 (aref rvec 0))
              (b2 (raw-ref-slot model a2 0))
              (c2 (raw-ref-slot model b2 0)))
+        (check (eq :old (region-role (region-of rspace (reference-address model a2)))))
         (check (= 101 (raw-payload-word model a2 0)))
         (check (= 202 (raw-payload-word model b2 0)))
         (check (= 303 (raw-payload-word model c2 0)))
@@ -51,30 +168,37 @@
         (with-protection (domain plan)
           (g1-remark plan roots)
           (g1-cleanup plan))
-        ;; b2 was preserved by SATB during that mark cycle; re-rooting isn't needed for mixed check
         (with-protection (domain plan)
           (g1-collect-mixed plan roots))
         (check (= 101 (raw-payload-word model (aref rvec 0) 0)))))
-    ;; Multi-region humongous object (> 16384 B)
+    ;; Multi-region humongous object (> 16384 B): survives young while rooted,
+    ;; AND is EAGERLY RECLAIMED during a YOUNG pause once unreferenced with empty RSet!
     (multiple-value-bind (haddr hok) (g1-reserve plan 20000)
       (check hok)
       (let ((href (format-raw-object model haddr 1 2498 20000)))
         (setf (raw-payload-word model href 0) 9090
               (aref rvec 1) href)
         (check (eq :humongous-start (region-role (region-of rspace haddr))))
+        (check (eq :humongous-cont (region-role (region-of rspace (+ haddr 16384)))))
         (with-protection (domain plan)
           (g1-collect-young plan roots))
-        ;; Humongous stays stationary
+        ;; Stationary while rooted
         (check (= haddr (reference-address model (aref rvec 1))))
         (check (= 9090 (raw-payload-word model (aref rvec 1) 0)))
-        ;; Drop humongous root -> Full GC reclaims the 2-region humongous span!
-        (let ((free-before (region-space-free-count rspace)))
+        ;; Drop root (RSet is empty!) -> EAGER HUMONGOUS RECLAIM in YOUNG pause!
+        (let ((eager-before (g1-eager-humongous-reclaimed pol))
+              (free-before (region-space-free-count rspace)))
           (setf (aref rvec 1) +raw-nil+)
           (with-protection (domain plan)
-            (g1-collect-full plan roots))
-          (check (not (eq :humongous-start (region-role (region-of rspace haddr)))))
-          (check (> (region-space-free-count rspace) free-before)))))))
+            (g1-collect-young plan roots))
+          (check (> (g1-eager-humongous-reclaimed pol) eager-before))
+          (check (eq :free (region-role (region-of rspace haddr))))
+          (check (eq :free (region-role (region-of rspace (+ haddr 16384)))))
+          (check (>= (region-space-free-count rspace) (+ free-before 2))))))))
 
+;;; ---------------------------------------------------------------------------
+;;; 4. Iso+G1 Strong-DLG Multi-Actor & 5. Iso+DLG-r Lazy Guarded Publication
+;;; ---------------------------------------------------------------------------
 (defun test-iso-g1-strong-dlg-multi-actor ()
   (let* ((domain (make-scoped-protection-domain))
          (total (* 16384 20))
@@ -92,19 +216,16 @@
          (r1 (make-vector-roots domain (vector shared p1))))
     (setf (raw-ref-slot model p0 0) p0-child)
     (check (not (pub-object-public-p rspace (reference-address model p0))))
-    ;; Storing p0 into shared triggers Strong-DLG eager transitive publication (p0 AND p0-child)!
     (setf (raw-ref-slot model shared 0) p0)
     (check (pub-object-public-p rspace (reference-address model p0)))
     (check (pub-object-public-p rspace (reference-address model p0-child)))
     (check (= 0 (iso-verify-invariants plan)))
-    ;; Independent actor-local GC on actor-1 compacts dead actor-1 garbage without halting actor-0!
     (dotimes (i 80) (alloc-node plan model a1 1 (+ 500 i)))
     (iso-collect-actor plan a1 r1)
     (check (>= (iso-actor-local-collections a1) 1))
     (check (= 333 (raw-payload-word model (aref (root-values r1) 1) 0)))
     (check (= 222 (raw-payload-word model (raw-ref-slot model (raw-ref-slot model shared 0) 0) 0)))
     (check (= 0 (iso-verify-invariants plan)))
-    ;; Global collection across both actors
     (collector-collect-major plan r0)
     (check (= 0 (iso-verify-invariants plan)))))
 
@@ -125,15 +246,12 @@
          (r0 (make-vector-roots domain (vector shared)))
          (r1 (make-vector-roots domain (vector shared))))
     (declare (ignore a1 r1))
-    ;; Storing private object into shared guards it lazily (+dlg-r-guard-color+) & records in pub-roots!
     (setf (raw-ref-slot model shared 0) priv)
     (let ((raw-word (mem-u64 mem (+ (reference-address model shared) 8))))
       (check (= +dlg-r-guard-color+ (reference-color model raw-word)))
       (check (plusp (dlg-r-roots-count pub-roots))))
-    ;; Actor 0 runs local GC -> published root pins priv safely!
     (dotimes (i 60) (alloc-node plan model a0 1 (+ 900 i)))
     (iso-collect-actor plan a0 r0)
-    ;; Foreign reader dereferences shared[0] -> DLG-r read barrier traps, promotes, and heals slot!
     (let ((loaded (raw-ref-slot model shared 0)))
       (check (= 777 (raw-payload-word model loaded 0)))
       (check (= 0 (reference-color model loaded)))
@@ -143,7 +261,9 @@
 
 (defun run ()
   (let ((*checks* 0))
-    (test-g1-young-satb-mixed-humongous-and-full)
+    (test-g1-canonical-deferred-refinement)
+    (test-g1-garbage-first-cost-ordered-cset)
+    (test-g1-eden-satb-and-eager-humongous-reclaim)
     (test-iso-g1-strong-dlg-multi-actor)
     (test-iso-dlg-r-lazy-guarded-publication)
-    (report "Clamsara v21 G1, Iso+G1 (Strong-DLG), and Iso+DLG-r")))
+    (report "Clamsara v21+ Real Canonical G1, Iso+G1 (Strong-DLG), and Iso+DLG-r")))

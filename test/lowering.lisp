@@ -333,7 +333,7 @@
                      (mem-u64 mem (%slot-addr o1 0)) +raw-nil+
                      (mem-u64 mem (%slot-addr o1 1)) +raw-nil+
                      (mem-u64 mem (%slot-addr o2 0)) +raw-nil+
-                     (slot-value lb 'clamsara.lxr::dec-count) 0)
+                     (clamsara.lxr::%lxrb-dec-count lb) 0)
                (%reset-shared-stratum logged))
              (snap-lxr ()
                (list (mem-u64 mem (%slot-addr o1 0)) (mem-u64 mem (%slot-addr o1 1))

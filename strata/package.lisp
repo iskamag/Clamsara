@@ -48,4 +48,4 @@
    #:two-tier-rset-stratum #:shared-two-tier-rset-stratum #:make-two-tier-rset-stratum
    #:rset-coarse-p #:rset-sparse-count #:rset-sparse-card #:rset-count #:rset-empty-p
    #:rset-add-card #:rset-remove-card #:rset-contains-card-p
-   #:rset-map-cards #:rset-coarse-regions))
+   #:rset-map-cards #:rset-map-cards-concurrent #:rset-coarse-regions))

@@ -645,6 +645,11 @@ Successful initialization must preserve any newborn-state facts established here
 Returns (VALUES winner-destination won-p)."))
 (defgeneric forwarding-clear (storage)
   (:documentation "Reset forwarding table after epoch grace / retirement."))
+(defgeneric forwarding-clear-range (storage base limit)
+  (:documentation "Clear forwarding entries strictly within [BASE, LIMIT) without disturbing concurrent evacuators."))
+(defmethod forwarding-clear-range ((s forwarding-storage) base limit)
+  (declare (ignore base limit))
+  s)
 (defgeneric forwarding-destructive-p (storage)
   (:documentation "True iff installing forwarding destroys the source object header."))
 (defgeneric forwarding-charge (storage)
@@ -845,10 +850,11 @@ the heap and must leave the collector ready for a retry."))
 
 (defun evacuate-object (model value target collector &optional forwarding)
   "Copy, forward and rebuild one evacuation via FORWARDING-STORAGE; this is the
-first irreversible change on every copying route."
-  (begin-collection-mutation collector)
+first irreversible change on every copying route. COLLECTOR may be NIL for
+lock-free concurrent evacuators (e.g. Iso actor-local or STW-free Claimore)."
+  (when collector (begin-collection-mutation collector))
   (copy-object model value target)
-  (let ((fwd (or forwarding (collector-forwarding collector))))
+  (let ((fwd (or forwarding (and collector (collector-forwarding collector)))))
     (if fwd
         (multiple-value-bind (winner won) (forwarding-try-install fwd value target)
           (declare (ignore won))

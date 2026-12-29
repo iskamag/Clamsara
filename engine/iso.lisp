@@ -2,7 +2,7 @@
 
 ;;; ---------------------------------------------------------------------------
 ;;; Iso Actor-Isolated Heaps (Strong-DLG & DLG-r) Composed Over G1 + Publication
-;;; Zero monoliths, zero visitors, <= 9 slots per component!
+;;; 100% Lock-Free Concurrent Per-Actor Collection (Zero Spin-Locks, <= 11 Slots)
 ;;; ---------------------------------------------------------------------------
 
 ;;; Connect REGION-SPACE to CLAMSARA.PUBLICATION in 4 tiny methods!
@@ -21,23 +21,31 @@
   (when (in-allocator-p space address)
     (region-set-public space address)))
 
-;;; Per-Actor State (6 Slots)
+;;; Per-Actor State (8 Slots — Private CSet, Work Buffer, & Evac-Failed for True Parallelism!)
 (defclass iso-actor ()
   ((id                :initarg :id :reader iso-actor-id)
    (scope-token       :type list :initarg :scope-token :reader %actor-scope-token)
    (current-region    :type (or null heap-region) :initform nil :accessor %actor-region)
    (max-young-regions :type fixnum :initarg :max-young-regions :initform 1
                       :reader iso-actor-max-young-regions)
-   (lock              :type (simple-array (unsigned-byte 64) (1))
-                      :initform (make-array 1 :element-type '(unsigned-byte 64) :initial-element 0)
-                      :reader %actor-lock)
-   (local-collections :type fixnum :initform 0 :accessor iso-actor-local-collections)))
+   (local-collections :type fixnum :initform 0 :accessor iso-actor-local-collections)
+   (cset-bits         :type (or null host-bit-stratum) :initform nil :accessor %actor-cset-bits)
+   (evac-failed       :type (or null host-bit-stratum) :initform nil :accessor %actor-evac-failed)
+   (evac-work         :type (or null work-buffer) :initform nil :accessor %actor-evac-work)))
 
 (defun make-iso-actor (id &key (max-young-regions 1))
   (make-instance 'iso-actor :id id :scope-token (list :scope id)
                  :max-young-regions max-young-regions))
 
-;;; Iso Policy (inherits G1-POLICY 6 + 4 = 10 Effective Slots)
+(defun %ensure-actor-scratch (actor space)
+  (unless (%actor-cset-bits actor)
+    (let ((rcount (region-space-count space)))
+      (setf (%actor-cset-bits actor) (make-host-bit-stratum rcount)
+            (%actor-evac-failed actor) (make-host-bit-stratum rcount)
+            (%actor-evac-work actor) (make-work-buffer (max 256 (allocation-capacity space))))))
+  actor)
+
+;;; Iso Policy (inherits G1-POLICY 7 + 4 = 11 Effective Slots)
 (defclass iso-policy (g1-policy)
   ((actors          :type list :initform nil :accessor iso-policy-actors)
    (published-roots :type (or null dlg-r-published-roots) :initarg :published-roots :initform nil
@@ -57,6 +65,9 @@
                    :evac-work (make-work-buffer (max 256 (allocation-capacity rspace)))
                    :tenuring-threshold tenuring-threshold
                    :mixed-live-percent mixed-live-percent
+                   :state (clamsara.g1::%make-g1-policy-state)
+                   :cset-scratch (make-array (max 1 rcount) :element-type '(unsigned-byte 32)
+                                             :initial-element 0)
                    :published-roots published-roots
                    :read-barrier read-barrier)))
 
@@ -109,10 +120,12 @@
 
 (defun iso-register-actor (plan actor)
   (let ((pol (plan-policy plan)))
+    (%ensure-actor-scratch actor (plan-mature plan))
     (pushnew actor (iso-policy-actors pol))
     actor))
 
 (defun iso-reserve (plan actor bytes)
+  "Lock-free actor-private reservation in canonical :EDEN (zero spin-locks)."
   (declare (type fixnum bytes))
   (let ((space (plan-mature plan))
         (aid (if actor (iso-actor-id actor) nil)))
@@ -121,23 +134,22 @@
     (when (> bytes (region-space-humongous-threshold space))
       (let ((hr (region-acquire-humongous space bytes :owner-actor aid)))
         (return-from iso-reserve (if hr (values (region-base hr) t) (values nil nil)))))
-    (with-spin-lock ((%actor-lock actor))
-      (let ((cur (%actor-region actor)))
-        (when (and cur (eq (region-role cur) :young) (eql (region-owner-actor cur) aid))
-          (multiple-value-bind (addr ok) (region-reserve space cur bytes)
-            (when ok (return-from iso-reserve (values addr t)))))
-        ;; Enforce per-actor young region budget so refill triggers actor-local GC before global STW!
-        (let ((owned-young 0))
-          (declare (type fixnum owned-young))
-          (do-regions (r space)
-            (when (and (eq (region-role r) :young) (eql (region-owner-actor r) aid))
-              (incf owned-young)))
-          (when (>= owned-young (iso-actor-max-young-regions actor))
-            (return-from iso-reserve (values nil nil))))
-        (let ((fresh (region-acquire-free space :role :young :owner-actor aid)))
-          (unless fresh (return-from iso-reserve (values nil nil)))
-          (setf (%actor-region actor) fresh)
-          (region-reserve space fresh bytes))))))
+    (let ((cur (%actor-region actor)))
+      (when (and cur (eq (region-role cur) :eden) (eql (region-owner-actor cur) aid))
+        (multiple-value-bind (addr ok) (region-reserve space cur bytes)
+          (when ok (return-from iso-reserve (values addr t)))))
+      ;; Enforce per-actor young region budget so refill triggers actor-local GC before global STW!
+      (let ((owned-young 0))
+        (declare (type fixnum owned-young))
+        (do-regions (r space)
+          (when (and (eq (region-role r) :eden) (eql (region-owner-actor r) aid))
+            (incf owned-young)))
+        (when (>= owned-young (iso-actor-max-young-regions actor))
+          (return-from iso-reserve (values nil nil))))
+      (let ((fresh (region-acquire-free space :role :eden :owner-actor aid)))
+        (unless fresh (return-from iso-reserve (values nil nil)))
+        (setf (%actor-region actor) fresh)
+        (region-reserve space fresh bytes)))))
 
 (defun iso-reserve-shared (plan bytes)
   (g1-reserve-shared plan bytes nil))
@@ -151,7 +163,6 @@
         (dlg-r-seal-publication space model pub-roots value)
         (multiple-value-bind (addr ptr) (reference-address model value)
           (when (and ptr (pub-in-private-p space addr))
-            ;; Trigger Strong-DLG publication cleanly via preallocated u64 work stack (0.0 B consing!)
             (let* ((wvec (%iso-pub-work pol))
                    (cap (length wvec))
                    (top 0))
@@ -184,30 +195,40 @@
     (release-scoped-protection domain actor)))
 
 (defun iso-collect-actor (plan actor roots)
-  "Scoped actor-local collection halting ONLY ACTOR (no global STW, 0.0 B consing!)."
+  "100% lock-free concurrent actor-local collection: halts ONLY ACTOR and evacuates
+ONLY ACTOR's private regions using ACTOR's private CSet/work/evac-failed scratch
+(zero global STW, zero global gc-lock, zero sibling-actor collisions!)."
   (let* ((space (plan-mature plan))
          (domain (collector-domain plan))
          (pol (plan-policy plan))
          (aid (iso-actor-id actor))
          (pub-roots (iso-policy-published-roots pol)))
-    (flet ((run-local ()
-             (setf (%actor-region actor) nil)
-             (g1-clear-cset-flags space)
-             (do-regions (r space)
-               (when (and (eql (region-owner-actor r) aid)
-                          (member (region-role r) '(:young :survivor)))
-                 (if (stratum-next-set (region-public-bits r) 0)
-                     (setf (region-role r) :old (region-owner-actor r) nil)
-                     (setf (region-in-cset-p r) t))))
-             (g1-evacuate-cset plan roots
-               :allow-promote t
-               :published-roots pub-roots)
-             (incf (iso-actor-local-collections actor))
-             (clamsara::%stat-inc (plan-stats plan) clamsara::+cstat-minors+)))
-      (declare (dynamic-extent #'run-local))
-      (flet ((run-phased () (call-in-collection-phase plan #'run-local)))
-        (declare (dynamic-extent #'run-phased))
-        (%call-with-actor-stop domain plan actor #'run-phased)))))
+    (%ensure-actor-scratch actor space)
+    (let ((cset-bits (%actor-cset-bits actor))
+          (evac-work (%actor-evac-work actor))
+          (evac-failed (%actor-evac-failed actor)))
+      (flet ((run-local ()
+               (setf (%actor-region actor) nil)
+               (stratum-clear cset-bits)
+               (do-regions (r space)
+                 (when (and (eql (region-owner-actor r) aid)
+                            (region-young-role-p (region-role r)))
+                   (if (stratum-next-set (region-public-bits r) 0)
+                       (setf (region-role r) :old (region-owner-actor r) nil)
+                       (setf (stratum-ref cset-bits (region-index r)) 1))))
+               (g1-evacuate-cset plan roots
+                 :allow-promote t
+                 :published-roots pub-roots
+                 :cset-bits cset-bits
+                 :work evac-work
+                 :evac-failed evac-failed
+                 :cset-owner aid
+                 :use-collection-phase nil
+                 :eager-humongous-p nil)
+               (incf (iso-actor-local-collections actor))
+               (clamsara::%stat-inc (plan-stats plan) clamsara::+cstat-minors+)))
+        (declare (dynamic-extent #'run-local))
+        (%call-with-actor-stop domain plan actor #'run-local)))))
 
 ;;; Pure CLOS Policy Double-Dispatch for ISO-POLICY
 (defmethod policy-reserve ((pol iso-policy) plan bytes owner)

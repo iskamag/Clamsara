@@ -441,15 +441,19 @@
                                         clamsara.claimore::blocks
                                         clamsara.claimore::sb-rc
                                         clamsara.claimore::nursery-matrices)
-    (clamsara.claimore::claimore-free-pool clamsara.claimore::in-free-stack)
+    (clamsara.claimore::claimore-free-pool clamsara.claimore::bm-pool
+                                           clamsara.claimore::bm-in-use
+                                           clamsara.claimore::active-policy)
     (clamsara.claimore:claimore-superblock clamsara.claimore::mb-occupied
                                            clamsara.claimore::fine-metablocks
                                            clamsara.claimore::mb-points-to
-                                           clamsara.claimore::mb-points-to-foreign)
+                                           clamsara.claimore::mb-points-to-foreign
+                                           clamsara.claimore::free-blocks)
     (clamsara.claimore:claimore-metablock clamsara.claimore::blk-occupied
                                           clamsara.claimore::blk-points-to
                                           clamsara.claimore::blk-points-to-foreign
-                                          clamsara.claimore::blk-points-forward)
+                                          clamsara.claimore::blk-points-forward
+                                          clamsara.claimore::blk-dirty-gen)
     (clamsara.claimore:claimore-block clamsara.claimore::starts
                                       clamsara.claimore::lines
                                       clamsara.claimore::public-bits)
@@ -460,7 +464,12 @@
                                         clamsara.claimore::mgc-roots
                                         clamsara.claimore::ovc-cset)
     (clamsara.claimore:claimore-policy clamsara.claimore::published-roots
-                                       clamsara:read-barrier)))
+                                       clamsara:read-barrier
+                                       clamsara.claimore::coord
+                                       clamsara.claimore::live-mbs
+                                       clamsara.claimore::live-blks
+                                       clamsara.claimore::scanned-blks
+                                       clamsara.claimore::born-live-blks)))
 
 (defun find-sb-symbols (tree)
   (let ((found nil)

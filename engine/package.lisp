@@ -2,7 +2,6 @@
   (:use #:cl #:clamsara.strata-protocol #:clamsara.strata)
   (:import-from #:clamsara.memory-protocol
                 #:power-of-two-p #:cas-u64-vector #:memory-fence-primitive #:spin-loop-hint
-                #:spin-lock-u64 #:spin-unlock-u64 #:with-spin-lock
                 #:atomic-inc-u64 #:atomic-dec-u64 #:atomic-add-u64
                 #:define-atomic-counters #:validate-component #:require-capability)
   (:export
@@ -10,7 +9,7 @@
    #:protection-domain #:make-local-domain #:admit-protection-domain #:domain-owner
    #:acquire-protection #:release-protection #:abandon-protection
    #:domain-protection-held-p #:domain-access-permitted-p #:domain-idle-p
-   #:call-with-protection #:with-protection #:await-domain-grace #:with-spin-lock #:define-atomic-counters
+   #:call-with-protection #:with-protection #:await-domain-grace #:define-atomic-counters
    #:with-heap-reference #:do-set-bits #:reset-shared-stratum
    #:require-protection #:require-access
    #:power-of-two-p #:power-of-two-shift #:exact-shift-index #:exact-stride-index
@@ -54,7 +53,7 @@
    #:participant-repair-forwarded #:participant-retire-dead
    ;; Pluggable Forwarding Storage & Collection Scopes
    #:forwarding-storage #:forwarding-lookup #:forwarding-try-install
-   #:forwarding-clear #:forwarding-destructive-p #:forwarding-charge
+   #:forwarding-clear #:forwarding-clear-range #:forwarding-destructive-p #:forwarding-charge
    #:in-header-forwarding #:make-in-header-forwarding
    #:off-heap-forwarding-table #:make-off-heap-forwarding-table
    #:forwarding-table-indexer #:forwarding-table-stratum

@@ -156,31 +156,51 @@ There is one unified `read-barrier` protocol (`mutator-load-reference`,
 (`:claimore-dlg-r`) plug directly into `strong-dlg-barrier` and
 `dlg-r-guard-barrier` + `dlg-r-read-barrier` + `dlg-r-published-roots`.
 
-### 5.2 Real Claimore v21 (`clamsara/claimore`)
-- **Strictly Source-Local Write Barrier:** Reads 0 old slot values, writes 0
-  target metadata words, and maintains **zero** target-RC or pointed-by slots
-  (`mb-blk-points-to`, `mb-blk-points-to-foreign`, `mb-blk-points-forward`,
-  `sb-fine-metablocks`, `sb-mb-points-to`, `sb-mb-points-to-foreign`, plus
-  superblock-only `sb-rc`).
-- **Dynamic Cross-SB Worklist:** Computes exact cross-metablock/superblock
-  liveness per collection (reclaiming dead cycles spanning live superblocks
-  with 0 payload reads in dead or internal non-escaping blocks), self-heals
-  stale `blk-points-to-foreign` bits, and supports `:forward-cutoff` scoped
-  searches.
-- **Triaged Compaction:** Sparse metablocks compact via **Map PTE compaction**
-  (`va-remap-capability` + `tlb-shootdown-capability` -> 0 object bytes copied,
-  same physical frame, transparent CLOS Copy fallback on non-VA spaces);
-  fragmented single blocks use rare **Move compaction** with epoch grace.
-- **Thread-Local Nurseries:** Pooled 256×256 line-bitmatrix MGC peeling and
-  OVC evacuation, orthogonally composable with DLG-r (`:claimore-dlg-r`).
+### 5.2 Real STW-Free Concurrent + Parallel Claimore (`clamsara/claimore`)
+- **Zero Spin-Locks & Zero Global STW:** All allocators, free pools, strata,
+  work-packet pools, SATB buffers, RSets, and Claimore mature/nursery phases
+  are lock-free (CAS bump cursors, ABA-tagged 64-bit Treiber stacks, and
+  per-Superblock NUMA-sharded lock-free free-block pools).
+- **Strictly Source-Local Concurrent Write Barrier:** Reads 0 old slot values,
+  writes 0 target metadata words, maintains **zero** target-RC or pointed-by
+  slots, atomically increments `blk-dirty-gen` for linearizable self-healing,
+  and atomically enqueues into the lock-free `work-packet-pool` when a
+  concurrent mature cycle is active (preventing Dijkstra/Steele lost-object
+  races without STW). Blocks allocated mid-cycle are atomically born-live.
+- **Parallel Multi-Threaded Mature Workers:** `claimore-start-concurrent-mature`,
+  `claimore-mature-worker-step`, and `claimore-finish-concurrent-mature` let
+  parallel OS-thread workers claim blocks atomically, close `blk-points-to` in
+  DRAM with per-worker private edge sinks, self-heal stale foreign bits only
+  when `blk-dirty-gen` is unchanged across the scan, and reclaim dead cycles
+  across live superblocks after `epoch-domain` grace wait.
+- **Triaged Compaction & Parallel Nurseries:** Sparse metablocks compact via
+  **Map PTE compaction** (`va-remap-capability` + `tlb-shootdown-capability` ->
+  0 B copied, transparent Copy fallback on flat spaces); fragmented blocks use
+  rare **Move compaction** with epoch grace; multiple threads run pooled
+  256×256 line-bitmatrix nursery MGC/OVC simultaneously with mature workers.
 
-### 5.3 Pluggable Forwarding & Conditionals
+### 5.3 Real Canonical G1 (`clamsara/g1`) & Lock-Free Parallel Iso (`clamsara/iso`)
+- **Deferred Refinement:** G1's post-write barrier NEVER eagerly updates
+  destination RSets — it atomically marks the dirty card and pushes to a
+  lock-free dirty-card queue drained by concurrent refinement threads
+  (`g1-refine-step` / `g1-refine-dirty-cards`) into lock-free
+  `shared-two-tier-rset-stratum`s.
+- **Garbage-First Cost-Ordered CSet:** `g1-select-cset` ranks old candidates by
+  `reclaimable-bytes / estimated-cost` descending within `pause-budget` across
+  incremental mixed pauses (`g1-collect-mixed`), over canonical
+  `:eden`/`:survivor`/`:old`/`:humongous-start`/`:humongous-cont` roles with
+  eager humongous reclaim during young pauses.
+- **Lock-Free Parallel Iso:** Per-actor `evac-work` and strict actor-owned
+  evacuation let multiple actor threads run `iso-collect-actor` concurrently
+  with zero locks.
+
+### 5.4 Pluggable Forwarding & Conditionals
 - `in-header-forwarding` (`destructive-stratum`) and `off-heap-forwarding-table`
   (`nondestructive-stratum`, required for C4 concurrent relocation).
 - `conditional-registry` with `:weak-before-finalizer` (`L`) vs.
   `:weak-after-finalizer` (`S`), Hayes ephemerons, and forwarding repair.
 
-### 5.4 AMOP Family Metaclass (`clamsara/families`)
+### 5.5 AMOP Family Metaclass (`clamsara/families`)
 `family-class` validates axis compatibility at `finalize-inheritance` for every
 `deffamily` declaration (nursery, structure, reclaim, moving, barrier, scope,
 and concurrency axes). `build-collector-plan` checks host `memory-space`

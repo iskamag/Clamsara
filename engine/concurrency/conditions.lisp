@@ -42,6 +42,7 @@
    #:work-packet-pool-packet-capacity
    #:claim-empty-packet #:return-empty-packet #:publish-full-packet #:steal-full-packet
    #:pool-push-word-with-packet #:pool-pop-word-with-packet #:pool-flush-packet
+   #:pool-push-word-shared #:pool-flush-local-packet
    #:pool-overflow-p #:pool-mark-overflow #:pool-clear-overflow
    #:trace-claim-object
    #:termination-coordinator #:make-termination-coordinator #:termination-pool

@@ -56,8 +56,9 @@
              (type (simple-array (unsigned-byte 64) (2)) st)
              (type fixnum n total))
     (dotimes (i n total)
-      (let ((buf (the satb-buffer (svref bufs i))))
-        (incf total (flush-satb-buffer buf fn))))))
+      (let ((buf (svref bufs i)))
+        (when buf
+          (incf total (flush-satb-buffer (the satb-buffer buf) fn)))))))
 
 (defun mark-coord-drain-step (coord visit-word-fn &key (budget 64))
   "Pop up to BUDGET work words using a thread-local packet (ZERO special variables!)

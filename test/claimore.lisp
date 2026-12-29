@@ -296,9 +296,8 @@
       ;; Now run Cycle 1 under spy recording!
       (let (dead-mbs dead-blks)
         (with-spy-recording (spy)
-          (with-protection (domain plan)
-            (multiple-value-setq (dead-mbs dead-blks)
-              (claimore-collect-mature plan roots))))
+          (multiple-value-setq (dead-mbs dead-blks)
+            (claimore-collect-mature plan roots)))
         ;; ALL 3 dead cross-SB cycle MBs (S1.M1, S2.M1, S3.M1) reclaimed while S0..S3 ALL remain LIVE!
         (check (= dead-mbs 3))
         (check (>= dead-blks 1))
@@ -335,8 +334,7 @@
       ;; and 0 payload reads in b-int or b-stale!
       (let ((before-scanned (claimore-payload-blocks-scanned pol)))
         (with-spy-recording (spy)
-          (with-protection (domain plan)
-            (claimore-collect-mature plan roots)))
+          (claimore-collect-mature plan roots))
         (check (= 3 (- (claimore-payload-blocks-scanned pol) before-scanned)))
         (flet ((reads-in-block (blk)
                  (let ((lo (block-base blk)) (hi (block-limit blk)))
@@ -349,8 +347,7 @@
       (let* ((b-fwd-dead (clamsara.claimore::acquire-claimore-block space :role :mature :preferred-mb (svref mbs 7)))
              (o-fwd-dead (alloc-in-block space model b-fwd-dead 1 7777)))
         (declare (ignore o-fwd-dead))
-        (with-protection (domain plan)
-          (claimore-collect-mature plan roots :forward-cutoff (mb-block-start (svref mbs 4))))
+        (claimore-collect-mature plan roots :forward-cutoff (mb-block-start (svref mbs 4)))
         (check (eq (block-role b-fwd-dead) :free))
         (check (= 4001 (raw-payload-word model o-l3 0)))
         (check (= 0 (claimore-verify-invariants plan)))))))
@@ -385,18 +382,16 @@
           (raw-ref-slot model o-tgt 0) o-tgt) ; self-cycle inside remapped block!
     ;; Mature trace computes exact learned-cross-edges
     (let (leg)
-      (with-protection (domain plan)
-        (multiple-value-bind (dm db edges) (claimore-collect-mature plan roots)
-          (declare (ignore dm db))
-          (setf leg edges)))
+      (multiple-value-bind (dm db edges) (claimore-collect-mature plan roots)
+        (declare (ignore dm db))
+        (setf leg edges))
       (let ((orig-frame (page-frame-id vm (block-base b-src)))
             (copies-before (raw-model-copies model))
             (tlb-before (tlb-epoch vm)))
-        (with-protection (domain plan)
-          (multiple-value-bind (reloc mode)
-              (claimore-compact-metablock plan (svref mbs 2) (svref mbs 3) roots leg)
-            (check (= reloc 1))
-            (check (eq mode :remapped))))
+        (multiple-value-bind (reloc mode)
+            (claimore-compact-metablock plan (svref mbs 2) (svref mbs 3) roots leg)
+          (check (= reloc 1))
+          (check (eq mode :remapped)))
         ;; ZERO object bytes copied, physical frame preserved, TLB shot down!
         (check (= copies-before (raw-model-copies model)))
         (check (> (tlb-epoch vm) tlb-before))
@@ -436,16 +431,14 @@
           (raw-ref-slot model o-ref 1) o-b
           (raw-ref-slot model o-a 0) o-b)
     (let (leg)
-      (with-protection (domain plan)
-        (multiple-value-bind (dm db edges) (claimore-collect-mature plan roots)
-          (declare (ignore dm db))
-          (setf leg edges)))
+      (multiple-value-bind (dm db edges) (claimore-collect-mature plan roots)
+        (declare (ignore dm db))
+        (setf leg edges))
       ;; Copy fallback via CLOS dispatch on flat-memory-space
-      (with-protection (domain plan)
-        (multiple-value-bind (reloc mode)
-            (claimore-compact-metablock plan (svref mbs 2) (svref mbs 3) roots leg)
-          (check (= reloc 1))
-          (check (eq mode :copied))))
+      (multiple-value-bind (reloc mode)
+          (claimore-compact-metablock plan (svref mbs 2) (svref mbs 3) roots leg)
+        (check (= reloc 1))
+        (check (eq mode :copied)))
       (check (>= (claimore-copy-compacted-blocks pol) 1))
       (let* ((moved-a (raw-ref-slot model (aref rvec 0) 0))
              (moved-b (raw-ref-slot model (aref rvec 0) 1))
@@ -453,14 +446,12 @@
         (check (= 602 (raw-payload-word model moved-a 0)))
         (check (= 603 (raw-payload-word model moved-b 0)))
         (check (= moved-b (raw-ref-slot model moved-a 0)))
-        ;; Refresh learned edges, then run Rare Move Compaction on victim-blk!
-        (with-protection (domain plan)
-          (multiple-value-bind (dm db edges) (claimore-collect-mature plan roots)
-            (declare (ignore dm db))
-            (setf leg edges)))
-        (with-protection (domain plan)
-          (let ((n-moved (claimore-move-compact-block plan victim-blk roots leg)))
-            (check (>= n-moved 2))))
+        ;; Refresh learned edges, then run STW-free Rare Move Compaction on victim-blk!
+        (multiple-value-bind (dm db edges) (claimore-collect-mature plan roots)
+          (declare (ignore dm db))
+          (setf leg edges))
+        (let ((n-moved (claimore-move-compact-block plan victim-blk roots leg)))
+          (check (>= n-moved 2)))
         (check (eq (block-role victim-blk) :free))
         (check (>= (claimore-move-compacted-blocks pol) 1))
         (let ((final-a (raw-ref-slot model (aref rvec 0) 0))
@@ -510,15 +501,84 @@
     (let ((loaded (raw-ref-slot model shared-cell 0)))
       (check (= 99 (raw-payload-word model loaded 0)))
       (check (pub-object-public-p space (reference-address model loaded))))
-    ;; Actor 0 runs OVC compaction + mature collection cleanly!
+    ;; Actor 0 runs OVC compaction + STW-free mature collection cleanly (NO with-protection)!
     (claimore-collect-nursery plan n0 r0 :mode :ovc)
-    (with-protection (domain plan)
-      (claimore-collect-mature plan r0)
-      (claimore-collect-mature plan r1))
+    (claimore-collect-mature plan r0)
+    (claimore-collect-mature plan r1)
     (check (>= (nursery-ovc-count n0) 1))
     (check (= 42 (raw-payload-word model (aref (root-values r0) 1) 0)))
     (check (= 99 (raw-payload-word model (raw-ref-slot model (aref (root-values r0) 0) 0) 0)))
     (check (= 0 (claimore-verify-invariants plan)))))
+
+;;; ---------------------------------------------------------------------------
+;;; 6. STW-Free Concurrent Mature + Per-SB Lock-Free Pools + Born-Live +
+;;;    Linearizable Self-Healing + Dijkstra/Steele Incremental Update Proof
+;;; ---------------------------------------------------------------------------
+(defun test-stw-free-concurrent-claimore-and-sharded-pools ()
+  (let* ((domain (make-scoped-protection-domain))
+         (bsize 4096) (bpm 4) (mps 2) (nsb 4)
+         (total (* bsize bpm mps nsb))
+         (mem (make-flat-memory-space total :base 0))
+         (model (make-raw-word-model domain mem 0 total))
+         (plan (build-collector-plan :claimore model domain
+                                     :base 0 :total-bytes total
+                                     :block-size bsize :blocks-per-mb bpm :mbs-per-sb mps))
+         (space (plan-mature plan))
+         (mbs (sb-space-metablocks space)))
+    ;; Per-SB sharded lock-free free pools start full (8 blocks per SB)
+    (dotimes (si 4)
+      (check (= 8 (sb-space-sb-free-count space si))))
+    ;; Allocate live objects across S0, S2, S3 + dead cross-SB cycle in S1.M1 <-> S2.M1 <-> S3.M1
+    (let* ((b-a (clamsara.claimore::acquire-claimore-block space :role :mature :preferred-mb (svref mbs 0)))
+           (b-b (clamsara.claimore::acquire-claimore-block space :role :mature :preferred-mb (svref mbs 6)))
+           (b-v (clamsara.claimore::acquire-claimore-block space :role :mature :preferred-mb (svref mbs 4)))
+           (b-c1 (clamsara.claimore::acquire-claimore-block space :role :mature :preferred-mb (svref mbs 3)))
+           (b-c2 (clamsara.claimore::acquire-claimore-block space :role :mature :preferred-mb (svref mbs 5)))
+           (b-c3 (clamsara.claimore::acquire-claimore-block space :role :mature :preferred-mb (svref mbs 7)))
+           (o-a (alloc-in-block space model b-a 2 111))
+           (o-b (alloc-in-block space model b-b 1 222))
+           (o-v (alloc-in-block space model b-v 1 333))
+           (o-c1 (alloc-in-block space model b-c1 1 901))
+           (o-c2 (alloc-in-block space model b-c2 1 902))
+           (o-c3 (alloc-in-block space model b-c3 1 903))
+           (roots (make-vector-roots domain (vector o-a o-b))))
+      (setf (raw-ref-slot model o-b 0) o-v
+            (raw-ref-slot model o-c1 0) o-c2
+            (raw-ref-slot model o-c2 0) o-c3
+            (raw-ref-slot model o-c3 0) o-c1)
+      ;; Start STW-FREE concurrent mature cycle (ZERO with-protection!)
+      (check (claimore-start-concurrent-mature plan roots))
+      ;; Advance worker step partially so b-a is scanned
+      (let ((sink (claimore-make-worker-edge-sink)))
+        (claimore-mature-worker-step plan :budget 2 :edge-sink sink)
+        ;; Concurrent mutator performs Dijkstra/Steele pointer-hiding swap:
+        ;; move o-v into already-scanned o-a (S0) and erase from o-b (S3)!
+        (setf (raw-ref-slot model o-a 0) o-v
+              (raw-ref-slot model o-b 0) +raw-nil+)
+        ;; Concurrent born-live block allocated mid-cycle (not yet rooted until stored in o-a[1])!
+        (let* ((b-born (clamsara.claimore::acquire-claimore-block space :role :mature :preferred-mb (svref mbs 2)))
+               (o-born (alloc-in-block space model b-born 1 444)))
+          (setf (raw-ref-slot model o-a 1) o-born)
+          ;; Drain remaining work and finish STW-free!
+          (loop while (plusp (claimore-mature-worker-step plan :budget 8 :edge-sink sink)))
+          (multiple-value-bind (dead-mbs dead-blks merged-leg)
+              (claimore-finish-concurrent-mature plan roots :worker-edges (list sink))
+            (declare (ignore dead-blks merged-leg))
+            ;; Dead 3-SB cycle reclaimed back into per-SB lock-free free pools!
+            (check (= dead-mbs 3))
+            (check (eq (block-role b-c1) :free))
+            (check (eq (block-role b-c2) :free))
+            (check (eq (block-role b-c3) :free))
+            ;; Both Dijkstra/Steele hidden victim AND born-live mid-cycle object SURVIVED!
+            (check (not (eq (block-role b-v) :free)))
+            (check (not (eq (block-role b-born) :free)))
+            (check (= 333 (raw-payload-word model (raw-ref-slot model o-a 0) 0)))
+            (check (= 444 (raw-payload-word model (raw-ref-slot model o-a 1) 0)))
+            ;; Per-SB free counts reflect reclaimed blocks cleanly!
+            (check (= 7 (sb-space-sb-free-count space 1)))
+            (check (= 7 (sb-space-sb-free-count space 2)))
+            (check (= 7 (sb-space-sb-free-count space 3)))
+            (check (= 0 (claimore-verify-invariants plan)))))))))
 
 (defun run ()
   (let ((*checks* 0))
@@ -527,4 +587,5 @@
     (test-cross-sb-cycles-zero-dead-reads-and-self-heal)
     (test-map-pte-copy-fallback-and-move-compaction)
     (test-nursery-mgc-ovc-and-claimore-dlg-r)
-    (report "Clamsara v21 Real Claimore & AMOP Families (Gates 3, 5, 6)")))
+    (test-stw-free-concurrent-claimore-and-sharded-pools)
+    (report "Clamsara v21+ STW-Free Real Claimore & AMOP Families (Gates 3, 5, 6)")))

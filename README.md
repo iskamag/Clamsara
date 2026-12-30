@@ -91,28 +91,27 @@ All modular substrate and collector suites run cleanly on both **SBCL** and
 
 Live multi-threaded stress and real-Lisp client suites:
 - `:clamsara/mt-stress` — live OS-thread stress across hardware atomics,
-  lock-free forwarding, work-packet rings, G1, Iso+G1, Iso+DLG-r, Claimore,
-  Claimore+DLG-r, C4, and LXR.
+  lock-free forwarding, work-packet rings, G1, Iso+G1, Iso+DLG-r, Claimore
+  (DLG-r & Strong-DLG), C4, and LXR.
 - `:clamsara/maclina` and `:clamsara/maclina/gabriel` — runs **14 unchanged
   Gabriel benchmarks**, hostile cyclic-churn workloads, 2,000-entry hash-table
-  rehashes, and multi-actor Strong-DLG / DLG-r / Claimore+DLG-r clusters across
+  rehashes, and multi-actor Strong-DLG / DLG-r / Claimore clusters across
   all **8 runtime collectors** (`:genimmix`, `:g1`, `:iso-g1`, `:iso-dlg-r`,
-  `:claimore`, `:claimore-dlg-r`, `:c4`, `:lxr`); see [`docs/maclina.md`](docs/maclina.md)
+  `:claimore`, `:claimore-strong-dlg`, `:c4`, `:lxr`); see [`docs/maclina.md`](docs/maclina.md)
   and [`docs/hosted-allocation.md`](docs/hosted-allocation.md).
 
 ## Snowgrave Closed-Unit & Trinity Verification
 
 With [Snowgrave](../Snowgrave), [Threst](../Threst), and [Wonderworld](../Wonderworld) registered:
-- `tools/engine-close.lisp` closes the core engine cohort and writes a
-  standalone replay artifact (`/tmp/clamsara-current-replay.lisp`).
-- `tools/closed-collectors-bench.lisp` closes minimal Mezzano-style cohorts for
-  v21 collector families (G1, Iso+G1, Iso+DLG-r, Claimore MGC+OVC, Claimore+DLG-r,
-  C4, LXR), binds entries via `snowgrave:bind-entry`, poisons all intermediate
-  generic/slot selectors via `snowgrave:call-with-poisoned-selectors`, and
-  verifies 0 selectors reached and 0 host bytes consed.
+- `tools/closed-collectors-bench.lisp` builds all **10 collector families**
+  (Cheney, Mark-Sweep, GenImmix, G1, Iso+G1, Iso+DLG-r, Claimore DLG-r,
+  Claimore Strong-DLG, C4, LXR) on the host via MOP `build-collector-plan`,
+  lowers them via `snowgrave:lower-value`, binds directly to `defgeneric`
+  entries with **zero manual `:roles`**, poisons all closed selectors via
+  `snowgrave:call-with-poisoned-selectors`, and verifies 0 selectors reached
+  and 0 host bytes consed.
 - `tools/trinity-close.lisp` closes the full **Trinity** cohort (Wonderworld +
-  Threst + Clamsara Claimore+DLG-r) into one zero-consing closed supervisor unit
+  Threst + Clamsara Claimore) into one zero-consing closed supervisor unit
   verified against a bare replay without CLOS.
-- `tools/storage-audit.lisp`, `tools/engine-storage.lisp`,
-  `tools/genimmix-bench.lisp`, and `tools/genimmix-closed-performance.lisp`
-  measure physical metadata overhead and closed vs. native throughput.
+- `tools/storage-audit.lisp`, `tools/engine-storage.lisp`, and
+  `tools/genimmix-bench.lisp` measure physical metadata overhead and throughput.

@@ -130,6 +130,9 @@
     (defmethod bench-seed-extra ((policy c4-policy) state head)
       (declare (ignore policy state head))
       (values))
+    (defmethod bench-seed-extra ((policy precise-collector) state head)
+      (declare (ignore policy state head))
+      (values))
     (defmethod bench-seed-extra ((policy lxr-policy) state head)
       (declare (ignore policy head))
       ;; Unreachable 2-node cycle for LXR SATB backup trace!
@@ -245,7 +248,11 @@
               "engine/c4-package" "engine/lxr-package")))
 
 (defparameter *bench-specs*
-  '((:name "G1 Young Evac"              :family :g1                  :run bench-run-minor :rounds 60)
+  '((:name "Cheney Semispace Copy"      :family :cheney              :run bench-run-major :rounds 60)
+    (:name "Mark-Sweep Segregated"      :family :mark-sweep          :run bench-run-major :rounds 60)
+    (:name "GenImmix Young Copy"        :family :genimmix            :run bench-run-minor :rounds 60)
+    (:name "GenImmix Major Mark-Sweep"  :family :genimmix            :run bench-run-major :rounds 60)
+    (:name "G1 Young Evac"              :family :g1                  :run bench-run-minor :rounds 60)
     (:name "G1 SATB Mark+Cleanup"       :family :g1                  :run bench-run-major :rounds 60)
     (:name "Iso+G1 Local Actor GC"      :family :iso-g1              :run bench-run-minor :rounds 60)
     (:name "Iso+DLG-r Guarded+Local"    :family :iso-dlg-r           :run bench-run-minor :rounds 60)

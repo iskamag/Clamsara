@@ -32,8 +32,7 @@
   (:export #:trinity-state
            #:make-trinity-state
            #:refill-trinity-state
-           #:trinity-hot-mgc-cut
-           #:trinity-hot-ovc-cut
+           #:execute-trinity-cut
            #:ww-hot-rle-and-cow
            #:threst-hot-lookup-and-view
            #:verify-wonderworld-pipeline
@@ -71,9 +70,9 @@
                                         :initarg :rle-out :reader clamsara.trinity-entry::state-rle-out)
        (clamsara.trinity-entry::cut-count :type fixnum :initform 0 :accessor clamsara.trinity-entry::state-cut-count)))
 
-    (defgeneric clamsara.trinity-entry::execute-trinity-cut (state mode))
+    (defgeneric clamsara.trinity-entry:execute-trinity-cut (state mode))
 
-    (defmethod clamsara.trinity-entry::execute-trinity-cut
+    (defmethod clamsara.trinity-entry:execute-trinity-cut
         ((state clamsara.trinity-entry:trinity-state) mode)
       (let* ((plan (clamsara.trinity-entry::state-plan state))
              (nursery (clamsara.trinity-entry::state-nursery state))
@@ -180,12 +179,6 @@
               (clamsara:mutator-store-reference model (+ a 8) dhead)
               (setf dhead o))))
         (clamsara:collector-live-count plan)))
-
-    (defun clamsara.trinity-entry:trinity-hot-mgc-cut (state)
-      (clamsara.trinity-entry::execute-trinity-cut state :mgc))
-
-    (defun clamsara.trinity-entry:trinity-hot-ovc-cut (state)
-      (clamsara.trinity-entry::execute-trinity-cut state :ovc))
 
     (defun clamsara.trinity-entry:ww-hot-rle-and-cow (state)
       (let* ((coord (clamsara.trinity-entry::state-coordinator state))
@@ -484,8 +477,7 @@
                             cl-user::*trinity-entry-forms*))
          (entries '(clamsara.trinity-entry:make-trinity-state
                     clamsara.trinity-entry:refill-trinity-state
-                    clamsara.trinity-entry:trinity-hot-mgc-cut
-                    clamsara.trinity-entry:trinity-hot-ovc-cut
+                    clamsara.trinity-entry:execute-trinity-cut
                     clamsara.trinity-entry:ww-hot-rle-and-cow
                     clamsara.trinity-entry:threst-hot-lookup-and-view
                     clamsara.trinity-entry:verify-wonderworld-pipeline
@@ -494,8 +486,7 @@
                     clamsara.trinity-entry:verify-unified-trinity))
          (domains '((clamsara.trinity-entry:make-trinity-state ())
                     (clamsara.trinity-entry:refill-trinity-state (clamsara.trinity-entry:trinity-state fixnum fixnum))
-                    (clamsara.trinity-entry:trinity-hot-mgc-cut (clamsara.trinity-entry:trinity-state))
-                    (clamsara.trinity-entry:trinity-hot-ovc-cut (clamsara.trinity-entry:trinity-state))
+                    (clamsara.trinity-entry:execute-trinity-cut (clamsara.trinity-entry:trinity-state keyword))
                     (clamsara.trinity-entry:ww-hot-rle-and-cow (clamsara.trinity-entry:trinity-state))
                     (clamsara.trinity-entry:threst-hot-lookup-and-view (clamsara.trinity-entry:trinity-state))
                     (clamsara.trinity-entry:verify-wonderworld-pipeline ())
@@ -549,11 +540,11 @@
            (refill (snowgrave:unit-function unit 'clamsara.trinity-entry:refill-trinity-state)))
       (funcall refill state 32 48)
       (let ((b-mgc (handler-bind ((style-warning #'muffle-warning))
-                     (snowgrave:bind-entry unit 'clamsara.trinity-entry:trinity-hot-mgc-cut
-                                           (list state))))
+                     (snowgrave:bind-entry unit 'clamsara.trinity-entry:execute-trinity-cut
+                                           (list state :mgc))))
             (b-ovc (handler-bind ((style-warning #'muffle-warning))
-                     (snowgrave:bind-entry unit 'clamsara.trinity-entry:trinity-hot-ovc-cut
-                                           (list state))))
+                     (snowgrave:bind-entry unit 'clamsara.trinity-entry:execute-trinity-cut
+                                           (list state :ovc))))
             (b-ww  (handler-bind ((style-warning #'muffle-warning))
                      (snowgrave:bind-entry unit 'clamsara.trinity-entry:ww-hot-rle-and-cow
                                            (list state))))

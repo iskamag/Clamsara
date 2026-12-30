@@ -156,6 +156,11 @@ This is not a spin/wait implementation for asynchronous native execution."))
         (multiple-value-bind (addr ok) (try-reserve)
           (when ok (return (values addr t))))))))
 
+(defgeneric %idle-hosted-domain-p (domain))
+(defmethod %idle-hosted-domain-p (domain) (declare (ignore domain)) nil)
+(defmethod %idle-hosted-domain-p ((domain hosted-domain))
+  (and (eq (hosted-state domain) :idle) (null (domain-owner domain))))
+
 (defun collect-hosted (collector &key major)
   "Run one complete family operation beneath an actual Threst model stop.
 The exclusive event-driving caller must not interleave scheduler/heap entries,
@@ -165,8 +170,7 @@ an already released generation remains released. No rollback, raw scheduler
 fence or administrative recovery is supplied by this profile."
   (let ((domain (collector-domain collector)) (complete nil))
     ;; A rejected reentrant call has no effects on its enclosing operation.
-    (unless (and (typep domain 'hosted-domain)
-                 (eq (hosted-state domain) :idle) (null (domain-owner domain)))
+    (unless (%idle-hosted-domain-p domain)
       (error "Hosted collection is reentrant, failed or belongs to another profile"))
     (unwind-protect
          (progn

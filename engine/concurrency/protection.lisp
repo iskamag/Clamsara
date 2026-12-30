@@ -88,22 +88,6 @@
   (when (zerop (domain-active-stop-count domain)) (return-from find-stop-slot nil))
   (%find-stop-slot-lock-free domain owner))
 
-(defmethod clamsara::call-with-delegated-protection ((domain scoped-protection-domain) holder delegate thunk)
-  (if (and holder delegate)
-      (let ((slot (find-stop-slot domain holder))
-            (had-all (eq (domain-owner domain) holder)))
-        (if (or slot had-all)
-            (let ((owners (%domain-stop-owners domain)))
-              (when slot (setf (svref owners slot) delegate))
-              (when had-all (setf (domain-owner domain) delegate))
-              (memory-fence-primitive :release)
-              (unwind-protect (funcall thunk)
-                (when had-all (setf (domain-owner domain) holder))
-                (when slot (setf (svref owners slot) holder))
-                (memory-fence-primitive :release)))
-            (funcall thunk)))
-      (funcall thunk)))
-
 (defun scopes-conflict-p (a b)
   (cond
     ((or (eq a :all) (eq b :all)) t)

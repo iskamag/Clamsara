@@ -3,7 +3,7 @@
         #:clamsara.strata-protocol #:clamsara.strata #:clamsara.concurrency)
   (:export
    #:lxr-coalescing-barrier #:make-lxr-coalescing-barrier
-   #:lxr-policy #:make-lxr-policy #:lxr-rc-stratum
+   #:lxr-collector #:lxr-collector-initargs #:lxr-rc-stratum
    #:lxr-make-collector-plan
    #:lxr-reserve #:lxr-collect-rc #:lxr-collect-backup-trace
    #:lxr-rc-reclaimed #:lxr-backup-reclaimed))

@@ -14,6 +14,43 @@
    (actions :initarg :actions)
    (inputs :initform nil)))
 
+(defgeneric %allocation-domain-p (domain))
+(defmethod %allocation-domain-p (domain) (declare (ignore domain)) nil)
+(defmethod %allocation-domain-p ((domain allocation-domain)) t)
+
+(defgeneric %hosted-model-supported-p (model))
+(defmethod %hosted-model-supported-p (model) (declare (ignore model)) nil)
+(defmethod %hosted-model-supported-p ((model clamsara.word-memory:pair-memory)) t)
+(defmethod %hosted-model-supported-p ((model clamsara.word-memory:headered-memory)) t)
+
+(defgeneric %hosted-pair-inputs-valid-p (model inputs))
+(defmethod %hosted-pair-inputs-valid-p (model inputs) (declare (ignore model inputs)) nil)
+(defmethod %hosted-pair-inputs-valid-p ((model clamsara.word-memory:pair-memory) inputs)
+  (= (length inputs) 2))
+
+(defgeneric %hosted-node-inputs-valid-p (model inputs payload bank))
+(defmethod %hosted-node-inputs-valid-p (model inputs payload bank)
+  (declare (ignore model inputs payload bank)) nil)
+(defmethod %hosted-node-inputs-valid-p ((model clamsara.word-memory:headered-memory) inputs payload bank)
+  (and (typep payload 'simple-vector)
+       (or (zerop (length payload))
+           (and (not (eq payload inputs)) (not (eq payload bank))))))
+
+(defgeneric %hosted-allocation-bytes (model inputs payload))
+(defmethod %hosted-allocation-bytes ((model clamsara.word-memory:pair-memory) inputs payload)
+  (declare (ignore model inputs payload)) 16)
+(defmethod %hosted-allocation-bytes ((model clamsara.word-memory:headered-memory) inputs payload)
+  (declare (ignore model))
+  (node-allocation-bytes inputs payload))
+
+(defgeneric %hosted-allocate-object (model allocator inputs payload))
+(defmethod %hosted-allocate-object ((model clamsara.word-memory:pair-memory) allocator inputs payload)
+  (declare (ignore model payload))
+  (clamsara.word-memory:allocate-pair allocator (aref inputs 0) (aref inputs 1)))
+(defmethod %hosted-allocate-object ((model clamsara.word-memory:headered-memory) allocator inputs payload)
+  (declare (ignore model))
+  (clamsara.word-memory:allocate-node allocator inputs payload))
+
 (defun make-hosted-allocation-context (family caller-roots)
   "Bind a persistent caller root bank to one serialized allocation domain.
 CALLER-ROOTS must be a SIMPLE-VECTOR. Use ROOT-VALUES of ALLOCATION-ROOTS as
@@ -23,15 +60,14 @@ borrowed for the whole call and repaired in place. This is a cold factory."
          (allocator (mutator-allocator family))
          (model (allocator-model allocator))
          (actions (allocation-refill-actions family)))
-    (unless (and (typep domain 'allocation-domain)
+    (unless (and (%allocation-domain-p domain)
                  (eq (hosted-state domain) :idle) (null (domain-owner domain))
                  (null (slot-value domain 'allocation-context))
                  (member (collector-phase family) '(:idle :complete))
                  (typep caller-roots 'simple-vector)
                  (eq domain (allocator-domain allocator))
                  (eq model (collector-model family))
-                 (or (typep model 'clamsara.word-memory:pair-memory)
-                     (typep model 'clamsara.word-memory:headered-memory))
+                 (%hosted-model-supported-p model)
                  (or (equal actions '(:normal)) (equal actions '(:normal :major))))
       (error "Invalid hosted allocation binding"))
     (validate-binding family)
@@ -62,13 +98,12 @@ borrowed for the whole call and repaired in place. This is a cold factory."
   (borrowed-coverage (collector-domain (slot-value context 'family)))
   (setf (aref (slot-value context 'inputs) location) value))
 
-(defun attempt-hosted-allocation (context inputs payload pairp)
+(defun attempt-hosted-allocation (context inputs payload)
   ;; Query under :FORMATTING, with OWNER=NIL, and call the original formatter.
   ;; Both successful and failed attempts use the family's CURRENT route.
-  (let ((allocator (mutator-allocator (slot-value context 'family))))
-    (if pairp
-        (clamsara.word-memory:allocate-pair allocator (aref inputs 0) (aref inputs 1))
-        (clamsara.word-memory:allocate-node allocator inputs payload))))
+  (let* ((family (slot-value context 'family))
+         (allocator (mutator-allocator family)))
+    (%hosted-allocate-object (collector-model family) allocator inputs payload)))
 
 (defun node-allocation-bytes (references payload)
   ;; Establish fixnum arithmetic before computing the physical extent.
@@ -76,7 +111,7 @@ borrowed for the whole call and repaired in place. This is a cold factory."
     (when (<= references-count (- (floor most-positive-fixnum 8) 2 payload-count))
       (* 8 (+ 2 references-count payload-count)))))
 
-(defun run-hosted-allocation (context output-index inputs payload pairp)
+(defun run-hosted-allocation (context output-index inputs payload inputs-valid-p)
   (let* ((family (slot-value context 'family))
          (domain (collector-domain family))
          (roots (allocation-roots context))
@@ -89,20 +124,13 @@ borrowed for the whole call and repaired in place. This is a cold factory."
                  (member (collector-phase family) '(:idle :complete))
                  (typep output-index 'fixnum) (<= 0 output-index) (< output-index (length bank))
                  (typep inputs 'simple-vector)
-                 (if pairp
-                     (and (= (length inputs) 2) (typep model 'clamsara.word-memory:pair-memory))
-                     (and (typep model 'clamsara.word-memory:headered-memory)
-                          (typep payload 'simple-vector)
-                          ;; Empty payload has no cell whose semantics could
-                          ;; be changed by an aliasing root repair.
-                          (or (zerop (length payload))
-                              (and (not (eq payload inputs)) (not (eq payload bank)))))))
+                 inputs-valid-p)
       (error "Invalid or reentrant hosted allocation"))
     (let ((complete nil))
       (setf (slot-value domain 'state) :formatting)
       (unwind-protect
            (progn
-             (let* ((bytes (if pairp 16 (node-allocation-bytes inputs payload)))
+             (let* ((bytes (%hosted-allocation-bytes model inputs payload))
                     (valid (and bytes (allocation-request-valid-p (mutator-allocator family) bytes))))
                (cond ((null valid)
                       ;; A normal geometry refusal precedes any reservation.
@@ -111,7 +139,7 @@ borrowed for the whole call and repaired in place. This is a cold factory."
                      ((not (eq valid t))
                       (error "Unknown allocation request geometry receipt"))))
              (multiple-value-bind (reference present)
-                 (attempt-hosted-allocation context inputs payload pairp)
+                 (attempt-hosted-allocation context inputs payload)
                (unless present
                  ;; RESERVE's clean miss precedes all reservation publication.
                  (setf (slot-value context 'inputs) inputs)
@@ -121,7 +149,7 @@ borrowed for the whole call and repaired in place. This is a cold factory."
                           ;; Fence providers before querying or formatting again.
                           (setf (slot-value domain 'state) :formatting)
                           (multiple-value-setq (reference present)
-                            (attempt-hosted-allocation context inputs payload pairp))
+                            (attempt-hosted-allocation context inputs payload))
                        when present do (return)))
                (when present
                  ;; Publication itself is an entire public store CEM. If it
@@ -141,11 +169,17 @@ borrowed for the whole call and repaired in place. This is a cold factory."
   "Allocate from two mutable root cells and publish into an admitted bank cell.
 REFERENCES is a SIMPLE-VECTOR of length two. Moving refill repairs it in place,
 including on OOM; reload caller live references from their actual roots."
-  (run-hosted-allocation context output-index references nil t))
+  (let ((model (collector-model (slot-value context 'family))))
+    (run-hosted-allocation context output-index references nil
+                           (and (typep references 'simple-vector)
+                                (%hosted-pair-inputs-valid-p model references)))))
 
 (defun allocate-hosted-node (context output-index references &optional (payload #()))
   "Allocate a node and publish into the caller root bank before returning.
 REFERENCES is a mutable SIMPLE-VECTOR, repaired in place on moving refill.
 PAYLOAD is a separate stable SIMPLE-VECTOR of nonreference words. NIL,NIL is
 bounded OOM; unknown/error/nonlocal exits quarantine with no rollback."
-  (run-hosted-allocation context output-index references payload nil))
+  (let ((model (collector-model (slot-value context 'family)))
+        (bank (root-values (allocation-roots context))))
+    (run-hosted-allocation context output-index references payload
+                           (%hosted-node-inputs-valid-p model references payload bank))))

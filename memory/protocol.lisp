@@ -11,13 +11,44 @@
 ;;; Portable bit-geometry and lock/atomic helpers built strictly over the
 ;;; 2-primitive seam (CAS-U64-VECTOR, MEMORY-FENCE-PRIMITIVE) so Snowgrave
 ;;; closes them cleanly into every unit with zero extra external operations.
-(declaim (inline power-of-two-p spin-loop-hint
+(declaim (inline power-of-two-p exact-shift-index spin-loop-hint
                  atomic-add-u64 atomic-inc-u64 atomic-dec-u64
                  spin-lock-u64 spin-unlock-u64))
 
 (defun power-of-two-p (n)
   "Return true iff N is a positive integer power of two."
   (and (integerp n) (plusp n) (zerop (logand n (1- n)))))
+
+(defun power-of-two-shift (n)
+  "Return bit shift for a positive power-of-two fixnum N, or -1 otherwise."
+  (declare (type fixnum n))
+  (if (power-of-two-p n) (1- (integer-length n)) -1))
+
+(defun exact-stride-index (address base stride)
+  "Return the exact fixnum quotient of (- ADDRESS BASE) by STRIDE without rational /."
+  (declare (type (integer 0 #x10000000000000000) address base) (type fixnum stride))
+  (when (< address base) (error "Address below base"))
+  (let ((raw-diff (- address base)))
+    (when (> raw-diff most-positive-fixnum) (error "Address offset exceeds fixnum range"))
+    (let ((diff raw-diff))
+      (declare (type fixnum diff))
+      (multiple-value-bind (index remainder) (truncate diff stride)
+        (unless (zerop remainder) (error "Unaligned address"))
+        index))))
+
+(defun exact-shift-index (address base shift mask)
+  "Fast power-of-two version of EXACT-STRIDE-INDEX using shift and mask."
+  (declare (optimize (speed 3) (safety 1))
+           (type (unsigned-byte 64) address base)
+           (type (integer 0 60) shift)
+           (type fixnum mask))
+  (when (< address base) (error "Address below base"))
+  (let ((raw-diff (- address base)))
+    (when (> raw-diff most-positive-fixnum) (error "Address offset exceeds fixnum range"))
+    (let ((diff raw-diff))
+      (declare (type fixnum diff))
+      (unless (zerop (logand diff mask)) (error "Unaligned address"))
+      (ash diff (- shift)))))
 
 (defun spin-loop-hint ()
   "Emit a CPU pause / backoff hint inside a spin-wait loop."
@@ -195,6 +226,11 @@ Each spec is READER-NAME or (READER-NAME &key CONST INC ADD WRITER BOOLEAN)."
 ;;; Base protocol classes.
 (defclass memory-space () ())
 (defclass atomic-memory (memory-space) ())
+
+(defgeneric memory-atomic-p (space)
+  (:documentation "Return true iff SPACE implements the ATOMIC-MEMORY protocol."))
+(defmethod memory-atomic-p (space) (declare (ignore space)) nil)
+(defmethod memory-atomic-p ((space atomic-memory)) t)
 
 ;;; Orthogonal VM / ring-0 capability mixins.
 ;;; Hosts, Wonderworld adapters, or simulators mix in the exact capabilities

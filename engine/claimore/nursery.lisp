@@ -129,7 +129,7 @@ Because Claimore's thread-local nursery is always guarded by a publication proto
 published objects are already pinned in BLOCK-PUBLIC-BITS / PUB-ROOTS."
   (let* ((space (plan-mature plan))
          (model (collector-model plan))
-         (pub-roots (%cp-published-roots (plan-policy plan)))
+         (pub-roots (%cp-published-roots plan))
          (vec (%nur-blocks nursery))
          (cnt (nursery-owned-count nursery))
          (mroots (%nur-mgc-roots nursery))
@@ -203,7 +203,7 @@ visited as :NURSERY."
 (defun %nursery-ovc (plan nursery roots)
   (let* ((space (plan-mature plan))
          (model (collector-model plan))
-         (pol (plan-policy plan))
+         (pol plan)
          (fwd (plan-forwarding plan))
          (conds (plan-conditionals plan))
          (pub-roots (%cp-published-roots pol))

@@ -105,16 +105,18 @@ Never clears bits while :OPEN, eliminating the concurrent set/clear lost-update 
       (unless (zerop (stratum-word backing w))
         (%radix-level-set-private (radix-leaf summary) w 1)))))
 
-(defun make-radix-summary-stratum (backing)
-  (unless (typep backing 'bit-stratum)
-    (error 'stratum-contract-error :stratum backing
-           :message "Radix summary stratum requires a BIT-STRATUM backing"))
+(defgeneric make-radix-summary-stratum (backing)
+  (:documentation "Construct a hierarchical 64-way radix occupancy summary tower over BIT-STRATUM."))
+(defmethod make-radix-summary-stratum ((backing bit-stratum))
   (multiple-value-bind (leaf root bytes) (%build-radix-tower (stratum-word-count backing))
     (let ((s (make-instance 'radix-summary-stratum
                             :backing backing :leaf leaf :root root :summary-bytes bytes)))
       (unless (eq (stratum-phase backing) :failed)
         (%radix-rebuild-all s))
       s)))
+(defmethod make-radix-summary-stratum (backing)
+  (error 'stratum-contract-error :stratum backing
+         :message "Radix summary stratum requires a BIT-STRATUM backing"))
 
 (%define-summary-delegators radix-summary-stratum
   stratum-cell-count stratum-phase stratum-shared-p stratum-word-count
@@ -287,22 +289,22 @@ Never clears bits while :OPEN, eliminating the concurrent set/clear lost-update 
       (unless (eql (stratum-ref backing i) default)
         (%count-tree-set-leaf tree size i 1)))))
 
-(defun make-count-summary-stratum (backing)
-  "Construct a SUM-projected tournament occupancy tree over BACKING.
+(defgeneric %count-summary-class (backing))
+(defmethod %count-summary-class (backing) (declare (ignore backing)) 'count-summary-stratum)
+(defmethod %count-summary-class ((backing bit-stratum)) 'bit-count-summary-stratum)
+
+(defgeneric make-count-summary-stratum (backing)
+  (:documentation "Construct a SUM-projected tournament occupancy tree over BACKING.
 On private backings, live writes update the tree in O(log N).
 On shared backings, live writes through COUNT-SUMMARY-STRATUM are forbidden;
 mutate BACKING directly while :OPEN and call SEAL-STRATUM (or construct over an
-already-:SEALED backing) to materialize the exact count tree with zero locks."
-  (unless (typep backing 'stratum)
-    (error 'stratum-contract-error :stratum backing
-           :message "Count summary stratum requires a STRATUM backing"))
+already-:SEALED backing) to materialize the exact count tree with zero locks."))
+(defmethod make-count-summary-stratum ((backing stratum))
   (let ((n (stratum-cell-count backing))
         (size 1))
     (loop while (< size n) do (setf size (ash size 1)))
     (let* ((tree (make-array (ash size 1) :element-type '(unsigned-byte 32) :initial-element 0))
-           (s (make-instance (if (typep backing 'bit-stratum)
-                                 'bit-count-summary-stratum
-                                 'count-summary-stratum)
+           (s (make-instance (%count-summary-class backing)
                              :backing backing :size size :tree tree))
            (ph (stratum-phase backing)))
       (when (and (not (eq ph :failed))
@@ -311,6 +313,9 @@ already-:SEALED backing) to materialize the exact count tree with zero locks."
                      (eq ph :in-use)))
         (%count-rebuild-all s))
       s)))
+(defmethod make-count-summary-stratum (backing)
+  (error 'stratum-contract-error :stratum backing
+         :message "Count summary stratum requires a STRATUM backing"))
 
 (defun %require-count-summary-queryable (summary)
   (if (stratum-shared-p summary)
@@ -432,12 +437,14 @@ already-:SEALED backing) to materialize the exact count tree with zero locks."
 
 (defconstant +active-absent+ #xffffffff)
 
-(defun make-bounded-active-stratum (backing &key capacity)
-  "Collector-private fixed-capacity active index with O(1) add/remove (swap-pop).
-Cold-rejects shared/concurrent strata because append-only active indices race."
-  (unless (typep backing 'stratum)
-    (error 'stratum-contract-error :stratum backing
-           :message "Bounded active stratum requires a STRATUM backing"))
+(defgeneric %bounded-active-class (backing))
+(defmethod %bounded-active-class (backing) (declare (ignore backing)) 'bounded-active-stratum)
+(defmethod %bounded-active-class ((backing bit-stratum)) 'bit-bounded-active-stratum)
+
+(defgeneric make-bounded-active-stratum (backing &key capacity)
+  (:documentation "Collector-private fixed-capacity active index with O(1) add/remove (swap-pop).
+Cold-rejects shared/concurrent strata because append-only active indices race."))
+(defmethod make-bounded-active-stratum ((backing stratum) &key capacity)
   (when (stratum-shared-p backing)
     (error 'stratum-contract-error :stratum backing
            :message "Active index is collector-private; shared concurrent strata are forbidden"))
@@ -449,14 +456,16 @@ Cold-rejects shared/concurrent strata because append-only active indices race."
     (let* ((entries (make-array cap :element-type '(unsigned-byte 32) :initial-element 0))
            (positions (make-array n :element-type '(unsigned-byte 32)
                                   :initial-element +active-absent+))
-           (s (make-instance (if (typep backing 'bit-stratum)
-                                 'bit-bounded-active-stratum
-                                 'bounded-active-stratum)
+           (s (make-instance (%bounded-active-class backing)
                              :backing backing :entries entries :positions positions))
            (default (stratum-default backing)))
       (dotimes (i n s)
         (unless (eql (stratum-ref backing i) default)
           (%active-add s i))))))
+(defmethod make-bounded-active-stratum (backing &key capacity)
+  (declare (ignore capacity))
+  (error 'stratum-contract-error :stratum backing
+         :message "Bounded active stratum requires a STRATUM backing"))
 
 (defun bounded-active-capacity (s) (length (%active-entries s)))
 

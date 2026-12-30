@@ -187,9 +187,8 @@
                                                   :region-size 16384 :region-count 32))
          (plan (guest:cluster-family cluster))
          (space (clamsara:plan-mature plan))
-         (pol (clamsara:plan-policy plan))
-         (pub-roots (iso:iso-policy-published-roots pol))
-         (rb (iso:iso-policy-read-barrier pol))
+         (pub-roots (iso:iso-published-roots plan))
+         (rb (iso:iso-read-barrier plan))
          (p (guest:cluster-actor cluster :producer))
          (c (guest:cluster-actor cluster :consumer)))
     (adapter:evaluate p
@@ -325,8 +324,7 @@ and Maclina + LXR (coalescing RC + SATB backup trace cycle reclamation)!"
 
   ;; 2. LXR: immediate acyclic RC reclamation + unreachable cyclic graph reclamation via SATB backup trace!
   (let* ((client (guest:make-guest-runtime :collector :lxr :region-size 16384 :region-count 24))
-         (plan (adapter:runtime-family client))
-         (pol (clamsara:plan-policy plan)))
+         (plan (adapter:runtime-family client)))
     (adapter:evaluate client
       '(progn
          (defvar *lxr-live* (make-hash-table :test 'equal))
@@ -340,12 +338,12 @@ and Maclina + LXR (coalescing RC + SATB backup trace cycle reclamation)!"
              (setf (cdr a) b (cdr b) a)))))
     (adapter:collect-runtime client :major nil)
     (check (plusp (clamsara:collector-minor-count plan)))
-    (check (plusp (lxr:lxr-rc-reclaimed pol)))
+    (check (plusp (lxr:lxr-rc-reclaimed plan)))
     ;; Now run LXR SATB backup trace (major): must reclaim the 600 unreachable cyclic conses!
-    (let ((bk-before (lxr:lxr-backup-reclaimed pol)))
+    (let ((bk-before (lxr:lxr-backup-reclaimed plan)))
       (adapter:collect-runtime client :major t)
       (check (plusp (clamsara:collector-major-count plan)))
-      (check (>= (- (lxr:lxr-backup-reclaimed pol) bk-before) 600)))
+      (check (>= (- (lxr:lxr-backup-reclaimed plan) bk-before) 600)))
     (check (adapter:evaluate client
              '(and (= 120 (hash-table-count *lxr-live*))
                    (= 700 (guest:record-ref (gethash (cons 100 "lxr") *lxr-live*) 0)))))))

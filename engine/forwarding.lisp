@@ -15,24 +15,51 @@
 ;; preserving full 64-bit canonical x86-64 high-half kernel VAs like #xffff8000... losslessly!).
 (defconstant +forwarding-present-bit+ #x1)
 
-;;; 2. Off-Heap Forwarding Table (Nondestructive, Atomic CAS over Stratum — C4!)
+;;; 1. In-Header Destructive Forwarding (STW Copying / Evacuation)
+(defclass in-header-forwarding (forwarding-storage destructive-stratum)
+  ((model :type object-model :initarg :model :reader %in-header-model)))
+
+(defgeneric make-in-header-forwarding (model))
+(defmethod make-in-header-forwarding ((model object-model))
+  (make-instance 'in-header-forwarding :model model))
+(defmethod make-in-header-forwarding (model)
+  (declare (ignore model))
+  (error "IN-HEADER-FORWARDING requires an OBJECT-MODEL"))
+
+(defmethod forwarding-destructive-p ((s in-header-forwarding)) t)
+(defmethod forwarding-charge ((s in-header-forwarding)) 0)
+(defmethod forwarding-lookup ((s in-header-forwarding) reference)
+  (forwarded-address (%in-header-model s) reference))
+(defmethod forwarding-try-install ((s in-header-forwarding) reference destination)
+  (try-install-forwarding (%in-header-model s) reference destination))
+(defmethod forwarding-clear ((s in-header-forwarding)) s)
+
+;;; 2. Off-Heap Forwarding Table (Nondestructive, Atomic CAS over Stratum — C4 / Claimore!)
 (defclass off-heap-forwarding-table (forwarding-storage nondestructive-stratum)
   ((model :type object-model :initarg :model :reader %off-heap-model)
    (indexer :type granule-indexer :initarg :indexer :reader forwarding-table-indexer)
    (stratum :type atomic-stratum :initarg :stratum :reader forwarding-table-stratum)))
 
-(defun make-off-heap-forwarding-table (model indexer &optional stratum)
-  "Construct a nondestructive atomic off-heap forwarding table over INDEXER.
-Defaults to a shared HOST-WORD-STRATUM; callers may pass a VA-WORD-STRATUM or
-demand-paged VA-SPARSE-WORD-STRATUM."
-  (unless (and (typep model 'object-model) (typep indexer 'granule-indexer))
-    (error "OFF-HEAP-FORWARDING-TABLE requires an OBJECT-MODEL and GRANULE-INDEXER"))
-  (let ((st (or stratum (make-host-word-stratum (indexer-granule-count indexer) :shared-p t))))
-    (unless (and (typep st 'atomic-stratum)
-                 (not (stratum-destructive-p st))
-                 (= (stratum-cell-count st) (indexer-granule-count indexer)))
-      (error "OFF-HEAP-FORWARDING-TABLE requires a matching nondestructive ATOMIC-STRATUM"))
+(defgeneric %require-forwarding-stratum (st expected-cells))
+(defmethod %require-forwarding-stratum ((st atomic-stratum) expected-cells)
+  (unless (and (not (stratum-destructive-p st))
+               (= (stratum-cell-count st) expected-cells))
+    (error "OFF-HEAP-FORWARDING-TABLE requires a matching nondestructive ATOMIC-STRATUM"))
+  st)
+(defmethod %require-forwarding-stratum (st expected-cells)
+  (declare (ignore st expected-cells))
+  (error "OFF-HEAP-FORWARDING-TABLE requires a matching nondestructive ATOMIC-STRATUM"))
+
+(defgeneric make-off-heap-forwarding-table (model indexer &optional stratum)
+  (:documentation "Construct a nondestructive atomic off-heap forwarding table over INDEXER."))
+(defmethod make-off-heap-forwarding-table ((model object-model) (indexer granule-indexer) &optional stratum)
+  (let ((st (%require-forwarding-stratum
+             (or stratum (make-host-word-stratum (indexer-granule-count indexer) :shared-p t))
+             (indexer-granule-count indexer))))
     (make-instance 'off-heap-forwarding-table :model model :indexer indexer :stratum st)))
+(defmethod make-off-heap-forwarding-table (model indexer &optional stratum)
+  (declare (ignore model indexer stratum))
+  (error "OFF-HEAP-FORWARDING-TABLE requires an OBJECT-MODEL and GRANULE-INDEXER"))
 
 (defmethod forwarding-destructive-p ((s off-heap-forwarding-table)) nil)
 (defmethod forwarding-charge ((s off-heap-forwarding-table))

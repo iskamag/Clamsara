@@ -405,6 +405,20 @@ OP is one of :IOR, :AND, :ANDC2, :XOR, :ADD, :SAT-ADD."))
                    :word-offset (* row row-words)
                    :columns cols)))
 
+(defgeneric require-matrix-slice-view (matrix view)
+  (:documentation "Verify VIEW is NIL or a STRATUM-SLICE-VIEW belonging to MATRIX."))
+(defmethod require-matrix-slice-view ((matrix relational-stratum) (view null))
+  (declare (ignore matrix view)) nil)
+(defmethod require-matrix-slice-view ((matrix relational-stratum) (view stratum-slice-view))
+  (unless (eq (stratum-slice-source view) matrix)
+    (error 'stratum-contract-error :stratum matrix
+           :message "STRATUM-SLICE-VIEW does not belong to this matrix"))
+  view)
+(defmethod require-matrix-slice-view (matrix view)
+  (declare (ignore view))
+  (error 'stratum-contract-error :stratum matrix
+         :message "STRATUM-SLICE-VIEW does not belong to this matrix"))
+
 (defgeneric stratum-slice (matrix row &optional target-view)
   (:documentation "Return a 1D Stratum viewing ROW of MATRIX. Supply TARGET-VIEW for zero allocation."))
 
@@ -413,11 +427,7 @@ OP is one of :IOR, :AND, :ANDC2, :XOR, :ADD, :SAT-ADD."))
   (unless (and (<= 0 row) (< row (stratum-rows matrix)))
     (error 'stratum-bounds-error :stratum matrix :index row
            :message "Matrix row out of bounds"))
-  (when target-view
-    (unless (and (typep target-view 'stratum-slice-view)
-                 (eq (stratum-slice-source target-view) matrix))
-      (error 'stratum-contract-error :stratum matrix
-             :message "STRATUM-SLICE target-view does not belong to this matrix")))
+  (require-matrix-slice-view matrix target-view)
   (let* ((cols (stratum-columns matrix))
          (row-words (ash (+ cols 63) -6))
          (view (or target-view (make-stratum-slice-view matrix row))))

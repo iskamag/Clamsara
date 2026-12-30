@@ -112,14 +112,14 @@
   (declare (ignore location old-value new-value))
   (values))
 
-;;; 2. LXR Policy Component (6 Slots — Lives in COLLECTOR-PLAN's POLICY Slot)
-(defclass lxr-policy ()
+;;; 2. LXR Collector (Direct COLLECTOR-PLAN Subclass — Zero Policy Trampolines!)
+(defclass lxr-collector (collector-plan)
   ((rc-stratum :type host-saturating-rc-stratum :initarg :rc-stratum :reader lxr-rc-stratum)
    (root-pins  :type host-bit-stratum :initarg :root-pins :reader %lxrp-root-pins)
    (mark-bits  :type shared-host-bit-stratum :initarg :mark-bits :reader %lxrp-mark-bits)
    (born-bits  :type shared-host-bit-stratum :initarg :born-bits :reader %lxrp-born-bits)
    (zero-queue :type (simple-array (unsigned-byte 32) (*)) :initarg :zero-queue :reader %lxrp-zero-queue)
-   (stats      :type (simple-array (unsigned-byte 64) (2))
+   (lxr-stats  :type (simple-array (unsigned-byte 64) (2))
                :initform (make-array 2 :element-type '(unsigned-byte 64) :initial-element 0)
                :reader %lxrp-stats)))
 
@@ -127,14 +127,13 @@
   (lxr-rc-reclaimed     :add %lxrp-add-rc-rec)
   (lxr-backup-reclaimed :add %lxrp-add-bk-rec))
 
-(defun make-lxr-policy (immix)
+(defun lxr-collector-initargs (immix)
   (let ((cap (allocation-capacity immix)))
-    (make-instance 'lxr-policy
-                   :rc-stratum (make-host-saturating-rc-stratum cap)
-                   :root-pins (make-host-bit-stratum cap)
-                   :mark-bits (make-host-bit-stratum cap :shared-p t)
-                   :born-bits (make-host-bit-stratum cap :shared-p t)
-                   :zero-queue (make-array cap :element-type '(unsigned-byte 32) :initial-element 0))))
+    (list :rc-stratum (make-host-saturating-rc-stratum cap)
+          :root-pins (make-host-bit-stratum cap)
+          :mark-bits (make-host-bit-stratum cap :shared-p t)
+          :born-bits (make-host-bit-stratum cap :shared-p t)
+          :zero-queue (make-array cap :element-type '(unsigned-byte 32) :initial-element 0))))
 
 (defun lxr-make-collector-plan (immix &key conditionals (bind-barrier t) family)
   (unless (immix-line-counts immix)
@@ -143,11 +142,11 @@
          (domain (allocator-domain immix))
          (coord (make-concurrent-mark-coordinator))
          (barrier (make-lxr-coalescing-barrier immix coord))
-         (pol (make-lxr-policy immix))
-         (plan (make-instance 'collector-plan
-                              :family family :model model :domain domain
-                              :mature immix :barriers barrier :coordination coord
-                              :conditionals conditionals :policy pol)))
+         (plan (apply #'make-instance 'lxr-collector
+                      :family family :model model :domain domain
+                      :mature immix :barriers barrier :coordination coord
+                      :conditionals conditionals
+                      (lxr-collector-initargs immix))))
     (validate-binding plan)
     (check-admitted-allocator plan immix)
     (barrier-attach-plan barrier plan)
@@ -155,12 +154,11 @@
     plan))
 
 (defun lxr-reserve (plan bytes &optional owner)
-  (let ((immix (plan-mature plan))
-        (pol (plan-policy plan)))
+  (let ((immix (plan-mature plan)))
     (multiple-value-bind (addr ok) (reserve immix bytes owner)
       (when ok
         ;; Newborn starts marked in BORN-BITS so first RC pause accounts for its initial edges.
-        (stratum-atomic-or (%lxrp-born-bits pol) (immix-start-index immix addr) 1))
+        (stratum-atomic-or (%lxrp-born-bits plan) (immix-start-index immix addr) 1))
       (values addr ok))))
 
 ;;; ---------------------------------------------------------------------------
@@ -171,12 +169,11 @@
   (flet ((run-rc ()
            (let* ((immix (plan-mature plan))
          (model (collector-model plan))
-         (pol (plan-policy plan))
          (bar (plan-barriers plan))
-         (rc (lxr-rc-stratum pol))
-         (pins (%lxrp-root-pins pol))
+         (rc (lxr-rc-stratum plan))
+         (pins (%lxrp-root-pins plan))
          (logged (%lxrb-logged bar))
-         (born (%lxrp-born-bits pol))
+         (born (%lxrp-born-bits plan))
          (conds (plan-conditionals plan))
          (reclaimed 0))
     ;; If dec buffer overflowed, escalate directly to exact backup trace!
@@ -221,7 +218,7 @@
     (reset-shared-stratum logged)
     (reset-shared-stratum born)
     ;; 4. Reclaim dead objects (RC == 0 and unpinned) via preallocated ZERO-QUEUE (0.0 B!)
-    (let* ((zq (%lxrp-zero-queue pol))
+    (let* ((zq (%lxrp-zero-queue plan))
            (qcap (length zq))
            (qtop 0))
       (declare (type (simple-array (unsigned-byte 32) (*)) zq)
@@ -260,7 +257,7 @@
       (flet ((live-a (a) (immix-current-start-p immix a)))
         (declare (dynamic-extent #'live-a))
         (conditionals-retire-dead-rc conds model #'live-a)))
-    (%lxrp-add-rc-rec pol reclaimed)
+    (%lxrp-add-rc-rec plan reclaimed)
     (clamsara::%stat-inc (plan-stats plan) clamsara::+cstat-minors+)
     reclaimed)))
     (declare (dynamic-extent #'run-rc))
@@ -271,11 +268,10 @@
   (flet ((run-backup ()
            (let* ((immix (plan-mature plan))
          (model (collector-model plan))
-         (pol (plan-policy plan))
          (bar (plan-barriers plan))
          (coord (plan-coordination plan))
-         (marks (%lxrp-mark-bits pol))
-         (rc (lxr-rc-stratum pol))
+         (marks (%lxrp-mark-bits plan))
+         (rc (lxr-rc-stratum plan))
          (conds (plan-conditionals plan)))
     (reset-shared-stratum marks)
     (mark-coord-start coord)
@@ -331,7 +327,7 @@
     (let ((reclaimed (immix-sweep-unmarked-with-stratum immix marks plan)))
       (reset-shared-stratum rc)
       (reset-shared-stratum (%lxrb-logged bar))
-      (reset-shared-stratum (%lxrp-born-bits pol))
+      (reset-shared-stratum (%lxrp-born-bits plan))
       (setf (%lxrb-dec-count bar) 0
             (%lxrb-overflow-p bar) nil)
       (immix-map-starts immix
@@ -341,22 +337,18 @@
               (multiple-value-bind (da ptr) (reference-address model (load-reference model loc))
                 (when (and ptr (immix-current-start-p immix da))
                   (stratum-atomic-add rc (immix-start-index immix da) 1)))))))
-      (%lxrp-add-bk-rec pol reclaimed)
+      (%lxrp-add-bk-rec plan reclaimed)
       (clamsara::%stat-inc (plan-stats plan) clamsara::+cstat-majors+)
       reclaimed))))
     (declare (dynamic-extent #'run-backup))
     (call-in-collection-phase plan #'run-backup)))
 
-;;; Pure CLOS Policy Double-Dispatch for LXR-POLICY
-(defmethod policy-reserve ((pol lxr-policy) plan bytes owner)
-  (declare (ignore pol))
+;;; Direct CLOS Collector Protocol on LXR-COLLECTOR
+(defmethod collector-reserve ((plan lxr-collector) bytes &optional owner)
   (lxr-reserve plan bytes owner))
-(defmethod policy-reserve-shared ((pol lxr-policy) plan bytes owner)
-  (declare (ignore pol))
+(defmethod collector-reserve-shared ((plan lxr-collector) bytes &optional owner)
   (lxr-reserve plan bytes owner))
-(defmethod policy-collect-minor ((pol lxr-policy) plan roots &key owner)
-  (declare (ignore pol owner))
+(defmethod collect-body ((plan lxr-collector) roots)
   (lxr-collect-rc plan roots))
-(defmethod policy-collect-major ((pol lxr-policy) plan roots)
-  (declare (ignore pol))
+(defmethod collect-major-body ((plan lxr-collector) roots)
   (lxr-collect-backup-trace plan roots))

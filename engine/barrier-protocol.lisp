@@ -139,15 +139,18 @@ Defaults to RECORD-REFERENCE-PRE-STORE."))
   (:documentation "Cold seeding of existing allocations before first installation."))
 (defmethod initialize-write-barrier ((barrier write-barrier)) barrier)
 
-(defun bind-write-barrier (model barrier)
-  "Install one write barrier for MODEL; seed stores predating installation."
+(defgeneric bind-write-barrier (model barrier)
+  (:documentation "Install one write barrier for MODEL; seed stores predating installation."))
+(defmethod bind-write-barrier ((model remembering-model) (barrier write-barrier))
   (require-access (model-domain model) nil)
-  (unless (and (typep model 'remembering-model) (typep barrier 'write-barrier)
-               (eq t (barrier-covers-model-p barrier model))
+  (unless (and (eq t (barrier-covers-model-p barrier model))
                (or (null (slot-value model 'cards)) (eq (slot-value model 'cards) barrier)))
     (error "Write barrier must cover this model's allocator"))
   (unless (slot-value model 'cards) (initialize-write-barrier barrier))
   (setf (slot-value model 'cards) barrier))
+(defmethod bind-write-barrier (model barrier)
+  (declare (ignore model barrier))
+  (error "Write barrier must cover this model's allocator"))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Unified Read-Barrier Protocol (Load Transaction: Admit -> Load -> Validate/Retry -> Heal)
@@ -194,15 +197,18 @@ BARRIER-POST-LOAD-HEAL (e.g., C4 LVB marking/healing stale-colored overwritten r
 (defmethod barrier-read ((barrier null) (model object-model) location)
   (load-reference model location))
 
-(defun bind-read-barrier (model barrier)
-  "Install one read barrier for MODEL; reject an unrelated or conflicting barrier."
+(defgeneric bind-read-barrier (model barrier)
+  (:documentation "Install one read barrier for MODEL; reject an unrelated or conflicting barrier."))
+(defmethod bind-read-barrier ((model remembering-model) (barrier read-barrier))
   (require-access (model-domain model) nil)
-  (unless (and (typep model 'remembering-model) (typep barrier 'read-barrier)
-               (eq t (read-barrier-covers-model-p barrier model))
+  (unless (and (eq t (read-barrier-covers-model-p barrier model))
                (or (null (slot-value model 'read-barrier))
                    (eq (slot-value model 'read-barrier) barrier)))
     (error "Read barrier must cover this model's loads"))
   (setf (slot-value model 'read-barrier) barrier))
+(defmethod bind-read-barrier (model barrier)
+  (declare (ignore model barrier))
+  (error "Read barrier must cover this model's loads"))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Snowgrave-Closable, Zero-Allocation Barrier Pipelines
@@ -223,14 +229,22 @@ BARRIER-POST-LOAD-HEAL (e.g., C4 LVB marking/healing stale-colored overwritten r
   ((stages :type simple-vector :initarg :stages :reader barrier-pipeline-stages)
    (heal-cas-win :type boolean :initarg :heal-cas-win :reader barrier-heal-cas-win-p)))
 
-(defun %pipeline-stage-vector (barriers type)
-  (unless (and barriers (every (lambda (b) (typep b type)) barriers))
-    (error "A barrier pipeline requires one or more ~S stages" type))
+(defgeneric write-barrier-p (x))
+(defmethod write-barrier-p (x) (declare (ignore x)) nil)
+(defmethod write-barrier-p ((x write-barrier)) t)
+
+(defgeneric read-barrier-p (x))
+(defmethod read-barrier-p (x) (declare (ignore x)) nil)
+(defmethod read-barrier-p ((x read-barrier)) t)
+
+(defun %pipeline-stage-vector (barriers pred label)
+  (unless (and barriers (every pred barriers))
+    (error "A barrier pipeline requires one or more ~S stages" label))
   (coerce barriers 'simple-vector))
 
 (defun make-barrier-pipeline (&rest barriers)
   "Compose WRITE-BARRIER stages into a fixed-vector, zero-allocation BARRIER-PIPELINE."
-  (let ((stages (%pipeline-stage-vector barriers 'write-barrier)))
+  (let ((stages (%pipeline-stage-vector barriers #'write-barrier-p 'write-barrier)))
     (make-instance 'barrier-pipeline
                    :allocator (barrier-allocator (svref stages 0)) :stages stages
                    :needs-old (if (some #'barrier-needs-old-value-p barriers) t nil)
@@ -238,7 +252,7 @@ BARRIER-POST-LOAD-HEAL (e.g., C4 LVB marking/healing stale-colored overwritten r
 
 (defun make-read-barrier-pipeline (&rest barriers)
   "Compose READ-BARRIER stages into a fixed-vector, zero-allocation READ-BARRIER-PIPELINE."
-  (let ((stages (%pipeline-stage-vector barriers 'read-barrier)))
+  (let ((stages (%pipeline-stage-vector barriers #'read-barrier-p 'read-barrier)))
     (make-instance 'read-barrier-pipeline
                    :allocator (barrier-allocator (svref stages 0)) :stages stages
                    :heal-cas-win (if (some #'barrier-heal-cas-win-p barriers) t nil))))

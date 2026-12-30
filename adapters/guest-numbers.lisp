@@ -126,16 +126,21 @@
             (field client obj 24) i)
       obj)))
 
-(defun host->guest-number (client number)
-  "Convert a transient host numeric result into an immediate fixnum or managed guest box."
-  (cond
-    ((guest-fixnum-p number) number)
-    ((integerp number) (make-guest-bignum client number))
-    ((typep number 'single-float) (make-guest-single-float client number))
-    ((typep number 'double-float) (make-guest-double-float client number))
-    ((typep number 'ratio) (make-guest-ratio client (numerator number) (denominator number)))
-    ((complexp number) (make-guest-complex client (realpart number) (imagpart number)))
-    (t (error "Unsupported numeric type ~S" (type-of number)))))
+(defgeneric host->guest-number (client number)
+  (:documentation "Convert a transient host numeric result into an immediate fixnum or managed guest box."))
+(defmethod host->guest-number (client (number integer))
+  (if (guest-fixnum-p number) number (make-guest-bignum client number)))
+(defmethod host->guest-number (client (number float))
+  (etypecase number
+    (single-float (make-guest-single-float client number))
+    (double-float (make-guest-double-float client number))))
+(defmethod host->guest-number (client (number ratio))
+  (make-guest-ratio client (numerator number) (denominator number)))
+(defmethod host->guest-number (client (number complex))
+  (make-guest-complex client (realpart number) (imagpart number)))
+(defmethod host->guest-number (client number)
+  (declare (ignore client))
+  (error "Unsupported numeric type ~S" (type-of number)))
 
 (defun guest-number->host (client value)
   "Decode an immediate fixnum or managed guest numeric box for transient primitive arithmetic."

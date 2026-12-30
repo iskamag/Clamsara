@@ -1616,7 +1616,7 @@
                                    when (and (/= mi ref-mb-i) (/= mi src-mb-i)
                                              (zerop (stratum-count-set (mb-blk-occupied mb))))
                                    return mb))
-                     (learned (claimore-last-learned-edges (plan-policy plan))))
+                     (learned (claimore-last-learned-edges plan)))
                 (spy-reset space)
                 (multiple-value-bind (moved mode)
                     (claimore-compact-metablock plan src-mb dst-mb roots learned)
@@ -1655,12 +1655,6 @@
 
 (defmethod reserve :around ((allocator allocator) bytes &optional owner)
   (declare (ignore bytes owner))
-  (if (chaos-should-fail-p)
-      (values nil nil)
-      (call-next-method)))
-
-(defmethod space-reserve :around (space bytes &optional owner)
-  (declare (ignore space bytes owner))
   (if (chaos-should-fail-p)
       (values nil nil)
       (call-next-method)))
@@ -2163,7 +2157,7 @@ Returns (VALUES ok-p failure-reason final-signature checkpoints)."
                      (:claimore-compact
                       (let* ((sb-space (plan-mature plan))
                              (mbs (sb-space-metablocks sb-space))
-                             (learned (claimore-last-learned-edges (plan-policy plan)))
+                             (learned (claimore-last-learned-edges plan))
                              (src-mb nil)
                              (dst-mb nil)
                              (victim-blk nil))
@@ -2189,7 +2183,7 @@ Returns (VALUES ok-p failure-reason final-signature checkpoints)."
                         (when (and victim-blk (eq (block-role victim-blk) :mature)
                                    (plusp (block-allocated-objects victim-blk)))
                           (claimore-move-compact-block plan victim-blk roots
-                                                       (claimore-last-learned-edges (plan-policy plan)))))))))
+                                                       (claimore-last-learned-edges plan))))))))
           ;; Run all commands, verifying isomorphism after EVERY SINGLE STEP!
           (loop for cmd in commands
                 for idx from 0 do
@@ -2558,25 +2552,9 @@ Returns (VALUES ok-p failure-reason final-signature checkpoints)."
             ;; Dead finalizer fired and queued in pending finalizers
             (check-true section "finalizer-fired" (plusp (conditional-pending-count conds)))))))
 
-    ;; 5B. Scoped protection domain conflicts, epochs & delegated-protection forgery checks
+    ;; 5B. Scoped protection domain conflicts & epoch quiescence contracts
     (with-guarded-case (section "protection-and-epoch-contracts")
-      (let ((dom (make-scoped-protection-domain))
-            (ldom (make-local-domain)))
-        ;; NIL holder cannot forge protection on an idle domain!
-        (clamsara::call-with-delegated-protection
-         ldom nil :rogue
-         (lambda ()
-           (check-true section "local-domain-nil-holder-no-forgery" (null (domain-owner ldom)))))
-        (clamsara::call-with-delegated-protection
-         dom nil :rogue
-         (lambda ()
-           (check-true section "scoped-domain-nil-holder-no-forgery" (domain-idle-p dom))))
-        ;; NIL delegate cannot drop an active holder's protection!
-        (with-protection (ldom :holder)
-          (clamsara::call-with-delegated-protection
-           ldom :holder nil
-           (lambda ()
-             (check-equal section "local-domain-nil-delegate-preserves-holder" :holder (domain-owner ldom)))))
+      (let ((dom (make-scoped-protection-domain)))
         ;; Disjoint entity scopes coexist; conflicting scopes reject
         (acquire-scoped-protection dom :owner-a '(:scope :nursery-a))
         (unwind-protect

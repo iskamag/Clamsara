@@ -214,10 +214,14 @@
         :total-granules (indexer-granule-count idx)
         :uniform-size (indexer-granule-size idx)))
 
-(defun make-spatial-stratum (indexer storage)
-  (unless (and (typep indexer 'granule-indexer)
-               (typep storage 'stratum)
-               (= (indexer-granule-count indexer) (stratum-cell-count storage)))
+(defgeneric make-spatial-stratum (indexer storage)
+  (:documentation "Bind GRANULE-INDEXER and matching STRATUM into a SPATIAL-STRATUM."))
+(defmethod make-spatial-stratum ((indexer granule-indexer) (storage stratum))
+  (unless (= (indexer-granule-count indexer) (stratum-cell-count storage))
     (error 'stratum-contract-error :stratum storage
            :message "Spatial stratum requires matching indexer granule count and stratum cell count"))
   (make-instance 'spatial-stratum :indexer indexer :storage storage))
+(defmethod make-spatial-stratum (indexer storage)
+  (declare (ignore indexer))
+  (error 'stratum-contract-error :stratum storage
+         :message "Spatial stratum requires a GRANULE-INDEXER and a STRATUM"))

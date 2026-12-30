@@ -16,8 +16,8 @@
 (defconstant +clm-shade-tag+ #x40000000)
 (defconstant +clm-index-mask+ #x3fffffff)
 
-;;; Claimore Policy Component (15 Effective Slots <= 16 — Lives in COLLECTOR-PLAN's POLICY Slot)
-(defclass claimore-policy ()
+;;; Claimore Collector (Direct COLLECTOR-PLAN Subclass — Zero Policy Trampolines!)
+(defclass claimore-collector (collector-plan)
   ((nurseries          :type list :initform nil :accessor %cp-nurseries)
    (published-roots    :type (or null dlg-r-published-roots) :initarg :published-roots :initform nil
                        :reader %cp-published-roots)
@@ -26,10 +26,9 @@
    (last-learned-edges :initform nil :accessor claimore-last-learned-edges)
    (stale-threshold    :type fixnum :initarg :stale-threshold :initform 4
                        :accessor claimore-stale-threshold)
-   (stats              :type (simple-array (unsigned-byte 64) (8))
+   (claimore-stats     :type (simple-array (unsigned-byte 64) (8))
                        :initform (make-array 8 :element-type '(unsigned-byte 64) :initial-element 0)
                        :reader %cp-stats)
-   (coord              :type concurrent-mark-coordinator :initarg :coord :reader %cp-coord)
    (live-mbs           :type (or null shared-host-bit-stratum) :initarg :live-mbs :initform nil
                        :accessor %cp-live-mbs)
    (live-blks          :type (or null shared-host-bit-stratum) :initarg :live-blks :initform nil
@@ -47,6 +46,8 @@
                        :initform (make-array 2 :element-type '(unsigned-byte 64) :initial-element 0)
                        :reader %cp-cycle-state)
    (cycle-leg          :initform nil :accessor %cp-cycle-leg)))
+
+(defun %cp-coord (plan) (plan-coordination plan))
 
 (define-atomic-counters (%cp-stats 8 :inc %cp-stat-inc :add %cp-stat-add)
   (claimore-payload-blocks-scanned   :const +clm-stat-scanned+)
@@ -66,19 +67,19 @@
 (defun %cp-cycle-cutoff (pol)
   (the fixnum (aref (%cp-cycle-state pol) 1)))
 
-(defun make-claimore-policy (&key published-roots read-barrier space coord (stale-threshold 4))
+(defun claimore-collector-initargs (&key (published-roots nil pub-p) (read-barrier nil rb-p)
+                                         space (stale-threshold 4))
   (let ((mb-count (when space (length (sb-space-metablocks space))))
-        (blk-count (when space (sb-space-block-count space)))
-        (coord (or coord (make-concurrent-mark-coordinator :packet-count 32 :packet-capacity 128 :satb-capacity nil))))
-    (make-instance 'claimore-policy
-                   :published-roots published-roots :read-barrier read-barrier
-                   :stale-threshold stale-threshold :coord coord
-                   :live-mbs (when mb-count (make-host-bit-stratum mb-count :shared-p t))
-                   :live-blks (when blk-count (make-host-bit-stratum blk-count :shared-p t))
-                   :scanned-blks (when blk-count (make-host-bit-stratum blk-count :shared-p t))
-                   :cycle-occupied (when blk-count (make-host-bit-stratum blk-count))
-                   :cycle-dirty (when blk-count (make-host-bit-stratum blk-count))
-                   :shaded-blks (when blk-count (make-host-bit-stratum blk-count :shared-p t)))))
+        (blk-count (when space (sb-space-block-count space))))
+    (append (when pub-p (list :published-roots published-roots))
+            (when rb-p (list :read-barrier read-barrier))
+            (list :stale-threshold stale-threshold
+                  :live-mbs (when mb-count (make-host-bit-stratum mb-count :shared-p t))
+                  :live-blks (when blk-count (make-host-bit-stratum blk-count :shared-p t))
+                  :scanned-blks (when blk-count (make-host-bit-stratum blk-count :shared-p t))
+                  :cycle-occupied (when blk-count (make-host-bit-stratum blk-count))
+                  :cycle-dirty (when blk-count (make-host-bit-stratum blk-count))
+                  :shaded-blks (when blk-count (make-host-bit-stratum blk-count :shared-p t))))))
 
 (defun %ensure-policy-strata (pol space)
   (let ((mb-count (length (sb-space-metablocks space)))
@@ -95,15 +96,15 @@
 
 (defun claimore-register-nursery (plan nursery)
   (%nursery-bind-space nursery (plan-mature plan))
-  (pushnew nursery (%cp-nurseries (plan-policy plan)))
+  (pushnew nursery (%cp-nurseries plan))
   nursery)
 
 ;;; ---------------------------------------------------------------------------
-;;; Plan Builders (Claimore AND Claimore+DLG-r Sharing 100% Identical Engine!)
+;;; Plan Builder (Claimore with DLG-r or Strong-DLG Publication)
 ;;; ---------------------------------------------------------------------------
 (defun claimore-make-collector-plan (space &key forwarding conditionals (bind-barrier t)
                                                 family (stale-threshold 4) (publication :dlg-r))
-  "Construct a Claimore v21 COLLECTOR-PLAN composed with a thread-local nursery publication
+  "Construct a Claimore v21 CLAIMORE-COLLECTOR composed with a thread-local nursery publication
 protocol (:DLG-R default, or :STRONG-DLG). Unguarded nurseries are never created."
   (let* ((model (allocator-model space))
          (domain (allocator-domain space))
@@ -113,20 +114,21 @@ protocol (:DLG-R default, or :STRONG-DLG). Unguarded nurseries are never created
                    (:strong-dlg (make-strong-dlg-barrier space))))
          (rb (when pub-roots
                (make-dlg-r-read-barrier space pub-roots :domain (as-epoch-domain domain))))
-         (pol (make-claimore-policy :published-roots pub-roots :read-barrier rb
-                                    :space space :stale-threshold stale-threshold))
-         (src-bar (make-claimore-source-barrier space pol))
+         (coord (make-concurrent-mark-coordinator :packet-count 32 :packet-capacity 128 :satb-capacity nil))
+         (src-bar (make-claimore-source-barrier space))
          (pipe (make-barrier-pipeline pub-wb src-bar))
          (fwd (or forwarding (make-off-heap-forwarding-table model (allocator-indexer space))))
-         (plan (make-instance 'collector-plan
-                              :family family :model model :domain domain
-                              :mature space :barriers pipe :coordination (%cp-coord pol)
-                              :forwarding fwd :conditionals conditionals :policy pol)))
+         (plan (apply #'make-instance 'claimore-collector
+                      :family family :model model :domain domain
+                      :mature space :barriers pipe :coordination coord
+                      :forwarding fwd :conditionals conditionals
+                      (claimore-collector-initargs :published-roots pub-roots :read-barrier rb
+                                                   :space space :stale-threshold stale-threshold))))
     (validate-binding plan)
     (check-admitted-allocator plan space)
     (barrier-attach-plan pipe plan)
     (barrier-attach-plan rb plan)
-    (setf (%cfp-active-policy (%sbs-pool space)) pol)
+    (setf (%cfp-active-policy (%sbs-pool space)) plan)
     (when bind-barrier (bind-barriers-if-supported model pipe rb))
     plan))
 
@@ -158,10 +160,10 @@ protocol (:DLG-R default, or :STRONG-DLG). Unguarded nurseries are never created
 ;;; ---------------------------------------------------------------------------
 ;;; Concurrent Cycle Hooks: Born-Live Preservation & Dijkstra Barrier Shading
 ;;; ---------------------------------------------------------------------------
-(defmethod %claimore-active-live-mbs ((pol claimore-policy))
+(defmethod %claimore-active-live-mbs ((pol claimore-collector))
   (when (%cp-cycle-active-p pol) (%cp-live-mbs pol)))
 
-(defmethod %claimore-reusable-mature-block-p ((pol claimore-policy) blk)
+(defmethod %claimore-reusable-mature-block-p ((pol claimore-collector) blk)
   (if (%cp-cycle-active-p pol)
       (let ((bi (block-index blk)))
         ;; Safe to reuse if already live OR born-live (not in cycle-occupied snapshot).
@@ -169,7 +171,7 @@ protocol (:DLG-R default, or :STRONG-DLG). Unguarded nurseries are never created
             (zerop (stratum-ref (%cp-cycle-occupied pol) bi))))
       t))
 
-(defmethod %claimore-barrier-on-edge ((pol claimore-policy) space src-blk dst-blk)
+(defmethod %claimore-barrier-on-edge ((pol claimore-collector) space src-blk dst-blk)
   (declare (ignore space src-blk))
   (when (%cp-cycle-active-p pol)
     (let ((dst-bi (block-index dst-blk)))
@@ -255,7 +257,7 @@ protocol (:DLG-R default, or :STRONG-DLG). Unguarded nurseries are never created
   "Seed roots, conditionals, nursery blocks, and optional forward-scoped older blocks."
   (let* ((space (plan-mature plan))
          (model (collector-model plan))
-         (pol (plan-policy plan))
+         (pol plan)
          (coord (%cp-coord pol))
          (sbs (sb-space-superblocks space))
          (mbs (sb-space-metablocks space))
@@ -346,7 +348,7 @@ protocol (:DLG-R default, or :STRONG-DLG). Unguarded nurseries are never created
 Zero per-block fences, zero IN-FLIGHT-BLKS, zero livelock!"
   (let* ((space (plan-mature plan))
          (domain (collector-domain plan))
-         (pol (plan-policy plan))
+         (pol plan)
          (mbs (sb-space-metablocks space))
          (blks (sb-space-blocks space))
          (cutoff (or forward-cutoff 0)))
@@ -420,7 +422,7 @@ Parallel workers MUST pass a per-worker :EDGE-SINK from CLAIMORE-MAKE-WORKER-EDG
   (declare (type fixnum budget))
   (let* ((space (plan-mature plan))
          (model (collector-model plan))
-         (pol (plan-policy plan))
+         (pol plan)
          (coord (%cp-coord pol))
          (sbs (sb-space-superblocks space))
          (mbs (sb-space-metablocks space))
@@ -582,7 +584,7 @@ of CYCLE-OCCUPIED \\ LIVE-BLKS, lazy per-MB L1 refresh only when stale, and O(1)
   (let* ((space (plan-mature plan))
          (model (collector-model plan))
          (domain (collector-domain plan))
-         (pol (plan-policy plan))
+         (pol plan)
          (coord (%cp-coord pol))
          (sbs (sb-space-superblocks space))
          (mbs (sb-space-metablocks space))
@@ -810,7 +812,7 @@ pages stay mapped across pointer patching until post-grace unmap."
          (model (collector-model plan))
          (domain (collector-domain plan))
          (mem (model-memory-space model))
-         (pol (plan-policy plan))
+         (pol plan)
          (blks (sb-space-blocks space))
          (bsize (sb-space-block-size space))
          (leg (or learned-edges (claimore-last-learned-edges pol)))
@@ -918,7 +920,7 @@ Rejects non-:MATURE blocks and preserves VICTIM-BLOCK intact on partial OOM."
     (return-from claimore-move-compact-block 0))
   (let* ((space (plan-mature plan))
          (model (collector-model plan))
-         (pol (plan-policy plan))
+         (pol plan)
          (domain (collector-domain plan))
          (fwd (plan-forwarding plan))
          (conds (plan-conditionals plan))
@@ -1065,36 +1067,36 @@ Rejects non-:MATURE blocks and preserves VICTIM-BLOCK intact on partial OOM."
                                  (when (zerop (stratum-ref (sb-mb-points-to-foreign sb) mloc)) (incf errors))))))))))))))))
     errors))
 
-;;; Pure CLOS Policy Double-Dispatch for CLAIMORE-POLICY
-(defmethod policy-reserve ((pol claimore-policy) plan bytes owner)
-  (declare (ignore pol))
+;;; Direct CLOS Collector Protocol on CLAIMORE-COLLECTOR
+(defmethod collector-reserve ((plan claimore-collector) bytes &optional owner)
   (claimore-reserve plan owner bytes))
-(defmethod policy-reserve-shared ((pol claimore-policy) plan bytes owner)
-  (declare (ignore pol owner))
-  (claimore-reserve plan nil bytes))
-(defmethod policy-publish-shared ((pol claimore-policy) plan value owner)
+(defmethod collector-reserve-shared ((plan claimore-collector) bytes &optional owner)
   (declare (ignore owner))
-  (let ((pub-roots (%cp-published-roots pol)))
+  (claimore-reserve plan nil bytes))
+(defmethod collector-publish-shared ((plan claimore-collector) value &optional owner)
+  (declare (ignore owner))
+  (let ((pub-roots (%cp-published-roots plan)))
     (if pub-roots
         (dlg-r-seal-publication (plan-mature plan) (collector-model plan) pub-roots value)
         value)))
-(defmethod policy-make-mutator-context ((pol claimore-policy) plan id)
-  (declare (ignore pol))
+(defmethod collector-make-mutator-context ((plan claimore-collector) id)
   (claimore-register-nursery plan (make-claimore-nursery id)))
-(defmethod policy-collect-minor ((pol claimore-policy) plan roots &key owner)
-  (cond
-    (owner (claimore-collect-nursery plan owner roots :mode :auto))
-    ((%cp-nurseries pol)
-     (dolist (n (%cp-nurseries pol))
-       (let ((peeled (%nursery-mgc plan n roots)))
-         (when (zerop peeled) (%nursery-ovc plan n roots)))))
-    (t (claimore-collect-mature plan roots))))
+(defmethod collector-collect-minor ((plan claimore-collector) roots &key owner)
+  (if owner
+      (claimore-collect-nursery plan owner roots :mode :auto)
+      (call-next-method)))
+(defmethod collect-body ((plan claimore-collector) roots)
+  (if (%cp-nurseries plan)
+      (dolist (n (%cp-nurseries plan))
+        (let ((peeled (%nursery-mgc plan n roots)))
+          (when (zerop peeled) (%nursery-ovc plan n roots))))
+      (claimore-collect-mature plan roots)))
 
 (defun %claimore-sweep-mature-swiss-cheese (plan roots)
   "Hard-tail OOM / Swiss-cheese line-sweep fallback when whole-block reclaim leaves <= 2 free blocks."
   (let* ((space (plan-mature plan))
          (model (collector-model plan))
-         (pol (plan-policy plan))
+         (pol plan)
          (conds (plan-conditionals plan))
          (pub-roots (%cp-published-roots pol))
          (base (allocator-base space))
@@ -1175,8 +1177,8 @@ Rejects non-:MATURE blocks and preserves VICTIM-BLOCK intact on partial OOM."
           (declare (dynamic-extent #'keep-pub-p))
           (participant-retire-dead pub-roots #'keep-pub-p))))))
 
-(defmethod policy-collect-major ((pol claimore-policy) plan roots)
-  (dolist (n (%cp-nurseries pol))
+(defmethod collect-major-body ((plan claimore-collector) roots)
+  (dolist (n (%cp-nurseries plan))
     (%nursery-ovc plan n roots))
   (claimore-collect-mature plan roots)
   (when (<= (sb-space-free-count (plan-mature plan)) 2)

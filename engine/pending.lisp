@@ -29,21 +29,23 @@ smaller proven frontier may supply its own work storage explicitly."))
 (defmethod make-pending-storage ((allocator allocator))
   (make-pending-stack (allocation-capacity allocator)))
 
-(defun check-pending-role (collector storage allocators &key (minimum 0))
+(defgeneric check-pending-role (collector storage allocators &key minimum))
+(defmethod check-pending-role ((collector collector) (storage pending-storage) allocators &key (minimum 0))
   (let ((domain (collector-domain collector)))
-    (unless (and (typep storage 'pending-storage)
-                 (>= (pending-capacity storage) minimum)
+    (unless (and (>= (pending-capacity storage) minimum)
                  (or (null (slot-value storage 'domain)) (eq domain (slot-value storage 'domain)))
                  (every (lambda (allocator) (eq t (pending-covers-p storage allocator))) allocators))
       (error "Pending storage lacks coverage, capacity, or shares another protection domain"))
     (setf (slot-value storage 'domain) domain)
     storage))
+(defmethod check-pending-role (collector storage allocators &key minimum)
+  (declare (ignore collector storage allocators minimum))
+  (error "Pending storage lacks coverage, capacity, or shares another protection domain"))
 
-;;; Unified fixed-array LIFO work buffer (with fast SIMPLE-VECTOR path and
-;;; compatibility support for rank-one non-simple VECTOR backings).
+;;; Unified fixed SIMPLE-VECTOR LIFO work buffer.
 (defclass work-buffer (pending-storage)
-  ((values :type vector :initarg :values)
-   (count :type (and fixnum (integer 0 *)) :initform 0)))
+  ((values :type simple-vector :initarg :values)
+   (count  :type (and fixnum (integer 0 *)) :initform 0)))
 
 (defclass pending-stack (work-buffer) ())
 
@@ -58,58 +60,35 @@ smaller proven frontier may supply its own work storage explicitly."))
   (make-instance 'pending-stack :values (make-array capacity :initial-element nil)))
 
 (defmethod pending-capacity ((buffer work-buffer))
-  (let ((values (slot-value buffer 'values)))
-    (if (typep values 'simple-vector)
-        (length (the simple-vector values))
-        (length (the vector values)))))
+  (length (the simple-vector (slot-value buffer 'values))))
 
 (defmethod pending-covers-p ((buffer work-buffer) (allocator allocator)) t)
 
 (defmethod reset-pending ((buffer work-buffer))
-  ;; Discarded native scan references must stop being roots too. A normally
-  ;; drained buffer has count zero, so this does no capacity-wide clearing.
   (let ((count (slot-value buffer 'count))
-        (values (slot-value buffer 'values)))
-    (declare (type fixnum count))
-    (if (typep values 'simple-vector)
-        (let ((sv values))
-          (declare (type simple-vector sv))
-          (dotimes (index count) (setf (svref sv index) nil)))
-        (dotimes (index count) (setf (aref values index) nil)))
+        (sv (slot-value buffer 'values)))
+    (declare (type fixnum count) (type simple-vector sv))
+    (dotimes (index count) (setf (svref sv index) nil))
     (setf (slot-value buffer 'count) 0)))
 
 (defmethod push-pending ((buffer work-buffer) reference address)
   (declare (ignore address))
   (let ((count (slot-value buffer 'count))
-        (values (slot-value buffer 'values)))
-    (declare (type fixnum count))
-    (if (typep values 'simple-vector)
-        (let ((sv values))
-          (declare (type simple-vector sv))
-          (when (= count (length sv)) (error "Admitted work buffer capacity exhausted"))
-          (setf (svref sv count) reference
-                (slot-value buffer 'count) (1+ count)))
-        (progn
-          (when (= count (length values)) (error "Admitted pending capacity exhausted"))
-          (setf (aref values count) reference
-                (slot-value buffer 'count) (1+ count))))))
+        (sv (slot-value buffer 'values)))
+    (declare (type fixnum count) (type simple-vector sv))
+    (when (= count (length sv)) (error "Admitted work buffer capacity exhausted"))
+    (setf (svref sv count) reference
+          (slot-value buffer 'count) (1+ count))))
 
 (defmethod pop-pending ((buffer work-buffer))
   (let ((count (slot-value buffer 'count))
-        (values (slot-value buffer 'values)))
-    (declare (type fixnum count))
+        (sv (slot-value buffer 'values)))
+    (declare (type fixnum count) (type simple-vector sv))
     (if (zerop count)
         (values nil nil)
-        (let ((index (1- count)))
+        (let* ((index (1- count))
+               (reference (svref sv index)))
           (declare (type fixnum index))
-          (if (typep values 'simple-vector)
-              (let* ((sv values)
-                     (reference (svref sv index)))
-                (declare (type simple-vector sv))
-                (setf (slot-value buffer 'count) index
-                      (svref sv index) nil)
-                (values reference t))
-              (let ((reference (aref values index)))
-                (setf (slot-value buffer 'count) index
-                      (aref values index) nil)
-                (values reference t)))))))
+          (setf (slot-value buffer 'count) index
+                (svref sv index) nil)
+          (values reference t)))))

@@ -37,7 +37,7 @@
    ;; 2D relational & slicing
    #:stratum-rows #:stratum-columns
    #:stratum-edge-ref #:stratum-clear-row
-   #:stratum-slice #:make-stratum-slice-view
+   #:stratum-slice #:make-stratum-slice-view #:require-matrix-slice-view
    #:stratum-slice-source #:stratum-slice-row #:stratum-slice-word-offset
    #:bitmatrix-set-edge #:bitmatrix-edge-p #:bitmatrix-clear-row
    #:bitmatrix-row-slice #:bitmatrix-map-row #:bitmatrix-map-column

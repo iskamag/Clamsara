@@ -1055,15 +1055,19 @@ Operates directly on packed u64 words with zero generic dispatch and zero bignum
 ;;; ---------------------------------------------------------------------------
 ;;; 4. Raw 64-Bit MEMORY-SPACE VA Backings (Bit, Byte, Word, Sparse Paged Word)
 ;;; ---------------------------------------------------------------------------
-(defun %check-va-table-geometry (space table-base table-bytes)
-  (unless (and (typep space 'memory-space)
-               (typep table-base '(unsigned-byte 64))
+(defgeneric %check-va-table-geometry (space table-base table-bytes))
+(defmethod %check-va-table-geometry ((space memory-space) table-base table-bytes)
+  (declare (ignore space))
+  (unless (and (typep table-base '(unsigned-byte 64))
                (typep table-bytes '(unsigned-byte 64))
                (plusp table-bytes)
                (<= (+ table-base table-bytes) +u64-space-limit+)
                (zerop (logand table-base 7))
                (zerop (logand table-bytes 7)))
     (error 'stratum-contract-error :message "Invalid VA stratum table geometry")))
+(defmethod %check-va-table-geometry (space table-base table-bytes)
+  (declare (ignore space table-base table-bytes))
+  (error 'stratum-contract-error :message "Invalid VA stratum table geometry"))
 
 (defun %va-zero-table (space base bytes)
   (zero-memory-range space base bytes))
@@ -1922,11 +1926,7 @@ Stops at fixed point L_{k+1} = L_k or MAX-PASSES. Zero dynamic allocation."
              (type (unsigned-byte 64) tail-mask))
     (unless (= n (stratum-columns matrix))
       (error 'stratum-contract-error :stratum matrix :message "Peel requires a square bitmatrix"))
-    (when slice-view
-      (unless (and (typep slice-view 'stratum-slice-view)
-                   (eq (stratum-slice-source slice-view) matrix))
-        (error 'stratum-contract-error :stratum matrix
-               :message "SLICE-VIEW does not belong to this bitmatrix")))
+    (require-matrix-slice-view matrix slice-view)
     (when (or (stratum-shared-p out-bits) (stratum-shared-p scratch-bits))
       (error 'stratum-contract-error :stratum matrix
              :message "BITMATRIX-PEEL-LIVE-SET! requires collector-private OUT-BITS and SCRATCH-BITS"))
@@ -2118,12 +2118,15 @@ Stops at fixed point L_{k+1} = L_k or MAX-PASSES. Zero dynamic allocation."
   ((front :type stratum :initarg :front :accessor pair-front)
    (back  :type stratum :initarg :back  :accessor pair-back)))
 
-(defun make-double-buffered-stratum-pair (front back)
-  (unless (and (typep front 'stratum) (typep back 'stratum)
-               (not (eq front back))
+(defgeneric make-double-buffered-stratum-pair (front back))
+(defmethod make-double-buffered-stratum-pair ((front stratum) (back stratum))
+  (unless (and (not (eq front back))
                (= (stratum-cell-count front) (stratum-cell-count back)))
     (error 'stratum-contract-error :message "Double-buffered pair requires two distinct matching strata"))
   (make-instance 'double-buffered-stratum-pair :front front :back back))
+(defmethod make-double-buffered-stratum-pair (front back)
+  (declare (ignore front back))
+  (error 'stratum-contract-error :message "Double-buffered pair requires two distinct matching strata"))
 
 (defmacro %define-pair-front-delegators (&rest methods)
   `(progn
@@ -2325,13 +2328,16 @@ Stops at fixed point L_{k+1} = L_k or MAX-PASSES. Zero dynamic allocation."
    (bit-position :type (integer 0 63) :initarg :bit-position :reader %ihs-bit-position)
    (cells        :type (and fixnum (integer 1 *)) :initarg :cells :reader stratum-cell-count)))
 
-(defun make-inline-header-stratum (model indexer bit-position &key (phase :open))
-  (unless (and (typep indexer 'granule-indexer)
-               (typep bit-position '(integer 0 63)))
+(defgeneric make-inline-header-stratum (model indexer bit-position &key phase))
+(defmethod make-inline-header-stratum (model (indexer granule-indexer) bit-position &key (phase :open))
+  (unless (typep bit-position '(integer 0 63))
     (error 'stratum-contract-error :message "INLINE-HEADER-STRATUM requires GRANULE-INDEXER and bit 0..63"))
   (make-instance 'inline-header-stratum
                  :model model :indexer indexer :bit-position bit-position
                  :cells (indexer-granule-count indexer) :phase phase))
+(defmethod make-inline-header-stratum (model indexer bit-position &key phase)
+  (declare (ignore model indexer bit-position phase))
+  (error 'stratum-contract-error :message "INLINE-HEADER-STRATUM requires GRANULE-INDEXER and bit 0..63"))
 
 (defmethod stratum-charge ((s inline-header-stratum)) 0)
 (defmethod stratum-ref ((s inline-header-stratum) index)

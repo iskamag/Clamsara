@@ -30,7 +30,7 @@
    ;; Generic Axis Composition & Assembly Protocol (ZERO leaf-family builders!)
    #:resolve-family-class #:build-collector-plan
    #:axis-build-space #:axis-build-coordination #:axis-build-forwarding
-   #:axis-build-publication #:axis-build-policy
+   #:axis-build-publication #:axis-collector-class #:axis-collector-initargs
    #:axis-publication-write-barriers #:axis-collector-write-barriers
    #:axis-read-barriers #:axis-wire-plan))
 (in-package #:clamsara.families)
@@ -104,7 +104,7 @@
 (defclass axis-concurrency-concurrent-relocate (axis-concurrency) ())
 
 ;;; ---------------------------------------------------------------------------
-;;; Cold Joint-Invariant Admission at FINALIZE-INHERITANCE (Gate 5.2!)
+;;; Declarative Cold Joint-Invariant Admission at FINALIZE-INHERITANCE (Gate 5.2!)
 ;;; ---------------------------------------------------------------------------
 (defun %cpl-has-p (cpl class-name)
   (member (find-class class-name nil) cpl))
@@ -112,130 +112,97 @@
 (defun %count-leaf-axes (cpl leaf-names)
   (loop for sym in leaf-names count (%cpl-has-p cpl sym)))
 
+(defparameter *barrier-leaf-axes*
+  '(axis-barrier-none axis-barrier-card axis-barrier-satb
+    axis-barrier-claimore-source axis-barrier-lvb axis-barrier-lxr-coalescing))
+
+(defparameter *exclusive-axis-groups*
+  '(("AXIS-STRUCTURE"   (axis-structure-contiguous axis-structure-freelist
+                         axis-structure-immix axis-structure-regions axis-structure-superblock))
+    ("AXIS-NURSERY"     (axis-nursery-none axis-nursery-bump-copy
+                         axis-nursery-region-young axis-nursery-claimore-ovc-mgc))
+    ("AXIS-RECLAIM"     (axis-reclaim-trace axis-reclaim-rc-backup-trace
+                         axis-reclaim-claimore-worklist))
+    ("AXIS-MOVING"      (axis-moving-none axis-moving-stw-copy axis-moving-stw-evacuate
+                         axis-moving-concurrent-relocate axis-moving-triaged-map-move))
+    ("AXIS-SCOPE"       (axis-scope-global axis-scope-strong-dlg axis-scope-dlg-r))
+    ("AXIS-CONCURRENCY" (axis-concurrency-stw axis-concurrency-concurrent-mark
+                         axis-concurrency-concurrent-relocate))))
+
+(defun %eval-axis-expr (cpl expr)
+  (cond ((symbolp expr) (%cpl-has-p cpl expr))
+        ((eq (car expr) 'not) (not (%eval-axis-expr cpl (cadr expr))))
+        ((eq (car expr) 'and) (every (lambda (sub) (%eval-axis-expr cpl sub)) (cdr expr)))
+        ((eq (car expr) 'or) (some (lambda (sub) (%eval-axis-expr cpl sub)) (cdr expr)))
+        ((eq (car expr) 'sole-barrier) (= 1 (%count-leaf-axes cpl *barrier-leaf-axes*)))
+        (t (error "Unknown axis law expression: ~S" expr))))
+
+;;; Joint compatibility laws: (when-expr must-hold-expr message)
+(defparameter *axis-compatibility-laws*
+  '((axis-moving-concurrent-relocate
+     (and axis-structure-regions axis-nursery-none axis-barrier-lvb (sole-barrier)
+          axis-scope-global axis-concurrency-concurrent-relocate)
+     "AXIS-MOVING-CONCURRENT-RELOCATE requires AXIS-STRUCTURE-REGIONS, AXIS-NURSERY-NONE, sole AXIS-BARRIER-LVB, AXIS-SCOPE-GLOBAL, and AXIS-CONCURRENCY-CONCURRENT-RELOCATE")
+    ((and axis-structure-regions (not axis-moving-concurrent-relocate))
+     (and axis-nursery-region-young axis-barrier-card axis-barrier-satb
+          axis-moving-stw-evacuate axis-concurrency-concurrent-mark)
+     "AXIS-STRUCTURE-REGIONS (non-C4) requires AXIS-NURSERY-REGION-YOUNG, AXIS-BARRIER-CARD, AXIS-BARRIER-SATB, AXIS-MOVING-STW-EVACUATE, and AXIS-CONCURRENCY-CONCURRENT-MARK")
+    (axis-concurrency-concurrent-relocate axis-moving-concurrent-relocate
+     "AXIS-CONCURRENCY-CONCURRENT-RELOCATE requires AXIS-MOVING-CONCURRENT-RELOCATE")
+    (axis-barrier-lvb axis-moving-concurrent-relocate
+     "AXIS-BARRIER-LVB requires AXIS-MOVING-CONCURRENT-RELOCATE")
+    (axis-nursery-region-young axis-structure-regions
+     "AXIS-NURSERY-REGION-YOUNG requires AXIS-STRUCTURE-REGIONS")
+    (axis-nursery-bump-copy axis-structure-immix
+     "AXIS-NURSERY-BUMP-COPY requires AXIS-STRUCTURE-IMMIX")
+    (axis-moving-triaged-map-move axis-structure-superblock
+     "AXIS-MOVING-TRIAGED-MAP-MOVE requires AXIS-STRUCTURE-SUPERBLOCK")
+    (axis-reclaim-claimore-worklist (and axis-structure-superblock axis-barrier-claimore-source)
+     "AXIS-RECLAIM-CLAIMORE-WORKLIST requires AXIS-STRUCTURE-SUPERBLOCK and AXIS-BARRIER-CLAIMORE-SOURCE")
+    (axis-nursery-claimore-ovc-mgc (and axis-structure-superblock (not axis-scope-global))
+     "AXIS-NURSERY-CLAIMORE-OVC-MGC requires AXIS-STRUCTURE-SUPERBLOCK and a publication scope")
+    (axis-reclaim-rc-backup-trace
+     (and axis-barrier-lxr-coalescing axis-barrier-satb axis-structure-immix
+          axis-scope-global axis-moving-stw-evacuate axis-concurrency-concurrent-mark)
+     "AXIS-RECLAIM-RC-BACKUP-TRACE requires AXIS-BARRIER-LXR-COALESCING, AXIS-BARRIER-SATB, AXIS-STRUCTURE-IMMIX, AXIS-SCOPE-GLOBAL, AXIS-MOVING-STW-EVACUATE, and AXIS-CONCURRENCY-CONCURRENT-MARK")
+    (axis-barrier-none (sole-barrier)
+     "AXIS-BARRIER-NONE cannot be combined with active barrier axes")
+    (axis-barrier-claimore-source axis-structure-superblock
+     "AXIS-BARRIER-CLAIMORE-SOURCE requires AXIS-STRUCTURE-SUPERBLOCK")
+    (axis-structure-superblock
+     (and axis-reclaim-claimore-worklist axis-barrier-claimore-source
+          axis-moving-triaged-map-move (not axis-scope-global))
+     "AXIS-STRUCTURE-SUPERBLOCK requires AXIS-RECLAIM-CLAIMORE-WORKLIST, AXIS-BARRIER-CLAIMORE-SOURCE, AXIS-MOVING-TRIAGED-MAP-MOVE, and a publication scope")
+    (axis-barrier-lxr-coalescing axis-reclaim-rc-backup-trace
+     "AXIS-BARRIER-LXR-COALESCING requires AXIS-RECLAIM-RC-BACKUP-TRACE")
+    ((and axis-structure-immix axis-reclaim-trace) axis-nursery-bump-copy
+     "AXIS-STRUCTURE-IMMIX with AXIS-RECLAIM-TRACE requires AXIS-NURSERY-BUMP-COPY")
+    (axis-structure-contiguous
+     (and axis-moving-stw-copy axis-nursery-none axis-reclaim-trace
+          axis-barrier-none axis-scope-global axis-concurrency-stw)
+     "AXIS-STRUCTURE-CONTIGUOUS requires STW global non-barrier copying trace axes")
+    (axis-structure-freelist
+     (and axis-moving-none axis-nursery-none axis-reclaim-trace
+          axis-barrier-none axis-scope-global axis-concurrency-stw)
+     "AXIS-STRUCTURE-FREELIST requires STW global non-moving non-barrier trace axes")
+    (axis-nursery-bump-copy
+     (and axis-reclaim-trace axis-moving-stw-evacuate axis-barrier-card
+          axis-scope-global axis-concurrency-stw)
+     "AXIS-NURSERY-BUMP-COPY requires STW global evacuating card-barrier trace axes")))
+
 (defmethod closer-mop:finalize-inheritance :after ((class family-class))
   (let ((cpl (closer-mop:class-precedence-list class))
         (name (class-name class)))
-    (flet ((reject (msg)
-             (error 'clamsara-admission-error :family name :message msg)))
-      ;; Exactly one concrete choice for each of the 6 exclusive axes, and >= 1 barrier axis
-      (unless (= 1 (%count-leaf-axes cpl '(axis-structure-contiguous axis-structure-freelist
-                                           axis-structure-immix axis-structure-regions
-                                           axis-structure-superblock)))
-        (reject "Family must specify exactly one AXIS-STRUCTURE mixin"))
-      (unless (= 1 (%count-leaf-axes cpl '(axis-nursery-none axis-nursery-bump-copy
-                                           axis-nursery-region-young axis-nursery-claimore-ovc-mgc)))
-        (reject "Family must specify exactly one AXIS-NURSERY mixin"))
-      (unless (= 1 (%count-leaf-axes cpl '(axis-reclaim-trace axis-reclaim-rc-backup-trace
-                                           axis-reclaim-claimore-worklist)))
-        (reject "Family must specify exactly one AXIS-RECLAIM mixin"))
-      (unless (= 1 (%count-leaf-axes cpl '(axis-moving-none axis-moving-stw-copy
-                                           axis-moving-stw-evacuate axis-moving-concurrent-relocate
-                                           axis-moving-triaged-map-move)))
-        (reject "Family must specify exactly one AXIS-MOVING mixin"))
-      (unless (plusp (%count-leaf-axes cpl '(axis-barrier-none axis-barrier-card axis-barrier-satb
-                                             axis-barrier-claimore-source axis-barrier-lvb
-                                             axis-barrier-lxr-coalescing)))
+    (flet ((reject (msg) (error 'clamsara-admission-error :family name :message msg)))
+      (dolist (group *exclusive-axis-groups*)
+        (unless (= 1 (%count-leaf-axes cpl (second group)))
+          (reject (format nil "Family must specify exactly one ~A mixin" (first group)))))
+      (unless (plusp (%count-leaf-axes cpl *barrier-leaf-axes*))
         (reject "Family must specify at least one AXIS-BARRIER mixin"))
-      (unless (= 1 (%count-leaf-axes cpl '(axis-scope-global axis-scope-strong-dlg axis-scope-dlg-r)))
-        (reject "Family must specify exactly one AXIS-SCOPE mixin"))
-      (unless (= 1 (%count-leaf-axes cpl '(axis-concurrency-stw axis-concurrency-concurrent-mark
-                                           axis-concurrency-concurrent-relocate)))
-        (reject "Family must specify exactly one AXIS-CONCURRENCY mixin"))
-      ;; Joint compatibility laws (paper-v21/amop-family-metaclasses.md §3)
-      (when (and (%cpl-has-p cpl 'axis-moving-concurrent-relocate)
-                 (not (and (%cpl-has-p cpl 'axis-structure-regions)
-                           (%cpl-has-p cpl 'axis-nursery-none)
-                           (%cpl-has-p cpl 'axis-barrier-lvb)
-                           (= 1 (%count-leaf-axes cpl '(axis-barrier-none axis-barrier-card axis-barrier-satb
-                                                        axis-barrier-claimore-source axis-barrier-lvb
-                                                        axis-barrier-lxr-coalescing)))
-                           (%cpl-has-p cpl 'axis-scope-global)
-                           (%cpl-has-p cpl 'axis-concurrency-concurrent-relocate))))
-        (reject "AXIS-MOVING-CONCURRENT-RELOCATE requires AXIS-STRUCTURE-REGIONS, AXIS-NURSERY-NONE, sole AXIS-BARRIER-LVB, AXIS-SCOPE-GLOBAL, and AXIS-CONCURRENCY-CONCURRENT-RELOCATE"))
-      (when (and (%cpl-has-p cpl 'axis-structure-regions)
-                 (not (%cpl-has-p cpl 'axis-moving-concurrent-relocate))
-                 (not (and (%cpl-has-p cpl 'axis-nursery-region-young)
-                           (%cpl-has-p cpl 'axis-barrier-card)
-                           (%cpl-has-p cpl 'axis-barrier-satb)
-                           (%cpl-has-p cpl 'axis-moving-stw-evacuate)
-                           (%cpl-has-p cpl 'axis-concurrency-concurrent-mark))))
-        (reject "AXIS-STRUCTURE-REGIONS (non-C4) requires AXIS-NURSERY-REGION-YOUNG, AXIS-BARRIER-CARD, AXIS-BARRIER-SATB, AXIS-MOVING-STW-EVACUATE, and AXIS-CONCURRENCY-CONCURRENT-MARK"))
-      (when (and (%cpl-has-p cpl 'axis-concurrency-concurrent-relocate)
-                 (not (%cpl-has-p cpl 'axis-moving-concurrent-relocate)))
-        (reject "AXIS-CONCURRENCY-CONCURRENT-RELOCATE requires AXIS-MOVING-CONCURRENT-RELOCATE"))
-      (when (and (%cpl-has-p cpl 'axis-barrier-lvb)
-                 (not (%cpl-has-p cpl 'axis-moving-concurrent-relocate)))
-        (reject "AXIS-BARRIER-LVB requires AXIS-MOVING-CONCURRENT-RELOCATE"))
-      (when (and (%cpl-has-p cpl 'axis-nursery-region-young)
-                 (not (%cpl-has-p cpl 'axis-structure-regions)))
-        (reject "AXIS-NURSERY-REGION-YOUNG requires AXIS-STRUCTURE-REGIONS"))
-      (when (and (%cpl-has-p cpl 'axis-nursery-bump-copy)
-                 (not (%cpl-has-p cpl 'axis-structure-immix)))
-        (reject "AXIS-NURSERY-BUMP-COPY requires AXIS-STRUCTURE-IMMIX"))
-      (when (and (%cpl-has-p cpl 'axis-moving-triaged-map-move)
-                 (not (%cpl-has-p cpl 'axis-structure-superblock)))
-        (reject "AXIS-MOVING-TRIAGED-MAP-MOVE requires AXIS-STRUCTURE-SUPERBLOCK"))
-      (when (and (%cpl-has-p cpl 'axis-reclaim-claimore-worklist)
-                 (not (and (%cpl-has-p cpl 'axis-structure-superblock)
-                           (%cpl-has-p cpl 'axis-barrier-claimore-source))))
-        (reject "AXIS-RECLAIM-CLAIMORE-WORKLIST requires AXIS-STRUCTURE-SUPERBLOCK and AXIS-BARRIER-CLAIMORE-SOURCE"))
-      (when (and (%cpl-has-p cpl 'axis-nursery-claimore-ovc-mgc)
-                 (not (and (%cpl-has-p cpl 'axis-structure-superblock)
-                           (not (%cpl-has-p cpl 'axis-scope-global)))))
-        (reject "AXIS-NURSERY-CLAIMORE-OVC-MGC requires AXIS-STRUCTURE-SUPERBLOCK and a publication scope (e.g. AXIS-SCOPE-DLG-R or AXIS-SCOPE-STRONG-DLG)"))
-      (when (and (%cpl-has-p cpl 'axis-reclaim-rc-backup-trace)
-                 (not (and (%cpl-has-p cpl 'axis-barrier-lxr-coalescing)
-                           (%cpl-has-p cpl 'axis-barrier-satb)
-                           (%cpl-has-p cpl 'axis-structure-immix)
-                           (%cpl-has-p cpl 'axis-scope-global)
-                           (%cpl-has-p cpl 'axis-moving-stw-evacuate)
-                           (%cpl-has-p cpl 'axis-concurrency-concurrent-mark))))
-        (reject "AXIS-RECLAIM-RC-BACKUP-TRACE requires AXIS-BARRIER-LXR-COALESCING, AXIS-BARRIER-SATB, AXIS-STRUCTURE-IMMIX, AXIS-SCOPE-GLOBAL, AXIS-MOVING-STW-EVACUATE, and AXIS-CONCURRENCY-CONCURRENT-MARK"))
-      (when (and (%cpl-has-p cpl 'axis-barrier-none)
-                 (> (%count-leaf-axes cpl '(axis-barrier-none axis-barrier-card axis-barrier-satb
-                                            axis-barrier-claimore-source axis-barrier-lvb
-                                            axis-barrier-lxr-coalescing))
-                    1))
-        (reject "AXIS-BARRIER-NONE cannot be combined with active barrier axes"))
-      (when (and (%cpl-has-p cpl 'axis-barrier-claimore-source)
-                 (not (%cpl-has-p cpl 'axis-structure-superblock)))
-        (reject "AXIS-BARRIER-CLAIMORE-SOURCE requires AXIS-STRUCTURE-SUPERBLOCK"))
-      (when (and (%cpl-has-p cpl 'axis-structure-superblock)
-                 (not (and (%cpl-has-p cpl 'axis-reclaim-claimore-worklist)
-                           (%cpl-has-p cpl 'axis-barrier-claimore-source)
-                           (%cpl-has-p cpl 'axis-moving-triaged-map-move)
-                           (not (%cpl-has-p cpl 'axis-scope-global)))))
-        (reject "AXIS-STRUCTURE-SUPERBLOCK requires AXIS-RECLAIM-CLAIMORE-WORKLIST, AXIS-BARRIER-CLAIMORE-SOURCE, AXIS-MOVING-TRIAGED-MAP-MOVE, and a publication scope (not AXIS-SCOPE-GLOBAL)"))
-      (when (and (%cpl-has-p cpl 'axis-barrier-lxr-coalescing)
-                 (not (%cpl-has-p cpl 'axis-reclaim-rc-backup-trace)))
-        (reject "AXIS-BARRIER-LXR-COALESCING requires AXIS-RECLAIM-RC-BACKUP-TRACE"))
-      (when (and (%cpl-has-p cpl 'axis-structure-immix)
-                 (%cpl-has-p cpl 'axis-reclaim-trace)
-                 (not (%cpl-has-p cpl 'axis-nursery-bump-copy)))
-        (reject "AXIS-STRUCTURE-IMMIX with AXIS-RECLAIM-TRACE requires AXIS-NURSERY-BUMP-COPY"))
-      (when (and (%cpl-has-p cpl 'axis-structure-contiguous)
-                 (not (and (%cpl-has-p cpl 'axis-moving-stw-copy)
-                           (%cpl-has-p cpl 'axis-nursery-none)
-                           (%cpl-has-p cpl 'axis-reclaim-trace)
-                           (%cpl-has-p cpl 'axis-barrier-none)
-                           (%cpl-has-p cpl 'axis-scope-global)
-                           (%cpl-has-p cpl 'axis-concurrency-stw))))
-        (reject "AXIS-STRUCTURE-CONTIGUOUS requires STW global non-barrier copying trace axes"))
-      (when (and (%cpl-has-p cpl 'axis-structure-freelist)
-                 (not (and (%cpl-has-p cpl 'axis-moving-none)
-                           (%cpl-has-p cpl 'axis-nursery-none)
-                           (%cpl-has-p cpl 'axis-reclaim-trace)
-                           (%cpl-has-p cpl 'axis-barrier-none)
-                           (%cpl-has-p cpl 'axis-scope-global)
-                           (%cpl-has-p cpl 'axis-concurrency-stw))))
-        (reject "AXIS-STRUCTURE-FREELIST requires STW global non-moving non-barrier trace axes"))
-      (when (and (%cpl-has-p cpl 'axis-nursery-bump-copy)
-                 (not (and (%cpl-has-p cpl 'axis-reclaim-trace)
-                           (%cpl-has-p cpl 'axis-moving-stw-evacuate)
-                           (%cpl-has-p cpl 'axis-barrier-card)
-                           (%cpl-has-p cpl 'axis-scope-global)
-                           (%cpl-has-p cpl 'axis-concurrency-stw))))
-        (reject "AXIS-NURSERY-BUMP-COPY requires STW global evacuating card-barrier trace axes")))))
+      (dolist (law *axis-compatibility-laws*)
+        (when (and (%eval-axis-expr cpl (first law))
+                   (not (%eval-axis-expr cpl (second law))))
+          (reject (third law)))))))
 
 (defmacro deffamily (name axes &optional docstring)
   "Declare a composable Clamsara v21 collector family validated at FINALIZE-INHERITANCE."
@@ -419,26 +386,33 @@ and VALIDATE-COMPONENT, and assemble the composable v21 COLLECTOR-PLAN."
 (defmethod axis-build-publication ((f collector-family) space domain &key &allow-other-keys)
   (declare (ignore f space domain)) (values nil nil))
 
-(defgeneric axis-build-policy (family space coord pub-roots read-barrier &key &allow-other-keys)
-  (:documentation "Construct the collector policy component for FAMILY's reclaim/scope/moving axes."))
+(defgeneric axis-collector-class (family)
+  (:documentation "Return the concrete COLLECTOR-PLAN subclass for FAMILY's axes."))
 
-(defgeneric axis-publication-write-barriers (family space policy pub-roots &key &allow-other-keys)
+(defgeneric axis-collector-initargs (family space coord pub-roots read-barrier &key &allow-other-keys)
+  (:method-combination append)
+  (:documentation "Collect extra MAKE-INSTANCE initargs for FAMILY's concrete COLLECTOR-PLAN subclass."))
+(defmethod axis-collector-initargs append ((f collector-family) space coord pub-roots read-barrier
+                                           &key &allow-other-keys)
+  (declare (ignore f space coord pub-roots read-barrier)) nil)
+
+(defgeneric axis-publication-write-barriers (family space pub-roots &key &allow-other-keys)
   (:method-combination append)
   (:documentation "Ordered list of scope/publication write barriers (run BEFORE collector write barriers)."))
-(defmethod axis-publication-write-barriers append ((f collector-family) space policy pub-roots &key &allow-other-keys)
-  (declare (ignore f space policy pub-roots)) nil)
+(defmethod axis-publication-write-barriers append ((f collector-family) space pub-roots &key &allow-other-keys)
+  (declare (ignore f space pub-roots)) nil)
 
-(defgeneric axis-collector-write-barriers (family space policy coord &key &allow-other-keys)
+(defgeneric axis-collector-write-barriers (family space coord &key &allow-other-keys)
   (:method-combination append)
   (:documentation "Ordered list of collector write barriers contributed by FAMILY's barrier axes."))
-(defmethod axis-collector-write-barriers append ((f collector-family) space policy coord &key &allow-other-keys)
-  (declare (ignore f space policy coord)) nil)
+(defmethod axis-collector-write-barriers append ((f collector-family) space coord &key &allow-other-keys)
+  (declare (ignore f space coord)) nil)
 
-(defgeneric axis-read-barriers (family space policy domain pub-roots read-barrier &key &allow-other-keys)
+(defgeneric axis-read-barriers (family space domain pub-roots read-barrier &key &allow-other-keys)
   (:method-combination append)
   (:documentation "Ordered list of read barriers contributed by FAMILY's scope/barrier axes."))
-(defmethod axis-read-barriers append ((f collector-family) space policy domain pub-roots read-barrier &key &allow-other-keys)
-  (declare (ignore f space policy domain pub-roots read-barrier)) nil)
+(defmethod axis-read-barriers append ((f collector-family) space domain pub-roots read-barrier &key &allow-other-keys)
+  (declare (ignore f space domain pub-roots read-barrier)) nil)
 
 (defgeneric axis-wire-plan (family plan write-bar read-bar &key &allow-other-keys)
   (:method-combination progn)
@@ -505,54 +479,54 @@ and VALIDATE-COMPONENT, and assemble the composable v21 COLLECTOR-PLAN."
          (rb (make-dlg-r-read-barrier space pub-roots :domain (as-epoch-domain domain))))
     (values pub-roots rb)))
 
-;;; Policy axis methods (dispatched strictly on disjoint AXIS-STRUCTURE-* / sub-axes!)
-(defmethod axis-build-policy ((f axis-structure-superblock) space coord pub-roots read-barrier
-                              &key (stale-threshold 4) &allow-other-keys)
-  (declare (ignore f))
-  (make-claimore-policy :published-roots pub-roots :read-barrier read-barrier
-                        :space space :coord coord :stale-threshold stale-threshold))
+;;; Concrete Collector Class & Initargs Selection (Direct COLLECTOR-PLAN Subclasses!)
+(defmethod axis-collector-class ((f axis-structure-superblock)) 'claimore-collector)
+(defmethod axis-collector-class ((f axis-reclaim-rc-backup-trace)) 'lxr-collector)
+(defgeneric %axis-region-collector-class (family))
+(defmethod %axis-region-collector-class ((f axis-scope-global)) 'g1-collector)
+(defmethod %axis-region-collector-class ((f axis-scope-strong-dlg)) 'iso-collector)
+(defmethod %axis-region-collector-class ((f axis-scope-dlg-r)) 'iso-collector)
+(defmethod %axis-region-collector-class :around ((f axis-moving-concurrent-relocate)) 'c4-collector)
+(defmethod axis-collector-class ((f axis-structure-regions)) (%axis-region-collector-class f))
 
-(defmethod axis-build-policy ((f axis-reclaim-rc-backup-trace) space coord pub-roots read-barrier
-                              &key &allow-other-keys)
+(defmethod axis-collector-initargs append ((f axis-structure-superblock) space coord pub-roots read-barrier
+                                           &key (stale-threshold 4) &allow-other-keys)
   (declare (ignore f coord pub-roots read-barrier))
-  (make-lxr-policy space))
+  (claimore-collector-initargs :space space :stale-threshold stale-threshold))
 
-(defgeneric %axis-build-region-policy (family space pub-roots read-barrier &key &allow-other-keys))
-(defmethod %axis-build-region-policy ((f axis-scope-global) space pub-roots read-barrier
-                                      &key (tenuring-threshold 2) (mixed-live-percent 80) &allow-other-keys)
-  (declare (ignore f pub-roots read-barrier))
-  (make-g1-policy space :tenuring-threshold tenuring-threshold :mixed-live-percent mixed-live-percent))
-(defmethod %axis-build-region-policy ((f axis-scope-strong-dlg) space pub-roots read-barrier
-                                      &key (tenuring-threshold 2) (mixed-live-percent 80) &allow-other-keys)
-  (declare (ignore f pub-roots read-barrier))
-  (make-iso-policy space :tenuring-threshold tenuring-threshold :mixed-live-percent mixed-live-percent))
-(defmethod %axis-build-region-policy ((f axis-scope-dlg-r) space pub-roots read-barrier
-                                      &key (tenuring-threshold 2) (mixed-live-percent 80) &allow-other-keys)
-  (declare (ignore f))
-  (make-iso-policy space :tenuring-threshold tenuring-threshold :mixed-live-percent mixed-live-percent
-                         :published-roots pub-roots :read-barrier read-barrier))
-(defmethod %axis-build-region-policy :around ((f axis-moving-concurrent-relocate) space pub-roots read-barrier
-                                              &key (reloc-live-percent 80) &allow-other-keys)
-  (declare (ignore f pub-roots read-barrier))
-  (make-c4-policy space :reloc-live-percent reloc-live-percent))
+(defmethod axis-collector-initargs append ((f axis-reclaim-rc-backup-trace) space coord pub-roots read-barrier
+                                           &key &allow-other-keys)
+  (declare (ignore f coord pub-roots read-barrier))
+  (lxr-collector-initargs space))
 
-(defmethod axis-build-policy ((f axis-structure-regions) space coord pub-roots read-barrier
-                              &rest args &key &allow-other-keys)
-  (declare (ignore coord))
-  (apply #'%axis-build-region-policy f space pub-roots read-barrier args))
+(defmethod axis-collector-initargs append ((f axis-nursery-region-young) space coord pub-roots read-barrier
+                                           &key (tenuring-threshold 2) (mixed-live-percent 80) &allow-other-keys)
+  (declare (ignore f coord pub-roots read-barrier))
+  (g1-collector-initargs space :tenuring-threshold tenuring-threshold
+                               :mixed-live-percent mixed-live-percent))
+
+(defmethod axis-collector-initargs append ((f axis-scope-dlg-r) space coord pub-roots read-barrier
+                                           &key &allow-other-keys)
+  (declare (ignore f space coord))
+  (list :published-roots pub-roots :read-barrier read-barrier))
+
+(defmethod axis-collector-initargs append ((f axis-moving-concurrent-relocate) space coord pub-roots read-barrier
+                                           &key (reloc-live-percent 80) &allow-other-keys)
+  (declare (ignore f coord pub-roots read-barrier))
+  (c4-collector-initargs space :reloc-live-percent reloc-live-percent))
 
 ;;; Orthogonal Write & Read Barrier Contribution Methods (APPEND method combination!)
-(defmethod axis-publication-write-barriers append ((f axis-scope-strong-dlg) space policy pub-roots &key &allow-other-keys)
-  (declare (ignore f policy pub-roots))
+(defmethod axis-publication-write-barriers append ((f axis-scope-strong-dlg) space pub-roots &key &allow-other-keys)
+  (declare (ignore f pub-roots))
   (list (make-strong-dlg-barrier space)))
 
-(defmethod axis-publication-write-barriers append ((f axis-scope-dlg-r) space policy pub-roots &key &allow-other-keys)
-  (declare (ignore f policy))
+(defmethod axis-publication-write-barriers append ((f axis-scope-dlg-r) space pub-roots &key &allow-other-keys)
+  (declare (ignore f))
   (list (make-dlg-r-guard-barrier space pub-roots)))
 
-(defmethod axis-collector-write-barriers append ((f axis-barrier-claimore-source) space policy coord &key &allow-other-keys)
+(defmethod axis-collector-write-barriers append ((f axis-barrier-claimore-source) space coord &key &allow-other-keys)
   (declare (ignore f coord))
-  (list (make-claimore-source-barrier space policy)))
+  (list (make-claimore-source-barrier space)))
 
 (defgeneric %axis-card-barrier-for-space (space coord))
 (defmethod %axis-card-barrier-for-space (space coord)
@@ -560,20 +534,20 @@ and VALIDATE-COMPONENT, and assemble the composable v21 COLLECTOR-PLAN."
 (defmethod %axis-card-barrier-for-space ((space region-space) coord)
   (when coord (list (make-g1-barrier space coord))))
 
-(defmethod axis-collector-write-barriers append ((f axis-barrier-card) space policy coord &key &allow-other-keys)
-  (declare (ignore f policy))
+(defmethod axis-collector-write-barriers append ((f axis-barrier-card) space coord &key &allow-other-keys)
+  (declare (ignore f))
   (%axis-card-barrier-for-space space coord))
 
-(defmethod axis-collector-write-barriers append ((f axis-barrier-lxr-coalescing) space policy coord &key &allow-other-keys)
-  (declare (ignore f policy))
+(defmethod axis-collector-write-barriers append ((f axis-barrier-lxr-coalescing) space coord &key &allow-other-keys)
+  (declare (ignore f))
   (list (make-lxr-coalescing-barrier space coord)))
 
-(defmethod axis-read-barriers append ((f axis-scope-dlg-r) space policy domain pub-roots read-barrier &key &allow-other-keys)
-  (declare (ignore f space policy domain pub-roots))
+(defmethod axis-read-barriers append ((f axis-scope-dlg-r) space domain pub-roots read-barrier &key &allow-other-keys)
+  (declare (ignore f space domain pub-roots))
   (when read-barrier (list read-barrier)))
 
-(defmethod axis-read-barriers append ((f axis-barrier-lvb) space policy domain pub-roots read-barrier &key &allow-other-keys)
-  (declare (ignore f policy domain pub-roots read-barrier))
+(defmethod axis-read-barriers append ((f axis-barrier-lvb) space domain pub-roots read-barrier &key &allow-other-keys)
+  (declare (ignore f domain pub-roots read-barrier))
   (list (make-c4-lvb-barrier space)))
 
 ;;; Plan Wiring Methods (PROGN method combination — pure CLOS, zero TYPEP!)
@@ -587,7 +561,7 @@ and VALIDATE-COMPONENT, and assemble the composable v21 COLLECTOR-PLAN."
 (defmethod axis-wire-plan progn ((f axis-structure-superblock) plan write-bar read-bar &key &allow-other-keys)
   (declare (ignore f write-bar read-bar))
   (setf (clamsara.claimore::%cfp-active-policy (clamsara.claimore::%sbs-pool (plan-mature plan)))
-        (plan-policy plan)))
+        plan))
 
 (defun %compose-write-barrier-stages (stages)
   (cond ((null stages) nil)
@@ -599,7 +573,7 @@ and VALIDATE-COMPONENT, and assemble the composable v21 COLLECTOR-PLAN."
         ((null (cdr stages)) (car stages))
         (t (apply #'make-read-barrier-pipeline stages))))
 
-;;; ONE General Composed Collector Plan Assembler (ZERO leaf-family builders!)
+;;; ONE General Composed Collector Plan Assembler (ZERO wrapper plans, ZERO leaf builders!)
 (defmethod assemble-collector-plan ((f collector-family) model domain
                                     &rest args &key conditionals &allow-other-keys)
   (let* ((space (apply #'axis-build-space f model domain args))
@@ -607,61 +581,53 @@ and VALIDATE-COMPONENT, and assemble the composable v21 COLLECTOR-PLAN."
          (fwd (apply #'axis-build-forwarding f space model args)))
     (multiple-value-bind (pub-roots pub-rb)
         (apply #'axis-build-publication f space domain args)
-      (let* ((pol (apply #'axis-build-policy f space coord pub-roots pub-rb args))
-             (wb-stages (append (apply #'axis-publication-write-barriers f space pol pub-roots args)
-                                (apply #'axis-collector-write-barriers f space pol coord args)))
-             (rb-stages (apply #'axis-read-barriers f space pol domain pub-roots pub-rb args))
+      (let* ((wb-stages (append (apply #'axis-publication-write-barriers f space pub-roots args)
+                                (apply #'axis-collector-write-barriers f space coord args)))
+             (rb-stages (apply #'axis-read-barriers f space domain pub-roots pub-rb args))
              (write-bar (%compose-write-barrier-stages wb-stages))
              (read-bar (%compose-read-barrier-stages rb-stages))
-             (plan (make-instance 'collector-plan
-                                  :family f :model model :domain domain
-                                  :mature space
-                                  :barriers (or write-bar read-bar)
-                                  :coordination coord
-                                  :forwarding fwd
-                                  :conditionals conditionals
-                                  :policy pol)))
+             (extra-initargs (apply #'axis-collector-initargs f space coord pub-roots pub-rb args))
+             (plan (apply #'make-instance (axis-collector-class f)
+                          :family f :model model :domain domain
+                          :mature space
+                          :barriers (or write-bar read-bar)
+                          :coordination coord
+                          :forwarding fwd
+                          :conditionals conditionals
+                          extra-initargs)))
         (validate-binding plan)
         (check-admitted-allocator plan space)
         (apply #'axis-wire-plan f plan write-bar read-bar args)
         plan))))
 
-;;; Classic Plan Adapters (Specialized on Axis Mixins — Always Return COLLECTOR-PLAN!)
+;;; Classic Collectors (Direct COLLECTOR-PLAN Subclasses — Zero Wrapper Objects!)
 (defmethod assemble-collector-plan ((f axis-structure-contiguous) model domain
                                     &key (base 0) (total-bytes 65536) forwarding conditionals &allow-other-keys)
+  (declare (ignore domain))
   (let* ((half (ash total-bytes -1))
          (src (make-bump-allocator model base (+ base half)))
-         (dst (make-bump-allocator model (+ base half) (+ base total-bytes)))
-         (col (make-cheney src dst :forwarding forwarding)))
-    (make-instance 'collector-plan
-                   :family f :model model :domain domain
-                   :mature src :forwarding (collector-forwarding col)
-                   :conditionals conditionals :policy col)))
+         (dst (make-bump-allocator model (+ base half) (+ base total-bytes))))
+    (make-cheney src dst :forwarding forwarding :family f :conditionals conditionals)))
 
 (defmethod assemble-collector-plan ((f axis-structure-freelist) model domain
                                     &key (base 0) (total-bytes 65536) (cell-stride 64) conditionals &allow-other-keys)
-  (let* ((pool (make-pool-allocator model base (+ base total-bytes) cell-stride))
-         (col (make-mark-sweep pool)))
-    (make-instance 'collector-plan
-                   :family f :model model :domain domain
-                   :mature pool :conditionals conditionals :policy col)))
+  (declare (ignore domain))
+  (let ((pool (make-pool-allocator model base (+ base total-bytes) cell-stride)))
+    (make-mark-sweep pool :family f :conditionals conditionals)))
 
 (defmethod assemble-collector-plan ((f axis-nursery-bump-copy) model domain
                                     &key (base 0) (total-bytes 131072) (nursery-bytes nil)
                                          (block-size 4096) (line-size 256) (grain 16)
                                          forwarding conditionals (bind-barrier t) &allow-other-keys)
+  (declare (ignore domain))
   (let* ((nbytes (or nursery-bytes (max block-size (logandc2 (ash total-bytes -2) (1- block-size)))))
          (nursery (make-bounded-bump-allocator model base (+ base nbytes) block-size
                                                :requests (make-quantized-requests grain grain block-size)))
          (mature (make-immix-allocator model (+ base nbytes) (+ base total-bytes)
                                        :grain grain :line-size line-size :block-size block-size))
          (bar (make-immix-line-barrier mature))
-         (col (make-genimmix nursery mature bar :forwarding forwarding))
-         (plan (make-instance 'collector-plan
-                              :family f :model model :domain domain
-                              :nursery nursery :mature mature :barriers bar
-                              :forwarding (collector-forwarding col)
-                              :conditionals conditionals :policy col)))
+         (plan (make-genimmix nursery mature bar :forwarding forwarding
+                                                 :family f :conditionals conditionals)))
     (barrier-attach-plan bar plan)
     (when bind-barrier (bind-barriers-if-supported model bar nil))
     plan))

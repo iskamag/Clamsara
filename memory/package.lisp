@@ -9,7 +9,7 @@
    #:spin-lock-u64 #:spin-unlock-u64 #:with-spin-lock
    #:atomic-inc-u64 #:atomic-dec-u64 #:atomic-add-u64
    #:define-atomic-counters
-   #:power-of-two-p
+   #:power-of-two-p #:power-of-two-shift #:exact-stride-index #:exact-shift-index
    ;; 64-bit scalar & enum types
    #:u8 #:u32 #:u64 #:address #:memory-order #:page-protection
    ;; Common Lisp conditions & restarts (no C/Go error-code tuples)
@@ -21,7 +21,7 @@
    #:memory-contract-error #:page-wired-error #:page-wired-address
    #:retry-access
    ;; Base memory & atomic protocol classes
-   #:memory-space #:atomic-memory
+   #:memory-space #:atomic-memory #:memory-atomic-p
    ;; Six orthogonal VM / ring-0 capability mixins
    #:paged-memory-capability
    #:page-protection-capability

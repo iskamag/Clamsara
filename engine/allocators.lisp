@@ -1,5 +1,52 @@
 (in-package #:clamsara)
 
+;;; Cold allocator extent/request admission and indexer caching.
+(defun %build-allocator-indexer (allocator)
+  (let ((stride (allocator-start-stride allocator))
+        (base (allocator-base allocator))
+        (limit (allocator-limit allocator)))
+    (if (power-of-two-p stride)
+        (make-shift-indexer base limit stride)
+        (make-stride-indexer base limit stride))))
+
+(defmethod allocator-indexer ((allocator allocator))
+  (or (slot-value allocator 'indexer)
+      (setf (slot-value allocator 'indexer) (%build-allocator-indexer allocator))))
+
+(defgeneric %request-language-p (x))
+(defmethod %request-language-p (x) (declare (ignore x)) nil)
+(defmethod %request-language-p ((x request-language)) t)
+
+(defun validate-extent (model base limit)
+  (let ((quantum (allocation-quantum model)))
+    (unless (and (power-of-two-p quantum)
+                 (typep base 'address) (typep limit 'address-limit)
+                 (< base limit)
+                 (<= (- limit base) most-positive-fixnum)
+                 (zerop (logand base (1- quantum)))
+                 (zerop (logand (- limit base) (1- quantum)))
+                 (model-covers-extent-p model base limit))
+      (error "Invalid allocator extent or model quantum"))))
+
+(defmethod admit-allocator ((allocator allocator))
+  (validate-extent (allocator-model allocator) (allocator-base allocator) (allocator-limit allocator))
+  (let ((domain (allocator-domain allocator)))
+    (require-access domain nil)
+    (unless (and (slot-boundp allocator 'requests)
+                 (%request-language-p (allocator-requests allocator))
+                 (typep (request-maximum (allocator-requests allocator)) 'fixnum)
+                 (plusp (request-maximum (allocator-requests allocator)))
+                 (eq t (requests-aligned-p (allocator-requests allocator)
+                                           (allocation-quantum (allocator-model allocator)))))
+      (error "Allocator request language lacks an aligned cold proof"))
+    (dolist (other (slot-value domain 'allocators))
+      (when (and (< (allocator-base allocator) (allocator-limit other))
+                 (< (allocator-base other) (allocator-limit allocator)))
+        (error "Allocator regions overlap in one protection domain")))
+    (push allocator (slot-value domain 'allocators))
+    (setf (slot-value allocator 'indexer) (%build-allocator-indexer allocator)))
+  allocator)
+
 ;;; A dense interval is its own scan inventory; the model advances through it.
 ;;; A packed SHARED-HOST-BIT-STRATUM answers stale-handle membership exactly and
 ;;; supports lock-free concurrent TLAB start publication.
@@ -184,6 +231,12 @@
 
 (defclass bounded-bump-allocator (bump-allocator) ())
 
+(defgeneric %require-bounded-bump-allocator (allocator))
+(defmethod %require-bounded-bump-allocator ((allocator bounded-bump-allocator)) allocator)
+(defmethod %require-bounded-bump-allocator (allocator)
+  (declare (ignore allocator))
+  (error "Bounded buffer construction requires a bounded bump allocator"))
+
 (defun make-bounded-bump-allocator (model base limit object-limit
                                     &key requests (class 'bounded-bump-allocator))
   (unless (and (typep object-limit 'fixnum) (plusp object-limit)
@@ -198,9 +251,7 @@
                                                  (allocation-quantum model)
                                                  (allocation-quantum model)
                                                  object-limit)))))
-    (unless (typep allocator 'bounded-bump-allocator)
-      (error "Bounded buffer construction requires a bounded bump allocator"))
-    (admit-allocator allocator)))
+    (admit-allocator (%require-bounded-bump-allocator allocator))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Segregated Fixed-Cell Pool Allocator (Free Chain Lives in Free Cells)
@@ -222,9 +273,15 @@
       (setf (%pool-stride-shift allocator) (power-of-two-shift stride)
             (%pool-stride-mask allocator) (1- stride))))
   (unless (and (slot-boundp allocator 'requests)
-               (typep (allocator-requests allocator) 'request-language)
+               (%request-language-p (allocator-requests allocator))
                (<= (request-maximum (allocator-requests allocator)) (pool-stride allocator)))
     (error "Pool request language exceeds its physical cell stride")))
+
+(defgeneric %require-pool-allocator (allocator))
+(defmethod %require-pool-allocator ((allocator pool-allocator)) allocator)
+(defmethod %require-pool-allocator (allocator)
+  (declare (ignore allocator))
+  (error "Pool construction requires a pool allocator class"))
 
 (defun make-pool-allocator (model base limit stride &key (class 'pool-allocator) requests)
   (validate-extent model base limit)
@@ -234,16 +291,15 @@
                (zerop (mod (- limit base) stride)))
     (error "Invalid pool cell geometry"))
   (let ((allocator
-          (make-instance class
-                         :model model :base base :limit limit
-                         :stride stride
-                         :capacity (exact-stride-index limit base stride)
-                         :free-head base
-                         :requests (or requests
-                                       (make-quantized-requests (allocation-quantum model)
-                                                                (allocation-quantum model) stride)))))
-    (unless (typep allocator 'pool-allocator)
-      (error "Pool construction requires a pool allocator class"))
+          (%require-pool-allocator
+           (make-instance class
+                          :model model :base base :limit limit
+                          :stride stride
+                          :capacity (exact-stride-index limit base stride)
+                          :free-head base
+                          :requests (or requests
+                                        (make-quantized-requests (allocation-quantum model)
+                                                                 (allocation-quantum model) stride))))))
     (admit-allocator allocator)
     (loop for address from base below limit by stride
           for next = (+ address stride)

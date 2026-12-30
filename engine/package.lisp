@@ -1,7 +1,8 @@
 (defpackage #:clamsara
   (:use #:cl #:clamsara.strata-protocol #:clamsara.strata)
   (:import-from #:clamsara.memory-protocol
-                #:power-of-two-p #:cas-u64-vector #:memory-fence-primitive #:spin-loop-hint
+                #:power-of-two-p #:power-of-two-shift #:exact-stride-index #:exact-shift-index
+                #:cas-u64-vector #:memory-fence-primitive #:spin-loop-hint
                 #:atomic-inc-u64 #:atomic-dec-u64 #:atomic-add-u64
                 #:define-atomic-counters #:validate-component #:require-capability)
   (:export
@@ -9,7 +10,7 @@
    #:protection-domain #:make-local-domain #:admit-protection-domain #:domain-owner
    #:acquire-protection #:release-protection #:abandon-protection
    #:domain-protection-held-p #:domain-access-permitted-p #:domain-idle-p
-   #:call-with-protection #:with-protection #:await-domain-grace #:as-epoch-domain
+   #:with-protection #:await-domain-grace #:as-epoch-domain
    #:bind-barriers-if-supported #:barrier-attach-plan #:define-atomic-counters
    #:with-heap-reference #:do-set-bits #:reset-shared-stratum
    #:require-protection #:require-access
@@ -18,15 +19,10 @@
    #:collector #:precise-collector #:collector-model #:collector-domain #:collector-phase
    #:collector-contains-start-p #:collector-live-count #:collector-forwarding
    ;; Unified v21 Collector-Plan & Mutator Protocol
-   #:collector-stats #:make-collector-stats
+   #:collector-stats
    #:collector-plan #:plan-family #:plan-nursery #:plan-mature #:plan-large
    #:plan-barriers #:plan-coordination #:plan-forwarding #:plan-conditionals
-   #:plan-policy #:plan-stats
-   ;; Pure CLOS policy double-dispatch protocol (zero TYPEP in COLLECTOR-PLAN)
-   #:policy-admits-size-p #:policy-reserve #:policy-reserve-shared
-   #:policy-format-reference #:policy-publish-shared
-   #:policy-make-mutator-context #:policy-live-count #:policy-contains-start-p
-   #:policy-collect-minor #:policy-collect-major
+   #:plan-stats
    #:collector-admits-size-p #:collector-reserve #:collector-reserve-shared
    #:collector-format-reference #:collector-refill #:collector-publish-shared
    #:collector-collect-minor #:collector-collect-major
@@ -66,7 +62,7 @@
    #:allocator #:allocator-model #:allocator-domain #:allocator-base
    #:allocator-limit #:in-allocator-p #:allocated-count #:adjust-allocated-count
    #:admit-allocator #:allocation-capacity #:containing-object-start #:allocator-indexer
-   #:space-contains-p #:space-reserve #:space-charge
+   #:space-charge
    #:request-language #:quantized-requests #:make-quantized-requests
    #:request-minimum #:request-maximum #:request-quantum
    #:valid-request-p #:requests-aligned-p #:requests-cover-p #:allocator-requests

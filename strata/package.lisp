@@ -35,7 +35,7 @@
    #:bitmatrix-stratum #:shared-bitmatrix-stratum #:make-bitmatrix-stratum
    #:bitmatrix-atomic-set-edge
    #:bitmatrix-diagonal-bit #:bitmatrix-set-diagonal-bit #:bitmatrix-clear-edges-preserving-diagonal
-   #:bitmatrix-peel-live-set! #:bitmatrix-reach-live-set!
+   #:bitmatrix-peel-live-set!
    #:double-buffered-stratum-pair #:make-double-buffered-stratum-pair
    #:pair-front #:pair-back
    #:versioned-seal-stratum #:make-versioned-seal-stratum

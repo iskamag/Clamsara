@@ -119,7 +119,7 @@
                (setf (stratum-ref line-roots (ash (ash (the fixnum gidx) gshift) (- lshift))) 1)))
         (declare (dynamic-extent #'pin-pub))
         (stratum-map-set-range pub 0 (stratum-cell-count pub) #'pin-pub))
-      (bitmatrix-reach-live-set! lbm lines line-roots out scratch)
+      (bitmatrix-peel-live-set! lbm lines line-roots out scratch :max-passes 5 :mask-diagonal t)
       (line-hole-peel-live-lines! storage out))))
 
 (defun %nursery-mgc (plan nursery roots)

@@ -876,28 +876,14 @@
       (stratum-clear s)
       (check-equal "STRATA-1D-VAL" "vseal/cleared" nil (stratum-fine-p s 0)))))
 
-(defun oracle-graph-reach (adj rows initial-bits root-bits)
-  (let ((live (make-array rows :element-type 'bit :initial-element 0))
-        (queue nil))
-    (dotimes (i rows)
-      (when (and (= 1 (sbit initial-bits i)) (= 1 (sbit root-bits i)))
-        (setf (sbit live i) 1)
-        (push i queue)))
-    (loop while queue do
-      (let ((u (pop queue)))
-        (dotimes (v rows)
-          (when (and (= 1 (aref adj u v))
-                     (= 1 (sbit initial-bits v))
-                     (= 0 (sbit live v)))
-            (setf (sbit live v) 1)
-            (push v queue)))))
-    live))
-
-(defun oracle-graph-peel (adj rows initial-bits root-bits &key (mask-diagonal t))
+(defun oracle-graph-peel (adj rows initial-bits root-bits &key (mask-diagonal t) (max-passes 256))
   "Descending GFP peel: remove nodes with no incoming edge from remaining live nodes
-(and not rooted), matching BITMATRIX-PEEL-LIVE-SET!."
-  (let ((live (copy-seq initial-bits)))
-    (loop
+(and not rooted), bounded to MAX-PASSES, matching BITMATRIX-PEEL-LIVE-SET!."
+  (let ((live (make-array rows :element-type 'bit :initial-element 0)))
+    (dotimes (i rows)
+      (when (or (= 1 (sbit initial-bits i)) (= 1 (sbit root-bits i)))
+        (setf (sbit live i) 1)))
+    (dotimes (pass max-passes live)
       (let ((next (make-array rows :element-type 'bit :initial-element 0))
             (changed nil))
         (dotimes (v rows)
@@ -1013,14 +999,15 @@
                       (setf (stratum-ref init-s i) 1 (sbit init-o i) 1)
                       (when (zerop (prng-int rng 5))
                         (setf (stratum-ref root-s i) 1 (sbit root-o i) 1))))
-                  (bitmatrix-reach-live-set! m init-s root-s out-s scr-s)
-                  (let ((exp-reach (oracle-graph-reach adj rows init-o root-o)))
-                    (verify-bit-stratum-equals-oracle
-                     section (format nil "~A/reach-~D" label trial) out-s exp-reach))
+                  ;; Full fixed-point peel AND bounded 5-pass conservative inverse peel!
                   (bitmatrix-peel-live-set! m init-s root-s out-s scr-s :mask-diagonal t)
                   (let ((exp-peel (oracle-graph-peel adj rows init-o root-o :mask-diagonal t)))
                     (verify-bit-stratum-equals-oracle
-                     section (format nil "~A/peel-~D" label trial) out-s exp-peel)))))))))))
+                     section (format nil "~A/peel-full-~D" label trial) out-s exp-peel))
+                  (bitmatrix-peel-live-set! m init-s root-s out-s scr-s :max-passes 5 :mask-diagonal t)
+                  (let ((exp-peel5 (oracle-graph-peel adj rows init-o root-o :max-passes 5 :mask-diagonal t)))
+                    (verify-bit-stratum-equals-oracle
+                     section (format nil "~A/peel-5pass-~D" label trial) out-s exp-peel5)))))))))))
 
 (defun run-strata-line-hole-suite ()
   (let ((section "STRATA-LINE-HOLE"))

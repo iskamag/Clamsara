@@ -83,6 +83,11 @@ OWNER transitioned to :FAILED."
   (declare (ignore owner))
   (values))
 
+(defgeneric as-epoch-domain (domain)
+  (:documentation "Return DOMAIN if it is an epoch-capable domain, else NIL."))
+(defmethod as-epoch-domain (domain)
+  (declare (ignore domain)) nil)
+
 (defmacro with-heap-reference ((addr-var model value &optional allocator) &body body)
   "Bind ADDR-VAR to the canonical (UNSIGNED-BYTE 64) address of VALUE in MODEL
 and execute BODY iff VALUE is a pointer (and within ALLOCATOR when supplied)."

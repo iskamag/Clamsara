@@ -21,8 +21,8 @@
                    (error 'clamsara-error :message "Atomic CAS requires a raw MEMORY-SPACE model"))))
     (require-capability space 'atomic-memory))
   (let ((satb-reserved nil) (satb-consumed nil)
-        (wb (or barrier (and (typep model 'remembering-model) (model-write-barrier model))))
-        (rb (or read-barrier (and (typep model 'remembering-model) (model-read-barrier model)))))
+        (wb (or barrier (model-write-barrier model)))
+        (rb (or read-barrier (model-read-barrier model))))
     (when satb-buffer
       (satb-reserve-slot satb-buffer satb-flush)
       (setf satb-reserved t))

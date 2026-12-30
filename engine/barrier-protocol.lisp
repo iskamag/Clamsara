@@ -48,6 +48,9 @@ The caller holds protection and has retired the entire nursery population."))
   ((cards :type (or null write-barrier) :initform nil :reader model-write-barrier)
    (read-barrier :type (or null read-barrier) :initform nil :reader model-read-barrier)))
 
+(defmethod model-write-barrier ((model object-model)) nil)
+(defmethod model-read-barrier ((model object-model)) nil)
+
 ;;; ---------------------------------------------------------------------------
 ;;; Write-Barrier Coverage, Data Requirements & Transactional Hooks
 ;;; ---------------------------------------------------------------------------
@@ -257,6 +260,38 @@ BARRIER-POST-LOAD-HEAL (e.g., C4 LVB marking/healing stale-colored overwritten r
   (svref (the simple-vector (barrier-pipeline-stages barrier)) (the fixnum index)))
 (defmethod barrier-stage ((barrier read-barrier-pipeline) index)
   (svref (the simple-vector (barrier-pipeline-stages barrier)) (the fixnum index)))
+
+(defgeneric bind-barriers-if-supported (model write-bar read-bar)
+  (:documentation "Bind non-NIL WRITE-BAR / READ-BAR on MODEL if MODEL supports barriers and slots are unbound."))
+(defmethod bind-barriers-if-supported ((model object-model) write-bar read-bar)
+  (declare (ignore write-bar read-bar)) (values))
+(defmethod bind-barriers-if-supported ((model remembering-model) write-bar read-bar)
+  (when (and write-bar (null (model-write-barrier model)))
+    (bind-write-barrier model write-bar))
+  (when (and read-bar (null (model-read-barrier model)))
+    (bind-read-barrier model read-bar))
+  (values))
+
+(defgeneric barrier-attach-plan (barrier plan)
+  (:documentation "Attach owning COLLECTOR-PLAN to BARRIER (and any pipeline stages) via CLOS dispatch."))
+(defmethod barrier-attach-plan (barrier plan)
+  (declare (ignore barrier plan)) (values))
+(defmethod barrier-attach-plan ((barrier write-barrier) plan)
+  (setf (barrier-collector barrier) plan) (values))
+(defmethod barrier-attach-plan ((barrier read-barrier) plan)
+  (setf (barrier-collector barrier) plan) (values))
+(defmethod barrier-attach-plan ((barrier barrier-pipeline) plan)
+  (setf (barrier-collector barrier) plan)
+  (let ((stages (barrier-pipeline-stages barrier)))
+    (dotimes (i (length stages))
+      (barrier-attach-plan (svref stages i) plan)))
+  (values))
+(defmethod barrier-attach-plan ((barrier read-barrier-pipeline) plan)
+  (setf (barrier-collector barrier) plan)
+  (let ((stages (barrier-pipeline-stages barrier)))
+    (dotimes (i (length stages))
+      (barrier-attach-plan (svref stages i) plan)))
+  (values))
 
 (declaim (inline %stage-count %stage))
 (defun %stage-count (barrier) (barrier-stage-count barrier))

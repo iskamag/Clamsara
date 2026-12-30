@@ -236,12 +236,12 @@
         (values ref blk)))))
 
 (defun test-mt-claimore-stw-free-concurrent-parallel-and-dlg-r ()
-  (dolist (fam '(:claimore :claimore-dlg-r))
+  (dolist (fam '(:claimore :claimore-strong-dlg))
     (let* ((domain (make-scoped-protection-domain))
            (bsize 8192) (bpm 4) (mps 4) (nsb 4)
            (total (* bsize bpm mps nsb))
            (mem (make-flat-memory-space total :base 0))
-           (model (if (eq fam :claimore-dlg-r)
+           (model (if (eq fam :claimore)
                       (make-colored-raw-word-model domain mem 0 total)
                       (make-raw-word-model domain mem 0 total)))
            (plan (build-collector-plan fam model domain :base 0 :total-bytes total
@@ -288,8 +288,7 @@
                                 (raw-ref-slot model c3 0) c1)
                           (let* ((mature-roots (make-vector-roots domain (vector shared-box l0)))
                                  (sink0 (claimore-make-worker-edge-sink))
-                                 (sink1 (claimore-make-worker-edge-sink))
-                                 (free-sb3-before (sb-space-sb-free-count space 3)))
+                                 (sink1 (claimore-make-worker-edge-sink)))
                             (dolist (v rvecs) (setf (aref v 0) shared-box))
                             ;; Start STW-FREE concurrent mature Claimore cycle (NO with-protection!)
                             (claimore-start-concurrent-mature plan mature-roots)
@@ -337,16 +336,17 @@
                                                         (zerop (claimore-mature-worker-step plan :budget 8 :edge-sink sink1)))
                                              do (claimore-mature-worker-step plan :budget 8 :edge-sink sink1)))))))
                             ;; STW-free finish: merge parallel worker edges + final drain + epoch grace + reclaim!
-                            (multiple-value-bind (dead-mbs dead-blks merged-leg)
-                                (claimore-finish-concurrent-mature plan mature-roots
-                                                                   :worker-edges (list sink0 sink1))
-                              (declare (ignore dead-blks merged-leg))
-                              ;; Dead 3-SB cycle reclaimed across LIVE superblocks!
-                              (check (>= dead-mbs 3))
-                              (check (eq (block-role bc1) :free))
-                              (check (eq (block-role bc2) :free))
-                              (check (eq (block-role bc3) :free))
-                              (check (>= (sb-space-sb-free-count space 3) free-sb3-before)))
+                            (let ((free-sb3-before-finish (sb-space-sb-free-count space 3)))
+                              (multiple-value-bind (dead-mbs dead-blks merged-leg)
+                                  (claimore-finish-concurrent-mature plan mature-roots
+                                                                     :worker-edges (list sink0 sink1))
+                                (declare (ignore dead-blks merged-leg))
+                                ;; Dead 3-SB cycle reclaimed across LIVE superblocks!
+                                (check (>= dead-mbs 3))
+                                (check (eq (block-role bc1) :free))
+                                (check (eq (block-role bc2) :free))
+                                (check (eq (block-role bc3) :free))
+                                (check (> (sb-space-sb-free-count space 3) free-sb3-before-finish))))
                             ;; Dijkstra/Steele hidden victim SURVIVED 100% intact!
                             (let ((found-victim (raw-ref-slot model holder-a 0)))
                               (check (raw-pointer-p found-victim))
@@ -356,7 +356,7 @@
                             (check (= 2001 (raw-payload-word model l1 0)))
                             (check (= 3001 (raw-payload-word model l2 0)))
                             (check (= 4001 (raw-payload-word model l3 0)))
-                            ;; All 3 threads' shared-box published objects intact (triggers DLG-r read trap on :claimore-dlg-r)!
+                            ;; All 3 threads' shared-box published objects intact (triggers DLG-r read trap on :claimore)!
                             (dotimes (i nthr)
                               (let ((v (raw-ref-slot model shared-box i)))
                                 (check (raw-pointer-p v))

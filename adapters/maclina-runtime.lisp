@@ -259,21 +259,8 @@
                                            shared-tables &allow-other-keys)
   (let* ((domain (adapter:make-scoped-lisp-domain))
          (end (round-claimore-bytes region-size region-count 8))
-         (memory (make-guest-memory-instance domain end shared-tables))
-         (plan (build-collector-plan :claimore memory domain
-                                     :base 0 :total-bytes end
-                                     :block-size region-size :grain 16
-                                     :blocks-per-mb 4 :mbs-per-sb 2))
-         (nursery (collector-make-mutator-context plan :main)))
-    (values plan memory (list :nursery nursery))))
-
-(defmethod make-guest-collector-heap ((collector (eql :claimore-dlg-r))
-                                      &key (region-size 32768) (region-count 24)
-                                           shared-tables &allow-other-keys)
-  (let* ((domain (adapter:make-scoped-lisp-domain))
-         (end (round-claimore-bytes region-size region-count 8))
          (memory (gm:provision-color-banks (make-guest-memory-instance domain end shared-tables) '(1)))
-         (plan (build-collector-plan :claimore-dlg-r memory domain
+         (plan (build-collector-plan :claimore memory domain
                                      :base 0 :total-bytes end
                                      :block-size region-size :grain 16
                                      :blocks-per-mb 4 :mbs-per-sb 2))
@@ -307,8 +294,8 @@
                                 (region-size 32768) (region-count 24)
                                 (client-class 'guest-runtime)
                                 (stack-size 65536))
-  "Construct a Maclina guest runtime backed by any of the 8 v21 collectors:
-:GENIMMIX (default), :G1, :ISO-G1, :ISO-DLG-R, :CLAIMORE, :CLAIMORE-DLG-R, :C4, or :LXR."
+  "Construct a Maclina guest runtime backed by any v21 collector:
+:GENIMMIX (default), :G1, :ISO-G1, :ISO-DLG-R, :CLAIMORE, :C4, or :LXR."
   (multiple-value-bind (family memory initargs)
       (make-guest-collector-heap collector
                                  :nursery-bytes nursery-bytes :mature-bytes mature-bytes
@@ -328,19 +315,19 @@
 (defgeneric cluster-mode-family (mode)
   (:method ((mode (eql :strong-dlg))) :iso-g1)
   (:method ((mode (eql :dlg-r))) :iso-dlg-r)
-  (:method ((mode (eql :claimore-dlg-r))) :claimore-dlg-r))
+  (:method ((mode (eql :claimore))) :claimore))
 
 (defun make-iso-maclina-cluster (&key (actor-ids '(:actor-1 :actor-2))
                                       (mode :strong-dlg)
                                       (region-size 32768) (region-count 32)
                                       (max-local-regions 2) (stack-size 65536))
   "Create a multi-actor Maclina Lisp cluster sharing one Iso+G1 (:STRONG-DLG),
-Iso+DLG-r (:DLG-R), or Claimore+DLG-r (:CLAIMORE-DLG-R) heap."
+Iso+DLG-r (:DLG-R), or Claimore (:CLAIMORE) heap."
   (declare (ignore max-local-regions))
   (let* ((domain (adapter:make-scoped-lisp-domain))
          (fam-kw (cluster-mode-family mode))
-         (dlg-r-p (member mode '(:dlg-r :claimore-dlg-r)))
-         (end (if (eq fam-kw :claimore-dlg-r)
+         (dlg-r-p (member mode '(:dlg-r :claimore)))
+         (end (if (eq fam-kw :claimore)
                   (round-claimore-bytes region-size region-count 8)
                   (* region-size region-count)))
          (tables (make-instance 'guest-shared-tables))

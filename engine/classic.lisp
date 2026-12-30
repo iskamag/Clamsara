@@ -107,9 +107,7 @@
 (defmethod collector-major-count ((c mark-sweep)) (%ms-majors c))
 (defmethod collector-charge ((c mark-sweep))
   (+ (space-charge (sweep-allocator c))
-     (if (typep (mark-storage-of c) 'bit-marks)
-         (stratum-charge (%bm-stratum (mark-storage-of c)))
-         0)))
+     (mark-storage-charge (mark-storage-of c))))
 
 (defmethod prepare-collection ((c mark-sweep))
   (clear-marks (mark-storage-of c))
@@ -169,6 +167,8 @@
 
 (defun make-genimmix (nursery mature barrier &key marks mature-marks nursery-marks work
                                                  forwarding (defragment t) (class 'genimmix))
+  (unless (and (typep nursery 'bump-allocator) (typep mature 'immix-allocator))
+    (error "Invalid GenImmix component configuration"))
   (let* ((model (allocator-model nursery))
          (domain (allocator-domain nursery))
          (m (or mature-marks marks (make-bit-marks mature)))
@@ -176,10 +176,8 @@
          (w (or work (make-work-buffer 1024)))
          (fwd (or forwarding (make-in-header-forwarding model)))
          (pblocks (make-host-bit-stratum
-                   (if (typep mature 'immix-allocator)
-                       (exact-stride-index (allocator-limit mature) (allocator-base mature)
-                                           (immix-block-size mature))
-                       1)))
+                   (exact-stride-index (allocator-limit mature) (allocator-base mature)
+                                       (immix-block-size mature))))
          (col (make-instance class :model model :domain domain
                              :nursery nursery :mature mature :barrier barrier
                              :marks m :n-marks nm :work w :forwarding fwd
@@ -188,8 +186,7 @@
     (validate-binding col)
     (check-admitted-allocator col nursery)
     (check-admitted-allocator col mature)
-    (unless (and (typep nursery 'bump-allocator) (typep mature 'immix-allocator)
-                 (eq t (barrier-covers-p barrier mature))
+    (unless (and (eq t (barrier-covers-p barrier mature))
                  (eq t (barrier-covers-model-p barrier model))
                  (allocation-route-covers-p nursery mature)
                  (eq t (if defragment

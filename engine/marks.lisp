@@ -14,9 +14,11 @@
 (defgeneric marks-cover-p (marks allocator))
 (defgeneric birth-marks-cover-p (marks allocator))
 (defgeneric next-marked-object (marks allocator cursor))
+(defgeneric mark-storage-charge (marks))
 
 (defmethod marks-cover-p ((marks mark-storage) (allocator allocator)) nil)
 (defmethod birth-marks-cover-p ((marks mark-storage) (allocator allocator)) nil)
+(defmethod mark-storage-charge ((marks mark-storage)) 0)
 
 (defclass bit-marks (mark-storage)
   ((base    :type address :initarg :base :reader %bm-base)
@@ -42,6 +44,9 @@
     (if (>= shift 0)
         (exact-shift-index address (%bm-base marks) shift (1- (%bm-stride marks)))
         (exact-stride-index address (%bm-base marks) (%bm-stride marks)))))
+
+(defmethod mark-storage-charge ((marks bit-marks))
+  (stratum-charge (%bm-stratum marks)))
 
 (defmethod marked-p ((marks bit-marks) address)
   (declare (optimize (speed 3) (safety 1)) (type (unsigned-byte 64) address))

@@ -87,9 +87,8 @@
                               :forwarding fwd :conditionals conditionals :policy pol)))
     (validate-binding plan)
     (check-admitted-allocator plan rspace)
-    (setf (barrier-collector pipe) plan)
-    (when (and bind-barrier (typep model 'remembering-model) (null (model-write-barrier model)))
-      (bind-write-barrier model pipe))
+    (barrier-attach-plan pipe plan)
+    (when bind-barrier (bind-barriers-if-supported model pipe nil))
     plan))
 
 (defun iso-make-dlg-r-plan (rspace &key forwarding conditionals (bind-barrier t) family)
@@ -100,8 +99,7 @@
          (g1b (make-g1-barrier rspace coord))
          (pub-roots (make-dlg-r-published-roots))
          (guard-wb (make-dlg-r-guard-barrier rspace pub-roots))
-         (rb (make-dlg-r-read-barrier rspace pub-roots
-                                      :domain (when (typep domain 'epoch-domain) domain)))
+         (rb (make-dlg-r-read-barrier rspace pub-roots :domain (as-epoch-domain domain)))
          (pipe (make-barrier-pipeline guard-wb g1b))
          (fwd (or forwarding (make-in-header-forwarding model)))
          (pol (make-iso-policy rspace :published-roots pub-roots :read-barrier rb))
@@ -111,11 +109,9 @@
                               :forwarding fwd :conditionals conditionals :policy pol)))
     (validate-binding plan)
     (check-admitted-allocator plan rspace)
-    (setf (barrier-collector pipe) plan
-          (barrier-collector rb) plan)
-    (when (and bind-barrier (typep model 'remembering-model))
-      (when (null (model-write-barrier model)) (bind-write-barrier model pipe))
-      (when (null (model-read-barrier model)) (bind-read-barrier model rb)))
+    (barrier-attach-plan pipe plan)
+    (barrier-attach-plan rb plan)
+    (when bind-barrier (bind-barriers-if-supported model pipe rb))
     plan))
 
 (defun iso-register-actor (plan actor)

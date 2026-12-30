@@ -306,6 +306,7 @@
 (defmethod await-domain-grace ((domain epoch-domain) owner)
   (advance-and-await-epoch domain owner)
   (values))
+(defmethod as-epoch-domain ((domain epoch-domain)) domain)
 
 (declaim (inline %epoch-pack %epoch-gen %epoch-state))
 (defun %epoch-pack (gen state)

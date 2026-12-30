@@ -1794,7 +1794,7 @@ Returns (VALUES T NIL) on exact isomorphism or (VALUES NIL reason-string)."
 
 (defun run-chaos-oom-tests ()
   (let ((section "PROXY-CHAOS-OOM")
-        (evac-families '(:genimmix :g1 :iso-g1 :iso-dlg-r :claimore :claimore-dlg-r :c4 :lxr)))
+        (evac-families '(:genimmix :g1 :iso-g1 :iso-dlg-r :claimore :claimore-strong-dlg :c4 :lxr)))
     (dolist (fam evac-families)
       (dolist (allow '(0 2))
         (let ((label (format nil "~S/allow=~D" fam allow)))
@@ -1869,7 +1869,7 @@ Returns (VALUES T NIL) on exact isomorphism or (VALUES NIL reason-string)."
                         (and ok (integerp addr)))))))
     ;; Tight-Heap Real Exhaustion OOM Probe (tests collectors whose evacuation bypasses generic reserve)
     (let ((tight-section "PROXY-TIGHT-OOM"))
-      (dolist (fam '(:genimmix :g1 :iso-g1 :iso-dlg-r :claimore :claimore-dlg-r :c4 :lxr))
+      (dolist (fam '(:genimmix :g1 :iso-g1 :iso-dlg-r :claimore :claimore-strong-dlg :c4 :lxr))
         (with-guarded-case (tight-section (format nil "~S/tight-heap-oom" fam))
           (let* ((bytes (* 64 1024))
                  (space (make-flat-memory-space bytes :base 0))
@@ -1927,20 +1927,9 @@ Returns (VALUES T NIL) on exact isomorphism or (VALUES NIL reason-string)."
 ;;; 3. SHRINKING MODEL-BASED STATE-MACHINE PBT + DIFFERENTIAL ORACLE
 ;;; ===========================================================================
 
-;;; Novel DEFFAMILY hybrid: Claimore + Strong-DLG (referenced in amop-family-metaclasses.md)
-(deffamily pbt-claimore-strong-dlg-family
-  (axis-nursery-claimore-ovc-mgc
-   axis-structure-superblock
-   axis-reclaim-claimore-worklist
-   axis-moving-triaged-map-move
-   axis-barrier-claimore-source
-   axis-scope-strong-dlg
-   axis-concurrency-concurrent-mark)
-  "Novel clean-room hybrid: Claimore 3-level superblock + Strong-DLG eager publication.")
-
 (defparameter *all-pbt-families*
   '(:cheney :mark-sweep :genimmix :g1 :iso-g1 :iso-dlg-r
-    :claimore :claimore-dlg-r :c4 :lxr pbt-claimore-strong-dlg-family))
+    :claimore :claimore-strong-dlg :c4 :lxr))
 
 (defparameter *pbt-root-count* 12)
 
@@ -2240,7 +2229,7 @@ Returns (VALUES ok-p failure-reason final-signature checkpoints)."
   (let ((section "PBT-STATEMACHINE"))
     ;; 3A. Randomized state-machine + reclamation across ALL 10 families + novel hybrid
     (dolist (fam *all-pbt-families*)
-      (let ((claimore-p (member fam '(:claimore :claimore-dlg-r pbt-claimore-strong-dlg-family))))
+      (let ((claimore-p (member fam '(:claimore :claimore-strong-dlg))))
         (dolist (seed '(1001 2002 3003))
           (let* ((cmds (generate-command-sequence seed 70 :include-claimore-ops claimore-p))
                  (label (format nil "~S/seed=~D" fam seed)))
@@ -2438,11 +2427,11 @@ Returns (VALUES ok-p failure-reason final-signature checkpoints)."
            (colored-local (make-colored-raw-word-model local-dom space 0 bytes))
            (uncolored-scoped (make-raw-word-model scoped-dom space 0 bytes)))
       ;; Scoped families MUST reject plain local-domain!
-      (dolist (fam '(:iso-g1 :iso-dlg-r :claimore-dlg-r pbt-claimore-strong-dlg-family))
+      (dolist (fam '(:iso-g1 :iso-dlg-r :claimore :claimore-strong-dlg))
         (check-signals section (format nil "reject-local-domain/~S" fam) error
           (build-collector-plan fam colored-local local-dom :base 0 :total-bytes bytes)))
       ;; Check whether C4 and DLG-r reject uncolored raw-word-model (spec: dlg-r/c4 require pointer color bits!)
-      (dolist (fam '(:c4 :iso-dlg-r :claimore-dlg-r))
+      (dolist (fam '(:c4 :iso-dlg-r :claimore))
         (handler-case
             (progn
               (build-collector-plan fam uncolored-scoped scoped-dom :base 0 :total-bytes bytes)
@@ -2458,9 +2447,13 @@ Returns (VALUES ok-p failure-reason final-signature checkpoints)."
         (check-signals section "verify-capability-methods/hollow-va-remap" error
           (verify-capability-methods hollow 'va-remap-capability))))
 
-    ;; 4E-2. Strict bidirectional cross-axis rejection (no crashing hybrids admitted!)
+    ;; 4E-2. Strict bidirectional cross-axis rejection (no crashing or unguarded-nursery hybrids admitted!)
     (dolist (bad-case
-             (list (list "claimore-stw-copy"
+             (list (list "claimore-unguarded-global-nursery"
+                         '(axis-nursery-claimore-ovc-mgc axis-structure-superblock axis-reclaim-claimore-worklist
+                           axis-moving-triaged-map-move axis-barrier-claimore-source
+                           axis-scope-global axis-concurrency-concurrent-mark))
+                   (list "claimore-stw-copy"
                          '(axis-nursery-none axis-structure-superblock axis-reclaim-claimore-worklist
                            axis-moving-stw-copy axis-barrier-claimore-source
                            axis-scope-strong-dlg axis-concurrency-stw))
@@ -2520,7 +2513,7 @@ Returns (VALUES ok-p failure-reason final-signature checkpoints)."
              (dom (make-scoped-protection-domain))
              (model (make-colored-raw-word-model dom space 0 bytes))
              (conds (make-conditional-registry :model model :nil-word +raw-nil+ :shared-p t))
-             (plan (build-collector-plan :claimore-dlg-r model dom :base 0 :total-bytes bytes
+             (plan (build-collector-plan :claimore model dom :base 0 :total-bytes bytes
                                          :conditionals conds))
              (nur (collector-make-mutator-context plan :cond-actor))
              (roots (make-vector-roots dom (make-array 4 :initial-element +raw-nil+))))

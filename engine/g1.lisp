@@ -224,9 +224,8 @@ cross-region RSets. Returns count of cards refined."
                               :forwarding fwd :conditionals conditionals :policy policy)))
     (validate-binding plan)
     (check-admitted-allocator plan rspace)
-    (setf (barrier-collector barrier) plan)
-    (when (and bind-barrier (typep model 'remembering-model) (null (model-write-barrier model)))
-      (bind-write-barrier model barrier))
+    (barrier-attach-plan barrier plan)
+    (when bind-barrier (bind-barriers-if-supported model barrier nil))
     plan))
 
 ;;; ---------------------------------------------------------------------------

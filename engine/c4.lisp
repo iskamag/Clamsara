@@ -130,12 +130,15 @@
 ;;; ---------------------------------------------------------------------------
 ;;; C4 Plan Assembly (14-Slot COLLECTOR-PLAN)
 ;;; ---------------------------------------------------------------------------
+(defmethod barrier-attach-plan :after ((barrier c4-lvb-barrier) plan)
+  (setf (%c4b-plan barrier) plan))
+
 (defun c4-make-collector-plan (rspace &key forwarding conditionals (reloc-live-percent 80)
                                            (bind-barrier t) family)
   (let* ((model (allocator-model rspace))
          (domain (allocator-domain rspace))
          (mem (model-memory-space model)))
-    (unless (typep domain 'epoch-domain)
+    (unless (as-epoch-domain domain)
       (error 'clamsara-error :message "C4 requires an EPOCH-DOMAIN"))
     (when mem (require-capability mem 'atomic-memory))
     (let* ((fwd (or forwarding (make-off-heap-forwarding-table model (allocator-indexer rspace))))
@@ -148,10 +151,8 @@
                                 :forwarding fwd :conditionals conditionals :policy pol)))
       (validate-binding plan)
       (check-admitted-allocator plan rspace)
-      (setf (%c4b-plan lvb) plan
-            (barrier-collector lvb) plan)
-      (when (and bind-barrier (typep model 'remembering-model) (null (model-read-barrier model)))
-        (bind-read-barrier model lvb))
+      (barrier-attach-plan lvb plan)
+      (when bind-barrier (bind-barriers-if-supported model nil lvb))
       plan)))
 
 (defun c4-reserve (plan bytes &optional owner)

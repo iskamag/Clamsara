@@ -123,10 +123,10 @@
       (line-hole-peel-live-lines! storage out))))
 
 (defun %nursery-mgc (plan nursery roots)
-  "Fast STW-free nursery MGC pass: peels dead lines in owned blocks (0.0 B!).
-When a publication barrier (DLG-r / Strong-DLG) guards thread-local nurseries,
-mature blocks cannot point to unpublished nursery objects, so MGC skips mature
-heap scanning completely (only thread roots + block-public-bits + sibling nursery blocks)."
+  "Pure thread-local bounded inverse-peel MGC pass (0 mature scanning, 0 global atomics, 0.0 B!).
+Because Claimore's thread-local nursery is always guarded by a publication protocol
+(DLG-r / Strong-DLG), mature blocks never hold pointers to unpublished nursery objects:
+published objects are already pinned in BLOCK-PUBLIC-BITS / PUB-ROOTS."
   (let* ((space (plan-mature plan))
          (model (collector-model plan))
          (pub-roots (%cp-published-roots (plan-policy plan)))
@@ -155,62 +155,19 @@ heap scanning completely (only thread roots + block-public-bits + sibling nurser
         (declare (dynamic-extent #'seed-root #'seed-pub))
         (when roots (map-root-references roots #'seed-root))
         (when pub-roots (participant-seed-roots pub-roots nil #'seed-pub)))
-      ;; Seed incoming cross-block pointers:
-      ;; - With publication barrier (PUB-ROOTS): mature blocks can ONLY reference published
-      ;;   nursery objects (already pinned via block-public-bits + pub-roots), so only
-      ;;   sibling blocks in THIS nursery (cnt > 1) can have private cross-block edges!
-      ;; - Without publication barrier (legacy unguarded global-scope Claimore): must scan
-      ;;   dirty/escaping mature blocks too.
-      (when (plusp cnt)
+      ;; Cross-block edges between sibling blocks owned by THIS nursery (only when cnt > 1).
+      (when (> cnt 1)
         (let ((cur-src nil))
           (flet ((seed-slot (loc)
                    (multiple-value-bind (addr ptr) (reference-address model (load-reference model loc))
                      (when ptr (seed-addr addr cur-src)))))
             (declare (dynamic-extent #'seed-slot))
-            (if pub-roots
-                (when (> cnt 1)
-                  (dotimes (i cnt)
-                    (let ((src (svref vec i)))
-                      (when (and src (eq (block-role src) :nursery))
-                        (setf cur-src src)
-                        (do-block-starts (obj space src)
-                          (map-object-references model obj #'seed-slot))))))
-                (let ((only-blk (when (= cnt 1) (svref vec 0)))
-                      (sbs (sb-space-superblocks space))
-                      (blks (sb-space-blocks space)))
-                  (do-metablocks (mb space)
-                    (let* ((sb (sb-at sbs (mb-sb-index mb)))
-                           (ml (mb-local-index mb))
-                           (b-base (mb-block-start mb))
-                           (bc (mb-block-count mb))
-                           (mb-dirty-p (zerop (stratum-ref (sb-fine-metablocks sb) ml)))
-                           (mb-has-nursery
-                             (loop for i of-type fixnum below cnt
-                                   for nb = (svref vec i)
-                                   thereis (and nb (= (mb-index mb) (block-mb-index nb)))))
-                           (mb-foreign-out (or (= 1 (stratum-ref (sb-mb-points-to-foreign sb) ml))
-                                               (not (bitmatrix-row-empty-p (sb-mb-points-to sb) ml)))))
-                      (declare (type fixnum ml b-base bc))
-                      (when (or mb-dirty-p mb-has-nursery mb-foreign-out)
-                        (let ((bd (mb-blk-dirty mb))
-                              (bf (mb-blk-points-to-foreign mb))
-                              (bpt (mb-blk-points-to mb)))
-                          (dotimes (bl bc)
-                            (when (or (/= 0 (stratum-ref bd bl))
-                                      (and mb-foreign-out (= 1 (stratum-ref bf bl)))
-                                      (and mb-has-nursery
-                                           (loop for i of-type fixnum below cnt
-                                                 for nb = (svref vec i)
-                                                 thereis (and nb
-                                                              (= (mb-index mb) (block-mb-index nb))
-                                                              (bitmatrix-edge-p bpt bl (block-local-index nb))))))
-                              (let ((src (blk-at blks (+ b-base bl))))
-                                (unless (or (eq src only-blk)
-                                            (eq (block-role src) :free)
-                                            (eq (block-role src) :large-cont))
-                                  (setf cur-src src)
-                                  (do-block-starts (obj space src)
-                                    (map-object-references model obj #'seed-slot))))))))))))))))
+            (dotimes (i cnt)
+              (let ((src (svref vec i)))
+                (when (and src (eq (block-role src) :nursery))
+                  (setf cur-src src)
+                  (do-block-starts (obj space src)
+                    (map-object-references model obj #'seed-slot)))))))))
     (loop for i of-type fixnum downfrom (1- cnt) to 0 do
       (let ((b (svref vec i)))
         (when (and b (eq (block-role b) :nursery))
@@ -464,10 +421,9 @@ visited as :NURSERY."
        (if (plusp peeled) peeled (%nursery-ovc plan nursery roots))))))
 
 (defmethod claimore-collect-nursery-in-domain :around ((domain scoped-protection-domain) plan nursery roots mode)
-  (declare (ignore roots))
-  ;; Pure thread-local MGC under a publication barrier (DLG-r) touches ONLY this
-  ;; thread's private nursery blocks — zero global/scoped stop atomics needed!
-  (if (and (eq mode :mgc) (%cp-published-roots (plan-policy plan)))
+  (declare (ignore plan roots))
+  ;; Pure thread-local MGC touches ONLY this thread's private nursery blocks (zero stop atomics!).
+  (if (eq mode :mgc)
       (call-next-method)
       (progn
         (%acquire-scoped-protection domain nursery (%nur-scope-token nursery))

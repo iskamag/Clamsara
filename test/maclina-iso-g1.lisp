@@ -19,7 +19,7 @@
 (in-package #:clamsara.maclina-iso-g1-tests)
 
 (defparameter *all-8-collectors*
-  '(:genimmix :g1 :iso-g1 :iso-dlg-r :claimore :claimore-dlg-r :c4 :lxr))
+  '(:genimmix :g1 :iso-g1 :iso-dlg-r :claimore :c4 :lxr))
 
 (defun test-maclina-g1-hash-tables-satb-and-humongous ()
   "Run real compiled Lisp workloads on Maclina + G1:
@@ -239,7 +239,7 @@ Claimore+DLG-r (orthogonal composition of Claimore v21 superblocks + DLG-r lazy 
 publication)! Verifies independent nursery MGC/OVC, lazy publication on read, mature
 reclamation, and claimore-verify-invariants == 0."
   (let* ((cluster (guest:make-iso-maclina-cluster :actor-ids '(:producer :consumer)
-                                                  :mode :claimore-dlg-r
+                                                  :mode :claimore
                                                   :region-size 16384 :region-count 32))
          (plan (guest:cluster-family cluster))
          (space (clamsara:plan-mature plan))
@@ -376,7 +376,7 @@ across ALL 8 v21 collectors (:genimmix, :g1, :iso-g1, :iso-dlg-r, :claimore, :cl
                    (check (clamsara.guest-runtime-tests:matches-host-value-p client actual expected))
                    (when (member collector '(:iso-g1 :iso-dlg-r))
                      (check (zerop (iso:iso-verify-invariants (adapter:runtime-family client)))))
-                   (when (member collector '(:claimore :claimore-dlg-r))
+                   (when (eq collector :claimore)
                      (check (zerop (claimore:claimore-verify-invariants (adapter:runtime-family client)))))))
             (delete-package *package*)))))))
 
@@ -412,7 +412,7 @@ across ALL 8 v21 collectors (:genimmix, :g1, :iso-g1, :iso-dlg-r, :claimore, :cl
                                 (eq n (hnode-next n))
                                 (= (+ big-base 42) (hnode-val n)))))))))
       (adapter:collect-runtime client :major t)
-      (when (member collector '(:claimore :claimore-dlg-r))
+      (when (eq collector :claimore)
         (check (zerop (claimore:claimore-verify-invariants (adapter:runtime-family client)))))
       (when (member collector '(:iso-g1 :iso-dlg-r))
         (check (zerop (iso:iso-verify-invariants (adapter:runtime-family client))))))))

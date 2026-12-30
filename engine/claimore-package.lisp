@@ -32,7 +32,7 @@
    #:claimore-register-nursery #:claimore-reserve #:claimore-collect-nursery
    ;; Mature STW-Free Concurrent + Parallel Engine + Triaged Compaction (Map PTE / Copy Fallback + Move)
    #:claimore-policy #:make-claimore-policy
-   #:claimore-make-collector-plan #:claimore-make-dlg-r-plan
+   #:claimore-make-collector-plan
    #:claimore-start-concurrent-mature #:claimore-make-worker-edge-sink
    #:claimore-mature-worker-step #:claimore-finish-concurrent-mature
    #:claimore-collect-mature

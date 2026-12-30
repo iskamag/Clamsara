@@ -9,7 +9,8 @@
    #:protection-domain #:make-local-domain #:admit-protection-domain #:domain-owner
    #:acquire-protection #:release-protection #:abandon-protection
    #:domain-protection-held-p #:domain-access-permitted-p #:domain-idle-p
-   #:call-with-protection #:with-protection #:await-domain-grace #:define-atomic-counters
+   #:call-with-protection #:with-protection #:await-domain-grace #:as-epoch-domain
+   #:bind-barriers-if-supported #:barrier-attach-plan #:define-atomic-counters
    #:with-heap-reference #:do-set-bits #:reset-shared-stratum
    #:require-protection #:require-access
    #:power-of-two-p #:power-of-two-shift #:exact-shift-index #:exact-stride-index

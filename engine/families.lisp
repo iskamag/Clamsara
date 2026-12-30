@@ -25,7 +25,7 @@
    ;; The 10 Composable v21 Collector Families
    #:cheney-family #:mark-sweep-family #:genimmix-family
    #:g1-family #:iso-g1-family #:iso-dlg-r-family
-   #:claimore-family #:claimore-dlg-r-family
+   #:claimore-family #:claimore-strong-dlg-family
    #:c4-family #:lxr-family
    ;; Generic Axis Composition & Assembly Protocol (ZERO leaf-family builders!)
    #:resolve-family-class #:build-collector-plan
@@ -180,8 +180,9 @@
                            (%cpl-has-p cpl 'axis-barrier-claimore-source))))
         (reject "AXIS-RECLAIM-CLAIMORE-WORKLIST requires AXIS-STRUCTURE-SUPERBLOCK and AXIS-BARRIER-CLAIMORE-SOURCE"))
       (when (and (%cpl-has-p cpl 'axis-nursery-claimore-ovc-mgc)
-                 (not (%cpl-has-p cpl 'axis-structure-superblock)))
-        (reject "AXIS-NURSERY-CLAIMORE-OVC-MGC requires AXIS-STRUCTURE-SUPERBLOCK"))
+                 (not (and (%cpl-has-p cpl 'axis-structure-superblock)
+                           (not (%cpl-has-p cpl 'axis-scope-global)))))
+        (reject "AXIS-NURSERY-CLAIMORE-OVC-MGC requires AXIS-STRUCTURE-SUPERBLOCK and a publication scope (e.g. AXIS-SCOPE-DLG-R or AXIS-SCOPE-STRONG-DLG)"))
       (when (and (%cpl-has-p cpl 'axis-reclaim-rc-backup-trace)
                  (not (and (%cpl-has-p cpl 'axis-barrier-lxr-coalescing)
                            (%cpl-has-p cpl 'axis-barrier-satb)
@@ -202,8 +203,9 @@
       (when (and (%cpl-has-p cpl 'axis-structure-superblock)
                  (not (and (%cpl-has-p cpl 'axis-reclaim-claimore-worklist)
                            (%cpl-has-p cpl 'axis-barrier-claimore-source)
-                           (%cpl-has-p cpl 'axis-moving-triaged-map-move))))
-        (reject "AXIS-STRUCTURE-SUPERBLOCK requires AXIS-RECLAIM-CLAIMORE-WORKLIST, AXIS-BARRIER-CLAIMORE-SOURCE, and AXIS-MOVING-TRIAGED-MAP-MOVE"))
+                           (%cpl-has-p cpl 'axis-moving-triaged-map-move)
+                           (not (%cpl-has-p cpl 'axis-scope-global)))))
+        (reject "AXIS-STRUCTURE-SUPERBLOCK requires AXIS-RECLAIM-CLAIMORE-WORKLIST, AXIS-BARRIER-CLAIMORE-SOURCE, AXIS-MOVING-TRIAGED-MAP-MOVE, and a publication scope (not AXIS-SCOPE-GLOBAL)"))
       (when (and (%cpl-has-p cpl 'axis-barrier-lxr-coalescing)
                  (not (%cpl-has-p cpl 'axis-reclaim-rc-backup-trace)))
         (reject "AXIS-BARRIER-LXR-COALESCING requires AXIS-RECLAIM-RC-BACKUP-TRACE"))
@@ -283,14 +285,14 @@
 (deffamily claimore-family
   (axis-nursery-claimore-ovc-mgc axis-structure-superblock axis-reclaim-claimore-worklist
    axis-moving-triaged-map-move axis-barrier-claimore-source
-   axis-scope-global axis-concurrency-concurrent-mark)
-  "Claimore v21: source-local non-atomic barrier, 3-level Strata, dynamic cross-SB worklist, Map/Move compaction.")
+   axis-scope-dlg-r axis-concurrency-concurrent-mark)
+  "Claimore v21: DLG-r guarded thread-local nurseries (5-pass inverse peel + OVC), source-local non-atomic barrier, 3-level Strata, Map/Move compaction.")
 
-(deffamily claimore-dlg-r-family
+(deffamily claimore-strong-dlg-family
   (axis-nursery-claimore-ovc-mgc axis-structure-superblock axis-reclaim-claimore-worklist
    axis-moving-triaged-map-move axis-barrier-claimore-source
-   axis-scope-dlg-r axis-concurrency-concurrent-mark)
-  "ELS27 Mezzano target: Claimore v21 composed orthogonally with DLG-r lazy guarded publication.")
+   axis-scope-strong-dlg axis-concurrency-concurrent-mark)
+  "Claimore v21 composed orthogonally with Strong-DLG eager publication.")
 
 (deffamily c4-family
   (axis-nursery-none axis-structure-regions axis-reclaim-trace
@@ -336,16 +338,51 @@
 (%define-family-keyword :iso-g1 iso-g1-family)
 (%define-family-keyword :iso-dlg-r iso-dlg-r-family)
 (%define-family-keyword :claimore claimore-family)
-(%define-family-keyword :claimore-dlg-r claimore-dlg-r-family)
+(%define-family-keyword :claimore-strong-dlg claimore-strong-dlg-family)
 (%define-family-keyword :c4 c4-family)
 (%define-family-keyword :lxr lxr-family)
 
 (defgeneric assemble-collector-plan (family model domain &key &allow-other-keys)
   (:documentation "Assemble an orthogonal COLLECTOR-PLAN (or classic collector) for FAMILY instance."))
 
+(defgeneric validate-family-host (family model domain base)
+  (:method-combination progn)
+  (:documentation "Cold CLOS host-contract admission specialized directly on axis mixins (zero TYPEP!)."))
+
+(defmethod validate-family-host progn ((family collector-family) model domain base)
+  (declare (ignore family model domain base))
+  (values))
+
+(defgeneric %require-scoped-domain (family domain))
+(defmethod %require-scoped-domain ((family collector-family) (domain scoped-protection-domain))
+  (declare (ignore family domain)) (values))
+(defmethod %require-scoped-domain ((family collector-family) domain)
+  (declare (ignore domain))
+  (error 'clamsara-admission-error
+         :family (class-name (class-of family))
+         :message "Scoped publication families (Strong-DLG / DLG-r) require a SCOPED-PROTECTION-DOMAIN"))
+
+(defmethod validate-family-host progn ((family axis-scope-strong-dlg) model domain base)
+  (declare (ignore model base))
+  (%require-scoped-domain family domain))
+
+(defmethod validate-family-host progn ((family axis-scope-dlg-r) model domain base)
+  (%require-scoped-domain family domain)
+  (unless (eql 1 (reference-color model (with-reference-color model (reference-at model base) 1)))
+    (error 'clamsara-admission-error
+           :family (class-name (class-of family))
+           :message "DLG-r publication requires an OBJECT-MODEL with pointer color bits")))
+
+(defmethod validate-family-host progn ((family axis-barrier-lvb) model domain base)
+  (declare (ignore domain))
+  (unless (eql 1 (reference-color model (with-reference-color model (reference-at model base) 1)))
+    (error 'clamsara-admission-error
+           :family (class-name (class-of family))
+           :message "C4 LVB requires an OBJECT-MODEL with pointer color bits")))
+
 (defun build-collector-plan (family-designator model domain &rest args &key (base 0) &allow-other-keys)
-  "Cold entry point: resolve FAMILY-DESIGNATOR, validate DOMAIN, color-bit capability, and host
-capabilities via VALIDATE-COMPONENT, and assemble the composable v21 COLLECTOR-PLAN."
+  "Cold entry point: resolve FAMILY-DESIGNATOR, validate host contracts via VALIDATE-FAMILY-HOST
+and VALIDATE-COMPONENT, and assemble the composable v21 COLLECTOR-PLAN."
   (let* ((fclass (resolve-family-class family-designator))
          (family (make-instance fclass))
          (mdom (model-domain model))
@@ -355,16 +392,7 @@ capabilities via VALIDATE-COMPONENT, and assemble the composable v21 COLLECTOR-P
       (error 'clamsara-admission-error
              :family (class-name fclass)
              :message "DOMAIN argument must match (MODEL-DOMAIN MODEL) (or be NIL to inherit it)"))
-    (when (and (or (typep family 'axis-scope-strong-dlg) (typep family 'axis-scope-dlg-r))
-               (not (typep eff-dom 'scoped-protection-domain)))
-      (error 'clamsara-admission-error
-             :family (class-name fclass)
-             :message "Scoped publication families (Strong-DLG / DLG-r) require a SCOPED-PROTECTION-DOMAIN"))
-    (when (and (or (typep family 'axis-scope-dlg-r) (typep family 'axis-barrier-lvb))
-               (not (eql 1 (reference-color model (with-reference-color model (reference-at model base) 1)))))
-      (error 'clamsara-admission-error
-             :family (class-name fclass)
-             :message "Colored-pointer families (DLG-r / C4 LVB) require an OBJECT-MODEL with pointer color bits"))
+    (validate-family-host family model eff-dom base)
     (when mem (validate-component family mem))
     (apply #'assemble-collector-plan family model eff-dom args)))
 
@@ -474,8 +502,7 @@ capabilities via VALIDATE-COMPONENT, and assemble the composable v21 COLLECTOR-P
 (defmethod axis-build-publication ((f axis-scope-dlg-r) space domain &key &allow-other-keys)
   (declare (ignore f))
   (let* ((pub-roots (make-dlg-r-published-roots))
-         (rb (make-dlg-r-read-barrier space pub-roots
-                                      :domain (when (typep domain 'epoch-domain) domain))))
+         (rb (make-dlg-r-read-barrier space pub-roots :domain (as-epoch-domain domain))))
     (values pub-roots rb)))
 
 ;;; Policy axis methods (dispatched strictly on disjoint AXIS-STRUCTURE-* / sub-axes!)
@@ -527,10 +554,15 @@ capabilities via VALIDATE-COMPONENT, and assemble the composable v21 COLLECTOR-P
   (declare (ignore f coord))
   (list (make-claimore-source-barrier space policy)))
 
+(defgeneric %axis-card-barrier-for-space (space coord))
+(defmethod %axis-card-barrier-for-space (space coord)
+  (declare (ignore space coord)) nil)
+(defmethod %axis-card-barrier-for-space ((space region-space) coord)
+  (when coord (list (make-g1-barrier space coord))))
+
 (defmethod axis-collector-write-barriers append ((f axis-barrier-card) space policy coord &key &allow-other-keys)
   (declare (ignore f policy))
-  (when (and (typep space 'region-space) coord)
-    (list (make-g1-barrier space coord))))
+  (%axis-card-barrier-for-space space coord))
 
 (defmethod axis-collector-write-barriers append ((f axis-barrier-lxr-coalescing) space policy coord &key &allow-other-keys)
   (declare (ignore f policy))
@@ -544,33 +576,18 @@ capabilities via VALIDATE-COMPONENT, and assemble the composable v21 COLLECTOR-P
   (declare (ignore f policy domain pub-roots read-barrier))
   (list (make-c4-lvb-barrier space)))
 
-;;; Plan Wiring Methods (PROGN method combination!)
+;;; Plan Wiring Methods (PROGN method combination — pure CLOS, zero TYPEP!)
 (defmethod axis-wire-plan progn ((f collector-family) plan write-bar read-bar &key (bind-barrier t) &allow-other-keys)
   (declare (ignore f))
-  (let ((model (collector-model plan)))
-    (when write-bar (setf (barrier-collector write-bar) plan))
-    (when read-bar (setf (barrier-collector read-bar) plan))
-    (when (and bind-barrier (typep model 'remembering-model))
-      (when (and write-bar (null (model-write-barrier model)))
-        (bind-write-barrier model write-bar))
-      (when (and read-bar (null (model-read-barrier model)))
-        (bind-read-barrier model read-bar)))))
+  (barrier-attach-plan write-bar plan)
+  (barrier-attach-plan read-bar plan)
+  (when bind-barrier
+    (bind-barriers-if-supported (collector-model plan) write-bar read-bar)))
 
 (defmethod axis-wire-plan progn ((f axis-structure-superblock) plan write-bar read-bar &key &allow-other-keys)
   (declare (ignore f write-bar read-bar))
   (setf (clamsara.claimore::%cfp-active-policy (clamsara.claimore::%sbs-pool (plan-mature plan)))
         (plan-policy plan)))
-
-(defmethod axis-wire-plan progn ((f axis-barrier-lvb) plan write-bar read-bar &key &allow-other-keys)
-  (declare (ignore f write-bar))
-  (cond
-    ((typep read-bar 'c4-lvb-barrier)
-     (setf (clamsara.c4::%c4b-plan read-bar) plan))
-    ((typep read-bar 'read-barrier-pipeline)
-     (dotimes (i (barrier-stage-count read-bar))
-       (let ((s (barrier-stage read-bar i)))
-         (when (typep s 'c4-lvb-barrier)
-           (setf (clamsara.c4::%c4b-plan s) plan)))))))
 
 (defun %compose-write-barrier-stages (stages)
   (cond ((null stages) nil)
@@ -645,7 +662,6 @@ capabilities via VALIDATE-COMPONENT, and assemble the composable v21 COLLECTOR-P
                               :nursery nursery :mature mature :barriers bar
                               :forwarding (collector-forwarding col)
                               :conditionals conditionals :policy col)))
-    (setf (barrier-collector bar) plan)
-    (when (and bind-barrier (typep model 'remembering-model) (null (model-write-barrier model)))
-      (bind-write-barrier model bar))
+    (barrier-attach-plan bar plan)
+    (when bind-barrier (bind-barriers-if-supported model bar nil))
     plan))

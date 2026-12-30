@@ -102,37 +102,21 @@
 ;;; Plan Builders (Claimore AND Claimore+DLG-r Sharing 100% Identical Engine!)
 ;;; ---------------------------------------------------------------------------
 (defun claimore-make-collector-plan (space &key forwarding conditionals (bind-barrier t)
-                                                family (stale-threshold 4))
+                                                family (stale-threshold 4) (publication :dlg-r))
+  "Construct a Claimore v21 COLLECTOR-PLAN composed with a thread-local nursery publication
+protocol (:DLG-R default, or :STRONG-DLG). Unguarded nurseries are never created."
   (let* ((model (allocator-model space))
          (domain (allocator-domain space))
-         (pol (make-claimore-policy :space space :stale-threshold stale-threshold))
-         (bar (make-claimore-source-barrier space pol))
-         (fwd (or forwarding (make-off-heap-forwarding-table model (allocator-indexer space))))
-         (plan (make-instance 'collector-plan
-                              :family family :model model :domain domain
-                              :mature space :barriers bar :coordination (%cp-coord pol)
-                              :forwarding fwd :conditionals conditionals :policy pol)))
-    (validate-binding plan)
-    (check-admitted-allocator plan space)
-    (setf (barrier-collector bar) plan
-          (%cfp-active-policy (%sbs-pool space)) pol)
-    (when (and bind-barrier (typep model 'remembering-model) (null (model-write-barrier model)))
-      (bind-write-barrier model bar))
-    plan))
-
-(defun claimore-make-dlg-r-plan (space &key forwarding conditionals (bind-barrier t)
-                                            family (stale-threshold 4))
-  "Compose Claimore+DLG-r: exact same Claimore engine + shared DLG-r guard & read barrier!"
-  (let* ((model (allocator-model space))
-         (domain (allocator-domain space))
-         (pub-roots (make-dlg-r-published-roots))
-         (guard-wb (make-dlg-r-guard-barrier space pub-roots))
-         (rb (make-dlg-r-read-barrier space pub-roots
-                                      :domain (when (typep domain 'epoch-domain) domain)))
+         (pub-roots (when (eq publication :dlg-r) (make-dlg-r-published-roots)))
+         (pub-wb (ecase publication
+                   (:dlg-r (make-dlg-r-guard-barrier space pub-roots))
+                   (:strong-dlg (make-strong-dlg-barrier space))))
+         (rb (when pub-roots
+               (make-dlg-r-read-barrier space pub-roots :domain (as-epoch-domain domain))))
          (pol (make-claimore-policy :published-roots pub-roots :read-barrier rb
                                     :space space :stale-threshold stale-threshold))
          (src-bar (make-claimore-source-barrier space pol))
-         (pipe (make-barrier-pipeline guard-wb src-bar))
+         (pipe (make-barrier-pipeline pub-wb src-bar))
          (fwd (or forwarding (make-off-heap-forwarding-table model (allocator-indexer space))))
          (plan (make-instance 'collector-plan
                               :family family :model model :domain domain
@@ -140,12 +124,10 @@
                               :forwarding fwd :conditionals conditionals :policy pol)))
     (validate-binding plan)
     (check-admitted-allocator plan space)
-    (setf (barrier-collector pipe) plan
-          (barrier-collector rb) plan
-          (%cfp-active-policy (%sbs-pool space)) pol)
-    (when (and bind-barrier (typep model 'remembering-model))
-      (when (null (model-write-barrier model)) (bind-write-barrier model pipe))
-      (when (null (model-read-barrier model)) (bind-read-barrier model rb)))
+    (barrier-attach-plan pipe plan)
+    (barrier-attach-plan rb plan)
+    (setf (%cfp-active-policy (%sbs-pool space)) pol)
+    (when bind-barrier (bind-barriers-if-supported model pipe rb))
     plan))
 
 ;;; ---------------------------------------------------------------------------

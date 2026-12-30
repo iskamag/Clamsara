@@ -125,7 +125,7 @@
              (space (clamsara.claimore:make-superblock-space model 0 total
                                                              :block-size bsize :grain 16
                                                              :blocks-per-mb 4 :mbs-per-sb 2))
-             (plan (clamsara.claimore:claimore-make-dlg-r-plan space))
+             (plan (clamsara.claimore:claimore-make-collector-plan space))
              (nursery (clamsara.claimore:claimore-register-nursery
                        plan (clamsara.claimore:make-claimore-nursery :trinity-0 :max-blocks 6)))
              (rvec (make-array 4 :initial-element clamsara.raw-word-model:+raw-nil+))
@@ -398,38 +398,7 @@
   (snowgrave:asdf-source-files '(:wonderworld)
                                :exclude '("package")))
 
-;;; Only mutable/cross-class-mutated/vector roles need explicit declaration —
-;;; all immutable record & typed-array :reader slots across Clamsara + Threst + Wonderworld are auto-inferred!
-(defparameter *trinity-roles*
-  '((clamsara:collector clamsara::domain)
-    (clamsara:object-model clamsara::domain)
-    (clamsara:allocator clamsara::indexer)
-    (clamsara:off-heap-forwarding-table clamsara::indexer)
-    (clamsara:vector-roots clamsara::domain)
-    (clamsara:remembering-model clamsara::cards clamsara:read-barrier)
-    (clamsara:write-barrier clamsara:collector)
-    (clamsara:read-barrier clamsara:collector)
-    (clamsara:barrier-pipeline clamsara::stages)
-    (clamsara.concurrency:work-packet-pool clamsara.concurrency::packets)
-    (clamsara.concurrency:termination-coordinator clamsara.concurrency::satb-buffers)
-    (clamsara.claimore:superblock-space clamsara.claimore::superblocks
-                                        clamsara.claimore::metablocks
-                                        clamsara.claimore::blocks
-                                        clamsara.claimore::nursery-matrices)
-    (clamsara.claimore::claimore-free-pool clamsara.claimore::bm-pool
-                                           clamsara.claimore::active-policy)
-    (clamsara.claimore:claimore-nursery clamsara.claimore::owned-blocks
-                                        clamsara.claimore::mgc-out
-                                        clamsara.claimore::mgc-scratch
-                                        clamsara.claimore::mgc-roots
-                                        clamsara.claimore::ovc-cset
-                                        clamsara.claimore::ovc-dsts)
-    (clamsara.claimore:claimore-policy clamsara.claimore::live-mbs
-                                       clamsara.claimore::live-blks
-                                       clamsara.claimore::scanned-blks
-                                       clamsara.claimore::cycle-occupied
-                                       clamsara.claimore::cycle-dirty
-                                       clamsara.claimore::shaded-blks)))
+;;; Zero manual :roles needed — Snowgrave infers reachable component classes & vectors automatically!
 
 (defun find-sb-symbols (tree)
   (let ((found nil)
@@ -581,16 +550,16 @@
       (funcall refill state 32 48)
       (let ((b-mgc (handler-bind ((style-warning #'muffle-warning))
                      (snowgrave:bind-entry unit 'clamsara.trinity-entry:trinity-hot-mgc-cut
-                                           (list state) :roles *trinity-roles*)))
+                                           (list state))))
             (b-ovc (handler-bind ((style-warning #'muffle-warning))
                      (snowgrave:bind-entry unit 'clamsara.trinity-entry:trinity-hot-ovc-cut
-                                           (list state) :roles *trinity-roles*)))
+                                           (list state))))
             (b-ww  (handler-bind ((style-warning #'muffle-warning))
                      (snowgrave:bind-entry unit 'clamsara.trinity-entry:ww-hot-rle-and-cow
-                                           (list state) :roles *trinity-roles*)))
+                                           (list state))))
             (b-th  (handler-bind ((style-warning #'muffle-warning))
                      (snowgrave:bind-entry unit 'clamsara.trinity-entry:threst-hot-lookup-and-view
-                                           (list state) :roles *trinity-roles*))))
+                                           (list state)))))
         (format t "| ~42A | ~4A | ~8A | ~8A | ~8A |~%"
                 "Trinity Bound Hot Path" "N" "p50 us" "p99 us" "Consed")
         (format t "|~A|~A|~A|~A|~A|~%"

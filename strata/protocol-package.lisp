@@ -42,9 +42,12 @@
    #:bitmatrix-set-edge #:bitmatrix-edge-p #:bitmatrix-clear-row
    #:bitmatrix-row-slice #:bitmatrix-map-row #:bitmatrix-map-column
    #:bitmatrix-row-empty-p #:bitmatrix-column-nonempty-p
-   ;; Sparse discovery & word-scan protocol
+   ;; Sparse discovery, word-scan & lock-free claiming protocol
    #:stratum-next-set-cell #:stratum-map-set-cells #:stratum-map-set-range
    #:stratum-next-set #:stratum-next-clear #:stratum-prev-set
+   #:stratum-claim-set-bit #:stratum-claim-clear-bit
+   #:stratum-claim-clear-run #:stratum-release-range
+   #:stratum-reserve-bytes
    ;; Granule Indexer protocol & spatial strata
    #:granule-indexer
    #:indexer-address->index #:indexer-index->address #:indexer-contains-p

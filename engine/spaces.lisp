@@ -42,32 +42,6 @@
      (stratum-charge (los-starts-stratum space))
      (stratum-charge (los-spans-stratum space))))
 
-(defun %los-claim-free-run-lock-free (occupied needed)
-  "Lock-free contiguous bit-run claim in SHARED-HOST-BIT-STRATUM OCCUPIED with atomic rollback."
-  (declare (type fixnum needed))
-  (let ((total (stratum-cell-count occupied))
-        (cursor 0))
-    (declare (type fixnum total cursor))
-    (loop for start = (stratum-next-clear occupied cursor total) while start do
-      (let ((stop (or (stratum-next-set occupied start total) total)))
-        (declare (type fixnum stop))
-        (if (>= (- stop (the fixnum start)) needed)
-            (let ((claimed 0))
-              (declare (type fixnum claimed))
-              (loop for k of-type fixnum below needed do
-                (if (zerop (stratum-atomic-or occupied (+ (the fixnum start) k) 1))
-                    (incf claimed)
-                    (return)))
-              (if (= claimed needed)
-                  (return-from %los-claim-free-run-lock-free (the fixnum start))
-                  (progn
-                    ;; Contended: atomically rollback claimed prefix and advance!
-                    (loop for k of-type fixnum below claimed do
-                      (stratum-cas occupied (+ (the fixnum start) k) 1 0))
-                    (setf cursor (+ (the fixnum start) claimed 1)))))
-            (setf cursor stop))))
-    nil))
-
 (defmethod reserve ((space large-object-space) bytes &optional owner)
   (require-access (allocator-domain space) owner)
   (unless (eq t (allocation-request-valid-p space bytes))
@@ -75,7 +49,7 @@
   (let* ((bsize (los-block-size space))
          (bshift (%los-block-shift space))
          (needed (ash (+ bytes (1- bsize)) (- bshift)))
-         (first (%los-claim-free-run-lock-free (los-occupied-stratum space) needed)))
+         (first (stratum-claim-clear-run (los-occupied-stratum space) needed)))
     (declare (type fixnum bsize bshift needed))
     (unless first (return-from reserve (values nil nil)))
     (setf (stratum-ref (los-spans-stratum space) first) needed)

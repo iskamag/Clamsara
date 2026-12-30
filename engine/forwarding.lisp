@@ -14,7 +14,6 @@
 ;; Low tag bit 0 marks an installed entry (all object addresses are >= 2-byte aligned,
 ;; preserving full 64-bit canonical x86-64 high-half kernel VAs like #xffff8000... losslessly!).
 (defconstant +forwarding-present-bit+ #x1)
-(defconstant +forwarding-addr-mask+   #xfffffffffffffffe)
 
 ;;; 2. Off-Heap Forwarding Table (Nondestructive, Atomic CAS over Stratum — C4!)
 (defclass off-heap-forwarding-table (forwarding-storage nondestructive-stratum)

@@ -381,95 +381,55 @@
     (nreverse forms)))
 
 (defparameter *clamsara-files*
-  (mapcar (lambda (p) (asdf:system-relative-pathname :clamsara p))
-          '("memory/protocol.lisp" "memory/flat-memory.lisp"
-            "strata/protocol.lisp" "strata/indexers.lisp" "strata/backings.lisp" "strata/summaries.lisp"
-            "engine/admission.lisp" "engine/requests.lisp" "engine/protocol.lisp"
-            "engine/barrier-protocol.lisp" "engine/allocators.lisp" "engine/pending.lisp"
-            "engine/tracing-work.lisp" "engine/marks.lisp" "engine/spaces.lisp"
-            "engine/immix.lisp" "engine/geometry.lisp" "engine/forwarding.lisp"
-            "engine/classic.lisp"
-            "engine/raw-metadata.lisp"
-            "engine/concurrency/conditions.lisp" "engine/concurrency/protection.lisp"
-            "engine/concurrency/satb.lisp" "engine/concurrency/work-packets.lisp"
-            "engine/concurrency/mark-coordinator.lisp" "engine/concurrency/conditionals.lisp"
-            "engine/concurrency/tlab.lisp"
-            "engine/publication.lisp"
-            "engine/claimore/space.lisp" "engine/claimore/barrier.lisp"
-            "engine/claimore/nursery.lisp" "engine/claimore/mature.lisp"
-            "examples/raw-word-model.lisp")))
+  (snowgrave:asdf-source-files
+   '(:clamsara/memory-protocol :clamsara/memory-sim
+     :clamsara/strata-protocol :clamsara/strata
+     :clamsara :clamsara/raw-metadata :clamsara/concurrency
+     :clamsara/publication :clamsara/claimore :clamsara/raw-word-model)
+   :exclude '("memory/package" "memory/host-atomics" "memory/admission" "memory/simulator"
+              "strata/protocol-package" "strata/package"
+              "engine/package" "engine/publication-package" "engine/claimore-package")))
 
 (defparameter *threst-files*
-  (mapcar (lambda (p) (asdf:system-relative-pathname :threst p))
-          '("src/records.lisp" "src/core.lisp" "src/wait.lisp" "src/stop.lisp"
-            "src/restart.lisp" "src/machine-entry.lisp" "src/cooperative.lisp")))
+  (snowgrave:asdf-source-files '(:threst :threst/cooperative)
+                               :exclude '("package")))
 
 (defparameter *wonderworld-files*
-  (mapcar (lambda (p) (asdf:system-relative-pathname :wonderworld p))
-          '("src/protocol.lisp" "src/records.lisp" "src/encoding.lisp" "src/storage.lisp"
-            "src/policy.lisp" "src/memory.lisp" "src/model.lisp" "src/checkpoint.lisp"
-            "src/coordinator.lisp" "src/wal.lisp" "src/async-leases.lisp"
-            "src/async-checkpoint.lisp" "src/time-machine.lisp")))
+  (snowgrave:asdf-source-files '(:wonderworld)
+                               :exclude '("package")))
 
+;;; Only mutable/cross-class-mutated/vector roles need explicit declaration —
+;;; all immutable record & typed-array :reader slots across Clamsara + Threst + Wonderworld are auto-inferred!
 (defparameter *trinity-roles*
-  '((clamsara.trinity-entry:trinity-state
-     clamsara.trinity-entry::plan clamsara.trinity-entry::nursery clamsara.trinity-entry::roots)
-    (clamsara:collector clamsara::domain)
-    (clamsara:precise-collector clamsara::model)
-    (clamsara:collector-plan clamsara::nursery clamsara::mature clamsara::large
-                             clamsara::barriers clamsara::coordination
-                             clamsara::forwarding clamsara::conditionals
-                             clamsara::policy clamsara::stats)
-    (clamsara:allocator clamsara::model clamsara::requests clamsara::indexer)
+  '((clamsara:collector clamsara::domain)
     (clamsara:object-model clamsara::domain)
+    (clamsara:allocator clamsara::indexer)
+    (clamsara:off-heap-forwarding-table clamsara::indexer)
+    (clamsara:vector-roots clamsara::domain)
     (clamsara:remembering-model clamsara::cards clamsara:read-barrier)
-    (clamsara:write-barrier clamsara:allocator clamsara:collector)
-    (clamsara:read-barrier clamsara:allocator clamsara:collector)
+    (clamsara:write-barrier clamsara:collector)
+    (clamsara:read-barrier clamsara:collector)
     (clamsara:barrier-pipeline clamsara::stages)
-    (clamsara:read-barrier-pipeline clamsara::stages)
-    (clamsara:in-header-forwarding clamsara::model)
-    (clamsara:off-heap-forwarding-table clamsara::model clamsara::indexer
-                                        clamsara.strata-protocol:stratum)
-    (clamsara.raw-word-model:raw-word-model space)
-    (clamsara.publication:dlg-r-published-roots clamsara.publication::active)
-    (clamsara.publication:dlg-r-guard-barrier space clamsara.publication::roots)
-    (clamsara.publication:dlg-r-read-barrier space clamsara.publication::roots
-                                             clamsara.publication::domain)
-    (clamsara.claimore:superblock-space clamsara.claimore::geometry clamsara.claimore::free-pool
-                                        clamsara.claimore::superblocks
+    (clamsara.concurrency:work-packet-pool clamsara.concurrency::packets)
+    (clamsara.concurrency:termination-coordinator clamsara.concurrency::satb-buffers)
+    (clamsara.claimore:superblock-space clamsara.claimore::superblocks
                                         clamsara.claimore::metablocks
                                         clamsara.claimore::blocks
-                                        clamsara.claimore::sb-rc
                                         clamsara.claimore::nursery-matrices)
     (clamsara.claimore::claimore-free-pool clamsara.claimore::bm-pool
-                                           clamsara.claimore::bm-in-use
                                            clamsara.claimore::active-policy)
-    (clamsara.claimore:claimore-superblock clamsara.claimore::mb-occupied
-                                           clamsara.claimore::fine-metablocks
-                                           clamsara.claimore::mb-points-to
-                                           clamsara.claimore::mb-points-to-foreign
-                                           clamsara.claimore::free-blocks)
-    (clamsara.claimore:claimore-metablock clamsara.claimore::blk-occupied
-                                          clamsara.claimore::blk-points-to
-                                          clamsara.claimore::blk-points-to-foreign
-                                          clamsara.claimore::blk-points-forward
-                                          clamsara.claimore::blk-dirty-gen)
-    (clamsara.claimore:claimore-block clamsara.claimore::starts
-                                      clamsara.claimore::lines
-                                      clamsara.claimore::public-bits)
-    (clamsara.claimore:claimore-source-barrier space)
     (clamsara.claimore:claimore-nursery clamsara.claimore::owned-blocks
                                         clamsara.claimore::mgc-out
                                         clamsara.claimore::mgc-scratch
                                         clamsara.claimore::mgc-roots
-                                        clamsara.claimore::ovc-cset)
-    (clamsara.claimore:claimore-policy clamsara.claimore::published-roots
-                                       clamsara:read-barrier
-                                       clamsara.claimore::coord
-                                       clamsara.claimore::live-mbs
+                                        clamsara.claimore::ovc-cset
+                                        clamsara.claimore::ovc-dsts)
+    (clamsara.claimore:claimore-policy clamsara.claimore::live-mbs
                                        clamsara.claimore::live-blks
                                        clamsara.claimore::scanned-blks
-                                       clamsara.claimore::born-live-blks)))
+                                       clamsara.claimore::cycle-occupied
+                                       clamsara.claimore::cycle-dirty
+                                       clamsara.claimore::shaded-blks)))
 
 (defun find-sb-symbols (tree)
   (let ((found nil)

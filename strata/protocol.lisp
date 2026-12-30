@@ -498,6 +498,101 @@ OP is one of :IOR, :AND, :ANDC2, :XOR, :ADD, :SAT-ADD."))
         (return i))
       finally (return nil))))
 
+;;; Lock-Free Bit Claiming & Run Allocation Protocol (Shared by Immix, LOS, Claimore)
+(defgeneric stratum-claim-set-bit (stratum &optional start-index end-index)
+  (:documentation "Atomically find and claim (1 -> 0) one set bit in [START-INDEX, END-INDEX), or NIL."))
+(defmethod stratum-claim-set-bit ((stratum bit-stratum) &optional (start-index 0) end-index)
+  (declare (type fixnum start-index))
+  (let ((limit (if end-index (min (the fixnum end-index) (stratum-cell-count stratum))
+                   (stratum-cell-count stratum)))
+        (pos (max 0 start-index)))
+    (declare (type fixnum limit pos))
+    (loop while (< pos limit) do
+      (let ((hit (stratum-next-set stratum pos limit)))
+        (unless hit (return nil))
+        (let ((idx (the fixnum hit)))
+          (if (stratum-shared-p stratum)
+              (if (nth-value 1 (stratum-cas stratum idx 1 0))
+                  (return idx)
+                  (setf pos (1+ idx)))
+              (progn
+                (setf (stratum-ref stratum idx) 0)
+                (return idx))))))))
+
+(defgeneric stratum-claim-clear-bit (stratum &optional start-index end-index)
+  (:documentation "Atomically find and claim (0 -> 1) one clear bit in [START-INDEX, END-INDEX), or NIL."))
+(defmethod stratum-claim-clear-bit ((stratum bit-stratum) &optional (start-index 0) end-index)
+  (declare (type fixnum start-index))
+  (let ((limit (if end-index (min (the fixnum end-index) (stratum-cell-count stratum))
+                   (stratum-cell-count stratum)))
+        (pos (max 0 start-index)))
+    (declare (type fixnum limit pos))
+    (loop while (< pos limit) do
+      (let ((hit (stratum-next-clear stratum pos limit)))
+        (unless hit (return nil))
+        (let ((idx (the fixnum hit)))
+          (if (stratum-shared-p stratum)
+              (if (nth-value 1 (stratum-cas stratum idx 0 1))
+                  (return idx)
+                  (setf pos (1+ idx)))
+              (progn
+                (setf (stratum-ref stratum idx) 1)
+                (return idx))))))))
+
+(defgeneric stratum-release-range (stratum start-index end-index)
+  (:documentation "Release (1 -> 0) bits in [START-INDEX, END-INDEX) safely for shared or private bit strata."))
+(defmethod stratum-release-range ((stratum bit-stratum) start-index end-index)
+  (declare (type fixnum start-index end-index))
+  (if (stratum-shared-p stratum)
+      (loop for i of-type fixnum from start-index below end-index do
+        (stratum-cas stratum i 1 0))
+      (stratum-clear-range stratum start-index end-index))
+  stratum)
+
+(defgeneric stratum-claim-clear-run (stratum min-len &optional start-index end-index max-len)
+  (:documentation "Atomically find and claim (0 -> 1) a contiguous run of at least MIN-LEN
+(up to MAX-LEN) clear bits in [START-INDEX, END-INDEX) with rollback on contention.
+Returns (VALUES run-start run-end) or (VALUES NIL 0)."))
+(defmethod stratum-claim-clear-run ((stratum bit-stratum) min-len
+                                    &optional (start-index 0) end-index max-len)
+  (declare (type fixnum min-len start-index))
+  (let* ((limit (if end-index (min (the fixnum end-index) (stratum-cell-count stratum))
+                    (stratum-cell-count stratum)))
+         (want (if max-len (max min-len (the fixnum max-len)) min-len))
+         (shared-p (stratum-shared-p stratum))
+         (scan (max 0 start-index)))
+    (declare (type fixnum limit want scan))
+    (loop while (<= (+ scan min-len) limit) do
+      (let ((s (stratum-next-clear stratum scan limit)))
+        (unless s (return (values nil 0)))
+        (let* ((si (the fixnum s))
+               (e (or (stratum-next-set stratum si limit) limit))
+               (avail (- (the fixnum e) si)))
+          (declare (type fixnum si e avail))
+          (if (< avail min-len)
+              (setf scan e)
+              (let ((claim-len (min avail want))
+                    (claimed 0))
+                (declare (type fixnum claim-len claimed))
+                (if shared-p
+                    (dotimes (k claim-len)
+                      (if (nth-value 1 (stratum-cas stratum (+ si k) 0 1))
+                          (incf claimed)
+                          (return)))
+                    (progn
+                      (stratum-fill-range stratum si (+ si claim-len) 1)
+                      (setf claimed claim-len)))
+                (if (>= claimed min-len)
+                    (return-from stratum-claim-clear-run (values si (+ si claimed)))
+                    (progn
+                      (stratum-release-range stratum si (+ si claimed))
+                      (setf scan (+ si claimed 1)))))))))
+    (values nil 0)))
+
+(defgeneric stratum-reserve-bytes (stratum bytes)
+  (:documentation "Reserve BYTES inside a line-hole / block allocation stratum.
+Returns (VALUES address T) or (VALUES NIL NIL)."))
+
 (defgeneric stratum-next-set-cell (stratum start-index)
   (:documentation "Return (VALUES index T) for lowest non-default cell >= START-INDEX, or (VALUES NIL NIL)."))
 

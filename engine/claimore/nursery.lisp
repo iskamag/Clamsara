@@ -2,9 +2,8 @@
 
 ;;; ---------------------------------------------------------------------------
 ;;; Claimore v21 Lock-Free & STW-Free Thread-Local Nursery (MGC + OVC)
-;;; Every class <= 14 slots, ZERO spin-locks, ZERO global STW, 0.0 B hot path!
-;;; N OS threads can run CLAIMORE-COLLECT-NURSERY simultaneously with M parallel
-;;; Claimore mature GC workers without ever colliding!
+;;; Pure CLOS domain dispatch (ZERO thunk funcall!), LINE-HOLE-STRATUM storage,
+;;; 0.0 B host consing on hot paths!
 ;;; ---------------------------------------------------------------------------
 
 (defclass claimore-nursery ()
@@ -21,6 +20,7 @@
    (mgc-scratch    :type host-bit-stratum :initarg :mgc-scratch :accessor %nur-mgc-scratch)
    (mgc-roots      :type simple-vector :initarg :mgc-roots :accessor %nur-mgc-roots)
    (ovc-cset       :type host-bit-stratum :initarg :ovc-cset :accessor %nur-ovc-cset)
+   (ovc-dsts       :type host-bit-stratum :initarg :ovc-dsts :accessor %nur-ovc-dsts)
    (ovc-work       :type (simple-array (unsigned-byte 64) (*)) :initarg :ovc-work :reader %nur-ovc-work)))
 
 (defun %make-nursery-root-strata (max-blocks lpb)
@@ -39,6 +39,7 @@
                  :mgc-scratch (make-host-bit-stratum lines-per-block)
                  :mgc-roots (%make-nursery-root-strata max-blocks lines-per-block)
                  :ovc-cset (make-host-bit-stratum block-count)
+                 :ovc-dsts (make-host-bit-stratum block-count)
                  :ovc-work (make-array work-capacity :element-type '(unsigned-byte 64) :initial-element 0)))
 
 (defun %nursery-bind-space (nursery space)
@@ -50,7 +51,8 @@
             (%nur-mgc-scratch nursery) (make-host-bit-stratum lpb)
             (%nur-mgc-roots nursery) (%make-nursery-root-strata (%nur-max-blocks nursery) lpb)))
     (unless (= (stratum-cell-count (%nur-ovc-cset nursery)) bcount)
-      (setf (%nur-ovc-cset nursery) (make-host-bit-stratum bcount)))
+      (setf (%nur-ovc-cset nursery) (make-host-bit-stratum bcount)
+            (%nur-ovc-dsts nursery) (make-host-bit-stratum bcount)))
     nursery))
 
 (defun %nursery-track-block (nur blk)
@@ -74,7 +76,7 @@
           (return))))))
 
 (defun claimore-reserve (plan nursery bytes)
-  "100% lock-free reservation in thread-local NURSERY (or shared mature space if NIL/large)."
+  "Lock-free reservation in thread-local NURSERY (or shared mature space if NIL/large)."
   (declare (type fixnum bytes))
   (let ((space (plan-mature plan)))
     (when (or (null nursery) (> bytes (sb-space-large-threshold space)))
@@ -83,7 +85,6 @@
       (when (and cur (eq (block-role cur) :nursery))
         (multiple-value-bind (addr ok) (block-reserve-bytes space cur bytes)
           (when ok (return-from claimore-reserve (values addr t))))))
-    ;; Try any existing owned nursery block with recycled line holes
     (let ((vec (%nur-blocks nursery))
           (cnt (nursery-owned-count nursery)))
       (dotimes (i cnt)
@@ -93,7 +94,6 @@
               (when ok
                 (setf (%nur-active nursery) b)
                 (return-from claimore-reserve (values addr t))))))))
-    ;; Acquire a fresh block from per-SB sharded lock-free pool if within max-blocks
     (when (< (nursery-owned-count nursery) (%nur-max-blocks nursery))
       (let ((fresh (acquire-claimore-block space :role :nursery :owner-nursery (nursery-id nursery))))
         (when fresh
@@ -105,55 +105,31 @@
 ;;; ---------------------------------------------------------------------------
 ;;; Nursery MGC (Fast Line-Bitmatrix Peeling — Zero Live Copies, 0.0 B Consing!)
 ;;; ---------------------------------------------------------------------------
-(defun %peel-nursery-block-mgc (space model blk line-roots out scratch)
-  "Peel dead lines inside one isolated nursery block BLK via its pooled 256x256 line matrix.
-Uses caller's preallocated OUT and SCRATCH strata (0.0 B host consing!). Returns dead objects reclaimed."
+(defun %peel-nursery-block-mgc (space blk line-roots out scratch)
+  "Thread-local zero-atomic MGC peel: bitmatrix reachability + word-wise LINE-HOLE-PEEL-LIVE-LINES!."
   (let* ((lbm (sb-space-nursery-matrix space blk))
-         (lines (block-lines blk)))
+         (storage (block-storage blk))
+         (lines (line-hole-lines storage)))
     (unless lbm (return-from %peel-nursery-block-mgc 0))
-    (let ((starts (block-starts blk))
-          (pub (block-public-bits blk))
-          (bbase (block-base blk))
+    (let ((pub (block-public-bits blk))
           (gshift (sb-space-grain-shift space))
-          (lshift (sb-space-line-shift space))
-          (lmask (1- (sb-space-line-size space)))
-          (reclaimed 0))
-      (declare (type fixnum gshift lshift lmask reclaimed))
-      ;; Also preserve any line holding a public (published) object!
+          (lshift (sb-space-line-shift space)))
+      (declare (type fixnum gshift lshift))
       (flet ((pin-pub (gidx)
-               (let ((l (ash (ash (the fixnum gidx) gshift) (- lshift))))
-                 (setf (stratum-ref line-roots l) 1))))
+               (setf (stratum-ref line-roots (ash (ash (the fixnum gidx) gshift) (- lshift))) 1)))
         (declare (dynamic-extent #'pin-pub))
         (stratum-map-set-range pub 0 (stratum-cell-count pub) #'pin-pub))
-      ;; Ascending rooted closure over nursery line-relation bitmatrix!
       (bitmatrix-reach-live-set! lbm lines line-roots out scratch)
-      ;; Sweep dead starts whose start-line is NOT in OUT, and rebuild exact live lines (preserving spanning tails!)
-      (reset-shared-stratum lines)
-      (flet ((sweep-start (gidx)
-               (let* ((off (ash (the fixnum gidx) gshift))
-                      (l0 (ash off (- lshift))))
-                 (if (= 1 (stratum-ref out l0))
-                     (let* ((span (object-span model (reference-at model (+ bbase off))))
-                            (l1 (ash (+ off span lmask) (- lshift))))
-                       (loop for l of-type fixnum from l0 below l1 do
-                         (stratum-atomic-or lines l 1)))
-                     (progn
-                       (stratum-cas starts gidx 1 0)
-                       (atomic-dec-u64 (%blk-atomic-words blk) +blk-word-allocated+)
-                       (adjust-allocated-count space -1)
-                       (incf reclaimed))))))
-        (declare (dynamic-extent #'sweep-start))
-        (stratum-map-set-range starts 0 (stratum-cell-count starts) #'sweep-start))
-      ;; Reset span word to (0, 0) so next reserve atomically claims recycled line holes!
-      (setf (aref (%blk-atomic-words blk) +blk-word-span+) 0)
-      reclaimed)))
+      (line-hole-peel-live-lines! storage out))))
 
 (defun %nursery-mgc (plan nursery roots)
-  "Fast STW-free nursery MGC pass: peels dead lines in isolated owned blocks (0.0 B!)."
+  "Fast STW-free nursery MGC pass: peels dead lines in owned blocks (0.0 B!).
+When a publication barrier (DLG-r / Strong-DLG) guards thread-local nurseries,
+mature blocks cannot point to unpublished nursery objects, so MGC skips mature
+heap scanning completely (only thread roots + block-public-bits + sibling nursery blocks)."
   (let* ((space (plan-mature plan))
          (model (collector-model plan))
-         (pol (plan-policy plan))
-         (pub-roots (%cp-published-roots pol))
+         (pub-roots (%cp-published-roots (plan-policy plan)))
          (vec (%nur-blocks nursery))
          (cnt (nursery-owned-count nursery))
          (mroots (%nur-mgc-roots nursery))
@@ -161,78 +137,113 @@ Uses caller's preallocated OUT and SCRATCH strata (0.0 B host consing!). Returns
          (scratch (%nur-mgc-scratch nursery))
          (peeled 0))
     (declare (type simple-vector vec mroots) (type fixnum cnt peeled))
-    (dotimes (i cnt)
-      (stratum-clear (svref mroots i)))
-    (flet ((seed-addr (addr)
+    (dotimes (i cnt) (stratum-clear (svref mroots i)))
+    (flet ((seed-addr (addr exclude-blk)
+             (declare (type (unsigned-byte 64) addr))
              (when (in-allocator-p space addr)
-               (let ((b (sb-space-normalize-block space (sb-space-block-of space addr))))
-                 (dotimes (i cnt)
-                   (when (eq (svref vec i) b)
-                     (setf (stratum-ref (svref mroots i) (sb-space-line-of space b addr)) 1)
-                     (return)))))))
+               (let ((dst (sb-space-normalize-block space (sb-space-block-of space addr))))
+                 (unless (eq dst exclude-blk)
+                   (dotimes (i cnt)
+                     (when (eq (svref vec i) dst)
+                       (setf (stratum-ref (svref mroots i) (sb-space-line-of space dst addr)) 1)
+                       (return))))))))
       (flet ((seed-root (owner loc)
                (multiple-value-bind (addr ptr) (reference-address model (load-reference owner loc))
-                 (when ptr (seed-addr addr))))
+                 (when ptr (seed-addr addr nil))))
              (seed-pub (owner loc)
-               (seed-addr (load-reference owner loc))))
+               (seed-addr (load-reference owner loc) nil)))
         (declare (dynamic-extent #'seed-root #'seed-pub))
         (when roots (map-root-references roots #'seed-root))
         (when pub-roots (participant-seed-roots pub-roots nil #'seed-pub)))
-      ;; Seed any incoming pointers from foreign blocks (mature or other nurseries)
+      ;; Seed incoming cross-block pointers:
+      ;; - With publication barrier (PUB-ROOTS): mature blocks can ONLY reference published
+      ;;   nursery objects (already pinned via block-public-bits + pub-roots), so only
+      ;;   sibling blocks in THIS nursery (cnt > 1) can have private cross-block edges!
+      ;; - Without publication barrier (legacy unguarded global-scope Claimore): must scan
+      ;;   dirty/escaping mature blocks too.
       (when (plusp cnt)
-        (flet ((seed-foreign-slot (loc)
-                 (multiple-value-bind (addr ptr) (reference-address model (load-reference model loc))
-                   (when ptr (seed-addr addr)))))
-          (declare (dynamic-extent #'seed-foreign-slot))
-          (flet ((seed-foreign-obj (obj) (map-object-references model obj #'seed-foreign-slot)))
-            (declare (dynamic-extent #'seed-foreign-obj))
-            (let* ((sbs (sb-space-superblocks space))
-                   (mbs (sb-space-metablocks space))
-                   (blks (sb-space-blocks space))
-                   (mbs-per-sb (sb-space-mbs-per-sb space)))
-              (declare (type simple-vector sbs mbs blks)
-                       (type fixnum mbs-per-sb))
-              (dotimes (si (length sbs))
-                (let* ((sb (sb-at sbs si))
-                       (mb-f (sb-mb-points-to-foreign sb))
-                       (mb-pt (sb-mb-points-to sb))
-                       (mb-base (* si mbs-per-sb)))
-                  (declare (type fixnum mb-base))
-                  (dotimes (ml (sb-mb-count sb))
-                    (let* ((mb (mb-at mbs (+ mb-base ml)))
-                           (bf (mb-blk-points-to-foreign mb))
-                           (b-base (mb-block-start mb)))
-                      (declare (type fixnum b-base))
-                      (when (or (= 1 (stratum-ref mb-f ml))
-                                (not (bitmatrix-row-empty-p mb-pt ml)))
-                        (dotimes (bl (mb-block-count mb))
-                          (when (= 1 (stratum-ref bf bl))
-                            (let ((src (blk-at blks (+ b-base bl))))
-                              (unless (or (eq (block-role src) :free)
-                                          (eq (block-role src) :large-cont))
-                                (block-map-starts space src #'seed-foreign-obj)))))))))))))))
+        (let ((cur-src nil))
+          (flet ((seed-slot (loc)
+                   (multiple-value-bind (addr ptr) (reference-address model (load-reference model loc))
+                     (when ptr (seed-addr addr cur-src)))))
+            (declare (dynamic-extent #'seed-slot))
+            (if pub-roots
+                (when (> cnt 1)
+                  (dotimes (i cnt)
+                    (let ((src (svref vec i)))
+                      (when (and src (eq (block-role src) :nursery))
+                        (setf cur-src src)
+                        (do-block-starts (obj space src)
+                          (map-object-references model obj #'seed-slot))))))
+                (let ((only-blk (when (= cnt 1) (svref vec 0)))
+                      (sbs (sb-space-superblocks space))
+                      (blks (sb-space-blocks space)))
+                  (do-metablocks (mb space)
+                    (let* ((sb (sb-at sbs (mb-sb-index mb)))
+                           (ml (mb-local-index mb))
+                           (b-base (mb-block-start mb))
+                           (bc (mb-block-count mb))
+                           (mb-dirty-p (zerop (stratum-ref (sb-fine-metablocks sb) ml)))
+                           (mb-has-nursery
+                             (loop for i of-type fixnum below cnt
+                                   for nb = (svref vec i)
+                                   thereis (and nb (= (mb-index mb) (block-mb-index nb)))))
+                           (mb-foreign-out (or (= 1 (stratum-ref (sb-mb-points-to-foreign sb) ml))
+                                               (not (bitmatrix-row-empty-p (sb-mb-points-to sb) ml)))))
+                      (declare (type fixnum ml b-base bc))
+                      (when (or mb-dirty-p mb-has-nursery mb-foreign-out)
+                        (let ((bd (mb-blk-dirty mb))
+                              (bf (mb-blk-points-to-foreign mb))
+                              (bpt (mb-blk-points-to mb)))
+                          (dotimes (bl bc)
+                            (when (or (/= 0 (stratum-ref bd bl))
+                                      (and mb-foreign-out (= 1 (stratum-ref bf bl)))
+                                      (and mb-has-nursery
+                                           (loop for i of-type fixnum below cnt
+                                                 for nb = (svref vec i)
+                                                 thereis (and nb
+                                                              (= (mb-index mb) (block-mb-index nb))
+                                                              (bitmatrix-edge-p bpt bl (block-local-index nb))))))
+                              (let ((src (blk-at blks (+ b-base bl))))
+                                (unless (or (eq src only-blk)
+                                            (eq (block-role src) :free)
+                                            (eq (block-role src) :large-cont))
+                                  (setf cur-src src)
+                                  (do-block-starts (obj space src)
+                                    (map-object-references model obj #'seed-slot))))))))))))))))
     (loop for i of-type fixnum downfrom (1- cnt) to 0 do
       (let ((b (svref vec i)))
         (when (and b (eq (block-role b) :nursery))
-          (let ((mb (mb-at (sb-space-metablocks space) (block-mb-index b)))
-                (lr (svref mroots i)))
-            (unless (bitmatrix-column-nonempty-p (mb-blk-points-to mb) (block-local-index b))
-              (incf peeled (%peel-nursery-block-mgc space model b lr out scratch))
-              (when (zerop (block-allocated-objects b))
-                (%nursery-untrack-block nursery b)
-                (release-claimore-block space b)))))))
+          (incf peeled (%peel-nursery-block-mgc space b (svref mroots i) out scratch))
+          (when (zerop (block-allocated-objects b))
+            (%nursery-untrack-block nursery b)
+            (release-claimore-block space b)))))
+    (when (plusp peeled)
+      (adjust-allocated-count space (- peeled)))
     (incf (nursery-mgc-count nursery))
     (incf (nursery-peeled-objects nursery) peeled)
     (clamsara::%stat-inc (plan-stats plan) clamsara::+cstat-minors+)
     peeled))
 
+(defun %claimore-shade-block-mature-targets (space model pol blk)
+  "Before in-place promoting a nursery block to :MATURE during an active concurrent mature
+cycle, shade any outgoing mature targets so mature GC never misses them if BLK stops being
+visited as :NURSERY."
+  (when (plusp (aref (%cfp-state (%sbs-pool space)) 2))
+    (flet ((shade-loc (loc)
+             (multiple-value-bind (da dp) (reference-address model (load-reference model loc))
+               (when (and dp (in-allocator-p space da))
+                 (let ((dblk (sb-space-normalize-block space (sb-space-block-of space da))))
+                   (unless (or (eq dblk blk) (eq (block-role dblk) :free) (eq (block-role dblk) :nursery))
+                     (%claimore-barrier-on-edge pol space blk dblk)))))))
+      (declare (dynamic-extent #'shade-loc))
+      (do-block-starts (obj space blk)
+        (map-object-references model obj #'shade-loc)))))
+
 ;;; ---------------------------------------------------------------------------
 ;;; Nursery OVC (STW-Free Lock-Free Precise Promoting Compaction — 0.0 B!)
 ;;; ---------------------------------------------------------------------------
 (defun %nursery-ovc (plan nursery roots)
-  "STW-free, lock-free nursery evacuation/promotion into mature space.
-Safe to execute simultaneously across N parallel OS threads AND concurrently
-with parallel Claimore mature GC workers (uses per-block FORWARDING-CLEAR-RANGE!)."
   (let* ((space (plan-mature plan))
          (model (collector-model plan))
          (pol (plan-policy plan))
@@ -243,23 +254,24 @@ with parallel Claimore mature GC workers (uses per-block FORWARDING-CLEAR-RANGE!
          (vec (%nur-blocks nursery))
          (cnt (nursery-owned-count nursery))
          (cset (%nur-ovc-cset nursery))
+         (dsts (%nur-ovc-dsts nursery))
          (wvec (%nur-ovc-work nursery))
          (wcap (length wvec))
          (wtop 0)
+         (evac-failed-p nil)
+         (work-overflow-p nil)
          (promoted 0))
     (declare (type simple-vector vec) (type (simple-array (unsigned-byte 64) (*)) wvec)
              (type fixnum cnt wcap wtop promoted))
     (stratum-clear cset)
-    ;; Reverse loop promotes public nursery blocks in place to :mature (lock-free, 0 B!)
+    (stratum-clear dsts)
     (loop for i of-type fixnum downfrom (1- cnt) to 0 do
       (let ((b (svref vec i)))
         (when (and b (eq (block-role b) :nursery) (eql (block-owner-nursery b) nid))
           (if (stratum-next-set (block-public-bits b) 0)
               (progn
+                (%claimore-shade-block-mature-targets space model pol b)
                 (%return-nursery-bm space b)
-                ;; Mark born-live if a mature cycle is active before dropping :nursery role!
-                (when (%cp-cycle-active-p pol)
-                  (%claimore-mark-born-live pol space b))
                 (setf (block-role b) :mature (block-owner-nursery b) nil)
                 (%nursery-untrack-block nursery b))
               (setf (stratum-ref cset (block-index b)) 1)))))
@@ -272,11 +284,16 @@ with parallel Claimore mature GC workers (uses per-block FORWARDING-CLEAR-RANGE!
                      (when present (return-from evac-ref (rebuild-reference model val target))))
                    (multiple-value-bind (dst ok)
                        (%reserve-mature-bytes space (object-span model val))
-                     (unless ok (return-from evac-ref val))
+                     (unless ok
+                       (setf evac-failed-p t)
+                       (return-from evac-ref val))
                      (let ((moved (evacuate-object model val dst nil fwd)))
-                       (when (< wtop wcap)
-                         (setf (aref wvec wtop) (the (unsigned-byte 64) dst))
-                         (incf wtop))
+                       (setf (stratum-ref dsts (sb-space-block-index-of space dst)) 1)
+                       (if (< wtop wcap)
+                           (progn
+                             (setf (aref wvec wtop) (the (unsigned-byte 64) dst))
+                             (incf wtop))
+                           (setf work-overflow-p t))
                        (incf promoted)
                        moved)))))
              (repair-loc (owner loc)
@@ -295,70 +312,81 @@ with parallel Claimore mature GC workers (uses per-block FORWARDING-CLEAR-RANGE!
                       (new (evac-ref old)))
                  (unless (eql old new)
                    (store-reference model loc new)
-                   (multiple-value-bind (da dp) (reference-address model new)
-                     (when dp
-                       (record-source-local-edge space
-                                                 (reference-location-address model loc)
-                                                 da))))))
+                   ;; Mark patched clean referrer dirty (0 re-scans, sound for both compaction & L1 refresh!)
+                   (let* ((sa (reference-location-address model loc))
+                          (sblk (sb-space-normalize-block space (sb-space-block-of space sa)))
+                          (smb (mb-at (sb-space-metablocks space) (block-mb-index sblk))))
+                     (when (zerop (stratum-ref (mb-blk-dirty smb) (block-local-index sblk)))
+                       (claimore-mark-block-dirty space sblk)
+                       (claimore-bump-staleness
+                        space (sb-at (sb-space-superblocks space) (block-sb-index sblk))
+                        (mb-local-index smb)))))))
+             ;; Promoted destination mature blocks are already marked blk-dirty = 1 on reserve!
+             ;; If a concurrent mature cycle is active, also shade any outgoing mature target
+             ;; via Dijkstra barrier so evacuating + freeing the nursery block never hides a white edge!
              (rep-slot (loc)
                (let ((new (repair-loc model loc)))
-                 (multiple-value-bind (da dp) (reference-address model new)
-                   (when dp
-                     (record-source-local-edge space
-                                               (reference-location-address model loc)
-                                               da))))))
+                 (when (%cp-cycle-active-p pol)
+                   (multiple-value-bind (da dp) (reference-address model new)
+                     (when (and dp (in-allocator-p space da))
+                       (let ((dblk (sb-space-normalize-block space (sb-space-block-of space da))))
+                         (when (zerop (stratum-ref cset (block-index dblk)))
+                           (%claimore-barrier-on-edge pol space dblk dblk))))))
+                 new)))
         (declare (dynamic-extent #'rep-root #'rep-pub #'rep-incoming-slot #'rep-slot))
         (when roots (map-root-references roots #'rep-root))
         (when pub-roots (participant-seed-roots pub-roots nil #'rep-pub))
-        ;; Scan all non-CSet live blocks that have outgoing edges into CSet
         (when (stratum-next-set cset 0)
-          (flet ((scan-incoming-obj (obj) (map-object-references model obj #'rep-incoming-slot)))
-            (declare (dynamic-extent #'scan-incoming-obj))
-            (let* ((sbs (sb-space-superblocks space))
-                   (mbs (sb-space-metablocks space))
-                   (blks (sb-space-blocks space))
-                   (mbs-per-sb (sb-space-mbs-per-sb space)))
-              (declare (type simple-vector sbs mbs blks) (type fixnum mbs-per-sb))
-              (dotimes (si (length sbs))
-                (let* ((sb (sb-at sbs si))
-                       (mb-f (sb-mb-points-to-foreign sb))
-                       (mb-pt (sb-mb-points-to sb))
-                       (mb-base (* si mbs-per-sb)))
-                  (declare (type fixnum mb-base))
-                  (dotimes (ml (sb-mb-count sb))
-                    (let* ((mi (+ mb-base ml))
-                           (mb (mb-at mbs mi))
-                           (b-pt (mb-blk-points-to mb))
-                           (b-f (mb-blk-points-to-foreign mb))
-                           (b-base (mb-block-start mb))
-                           (bc (mb-block-count mb))
-                           (mb-has-cset (loop for dl of-type fixnum below bc
-                                              thereis (= 1 (stratum-ref cset (+ b-base dl)))))
-                           (mb-foreign-out (or (= 1 (stratum-ref mb-f ml))
-                                               (not (bitmatrix-row-empty-p mb-pt ml)))))
-                      (declare (type fixnum mi b-base bc))
-                      (when (or mb-has-cset mb-foreign-out)
-                        (dotimes (bl bc)
-                          (let* ((bi (+ b-base bl))
-                                 (src (blk-at blks bi)))
-                            (when (and (zerop (stratum-ref cset bi))
-                                       (not (eq (block-role src) :free))
-                                       (not (eq (block-role src) :large-cont))
-                                       (or (and mb-foreign-out (= 1 (stratum-ref b-f bl)))
-                                           (and mb-has-cset
-                                                (loop for dl of-type fixnum below bc
-                                                      thereis (and (= 1 (stratum-ref cset (+ b-base dl)))
-                                                                   (bitmatrix-edge-p b-pt bl dl))))))
-                              (block-map-starts space src #'scan-incoming-obj))))))))))))
+          (let ((sbs (sb-space-superblocks space))
+                (blks (sb-space-blocks space)))
+            (do-metablocks (mb space)
+              (let* ((sb (sb-at sbs (mb-sb-index mb)))
+                     (ml (mb-local-index mb))
+                     (b-d (mb-blk-dirty mb))
+                     (b-pt (mb-blk-points-to mb))
+                     (b-f (mb-blk-points-to-foreign mb))
+                     (b-base (mb-block-start mb))
+                     (bc (mb-block-count mb))
+                     (mb-dirty-p (zerop (stratum-ref (sb-fine-metablocks sb) ml)))
+                     (mb-has-cset (loop for dl of-type fixnum below bc
+                                        thereis (= 1 (stratum-ref cset (+ b-base dl)))))
+                     (mb-foreign-out (or (= 1 (stratum-ref (sb-mb-points-to-foreign sb) ml))
+                                         (not (bitmatrix-row-empty-p (sb-mb-points-to sb) ml)))))
+                (when (or mb-dirty-p mb-has-cset mb-foreign-out)
+                  (dotimes (bl bc)
+                    (let* ((bi (+ b-base bl))
+                           (src (blk-at blks bi)))
+                      (when (and (zerop (stratum-ref cset bi))
+                                 (not (eq (block-role src) :free))
+                                 (not (eq (block-role src) :large-cont))
+                                 (or (/= 0 (stratum-ref b-d bl))
+                                     (and mb-foreign-out (= 1 (stratum-ref b-f bl)))
+                                     (and mb-has-cset
+                                          (loop for dl of-type fixnum below bc
+                                                thereis (and (= 1 (stratum-ref cset (+ b-base dl)))
+                                                             (bitmatrix-edge-p b-pt bl dl))))))
+                        (do-block-starts (obj space src)
+                          (map-object-references model obj #'rep-incoming-slot))))))))))
         (flet ((drain ()
-                 (loop while (plusp wtop) do
-                   (decf wtop)
-                   (let ((obj (reference-at model (aref wvec wtop))))
-                     (map-object-references model obj #'rep-slot))))
+                 (loop
+                   (loop while (plusp wtop) do
+                     (decf wtop)
+                     (map-object-references model (reference-at model (aref wvec wtop)) #'rep-slot))
+                   (unless work-overflow-p (return))
+                   ;; Work-buffer overflow fallback: scan nursery-private OVC-DSTS until fixed point
+                   ;; (immune to concurrent mature GC clearing mb-blk-dirty!).
+                   (setf work-overflow-p nil)
+                   (let ((blks (sb-space-blocks space)))
+                     (flet ((scan-dst (dbi)
+                              (do-block-starts (obj space (blk-at blks dbi))
+                                (map-object-references model obj #'rep-slot))))
+                       (declare (dynamic-extent #'scan-dst))
+                       (stratum-map-set-range dsts 0 (stratum-cell-count dsts) #'scan-dst)))))
                (live-p (addr)
                  (or (not (in-allocator-p space addr))
                      (let ((bi (block-index (sb-space-normalize-block space (sb-space-block-of space addr)))))
-                       (or (zerop (stratum-ref cset bi))
+                       (or evac-failed-p
+                           (zerop (stratum-ref cset bi))
                            (nth-value 1 (forwarding-lookup fwd (reference-at model addr)))))))
                (mark-a (addr) (evac-ref (reference-at model addr))))
           (declare (dynamic-extent #'drain #'live-p #'mark-a))
@@ -375,39 +403,77 @@ with parallel Claimore mature GC workers (uses per-block FORWARDING-CLEAR-RANGE!
                            (not (pub-object-public-p space addr)))))))
         (declare (dynamic-extent #'keep-pub-p))
         (participant-retire-dead pub-roots #'keep-pub-p)))
-    ;; Clear ONLY this nursery's CSet blocks in the off-heap forwarding table BEFORE releasing!
+    ;; On partial OOM, heal unforwarded survivors in CSet blocks BEFORE clearing fwd,
+    ;; and clear moved objects' start bits + counts so in-place promoted blocks preserve bijection!
+    (when evac-failed-p
+      (let ((gshift (sb-space-grain-shift space)))
+        (declare (type fixnum gshift))
+        (flet ((heal-slot (loc)
+                 (let ((val (load-reference model loc)))
+                   (multiple-value-bind (addr ptr) (reference-address model val)
+                     (when (and ptr (in-allocator-p space addr))
+                       (multiple-value-bind (target present) (forwarding-lookup fwd val)
+                         (when present
+                           (store-reference model loc (rebuild-reference model val target)))))))))
+          (declare (dynamic-extent #'heal-slot))
+          (dotimes (i (nursery-owned-count nursery))
+            (let ((b (svref vec i)))
+              (when (and b (= 1 (stratum-ref cset (block-index b))))
+                (let* ((storage (block-storage b))
+                       (starts (line-hole-starts storage))
+                       (bbase (block-base b))
+                       (moved-in-b 0))
+                  (declare (type fixnum moved-in-b))
+                  (do-block-starts (obj space b)
+                    (if (nth-value 1 (forwarding-lookup fwd obj))
+                        (let ((a (reference-address model obj)))
+                          (stratum-cas starts (ash (- a bbase) (- gshift)) 1 0)
+                          (incf moved-in-b))
+                        (map-object-references model obj #'heal-slot)))
+                  (when (plusp moved-in-b)
+                    (line-hole-adjust-allocated! storage (- moved-in-b))
+                    (adjust-allocated-count space (- moved-in-b))))))))))
     (loop for i of-type fixnum downfrom (1- (nursery-owned-count nursery)) to 0 do
       (let ((b (svref vec i)))
         (when (and b (= 1 (stratum-ref cset (block-index b))))
           (forwarding-clear-range fwd (block-base b) (block-limit b))
-          (%nursery-untrack-block nursery b)
-          (release-claimore-block space b))))
+          (if evac-failed-p
+              ;; Mature OOM: promote surviving CSet block in-place instead of freeing live objects!
+              (progn
+                (%claimore-shade-block-mature-targets space model pol b)
+                (%return-nursery-bm space b)
+                (setf (block-role b) :mature (block-owner-nursery b) nil)
+                (%nursery-untrack-block nursery b))
+              (progn
+                (%nursery-untrack-block nursery b)
+                (release-claimore-block space b))))))
     (incf (nursery-ovc-count nursery))
     (clamsara::%stat-inc (plan-stats plan) clamsara::+cstat-minors+)
     promoted))
 
-(defgeneric %call-with-nursery-stop (domain plan nursery thunk))
-(defmethod %call-with-nursery-stop ((domain protection-domain) plan nursery thunk)
-  (declare (ignore domain plan nursery))
-  ;; STW-free: Claimore nursery collection operates exclusively on its own thread-local nursery!
-  (funcall thunk))
-(defmethod %call-with-nursery-stop ((domain scoped-protection-domain) plan nursery thunk)
-  (declare (ignore plan))
-  (%acquire-scoped-protection domain nursery (%nur-scope-token nursery))
-  (unwind-protect (funcall thunk)
-    (release-scoped-protection domain nursery)))
+;;; Pure CLOS Domain-Scoped Nursery Collection Dispatch (ZERO thunk funcall!)
+(defgeneric claimore-collect-nursery-in-domain (domain plan nursery roots mode))
+
+(defmethod claimore-collect-nursery-in-domain ((domain protection-domain) plan nursery roots mode)
+  (declare (ignore domain))
+  (case mode
+    (:mgc (%nursery-mgc plan nursery roots))
+    (:ovc (%nursery-ovc plan nursery roots))
+    (otherwise
+     (let ((peeled (%nursery-mgc plan nursery roots)))
+       (if (plusp peeled) peeled (%nursery-ovc plan nursery roots))))))
+
+(defmethod claimore-collect-nursery-in-domain :around ((domain scoped-protection-domain) plan nursery roots mode)
+  (declare (ignore roots))
+  ;; Pure thread-local MGC under a publication barrier (DLG-r) touches ONLY this
+  ;; thread's private nursery blocks — zero global/scoped stop atomics needed!
+  (if (and (eq mode :mgc) (%cp-published-roots (plan-policy plan)))
+      (call-next-method)
+      (progn
+        (%acquire-scoped-protection domain nursery (%nur-scope-token nursery))
+        (unwind-protect (call-next-method)
+          (release-scoped-protection domain nursery)))))
 
 (defun claimore-collect-nursery (plan nursery roots &key (mode :auto))
   "STW-free thread-local nursery collection (:MGC fast line peeling, :OVC precise compaction, or :AUTO)."
-  (let ((domain (collector-domain plan)))
-    (flet ((do-it ()
-             (case mode
-               (:mgc (%nursery-mgc plan nursery roots))
-               (:ovc (%nursery-ovc plan nursery roots))
-               (otherwise
-                (let ((peeled (%nursery-mgc plan nursery roots)))
-                  (if (plusp peeled)
-                      peeled
-                      (%nursery-ovc plan nursery roots)))))))
-      (declare (dynamic-extent #'do-it))
-      (%call-with-nursery-stop domain plan nursery #'do-it))))
+  (claimore-collect-nursery-in-domain (collector-domain plan) plan nursery roots mode))

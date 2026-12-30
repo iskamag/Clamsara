@@ -10,10 +10,11 @@
    #:block-starts #:block-lines #:block-public-bits
    #:claimore-metablock #:mb-index #:mb-sb-index #:mb-local-index
    #:mb-block-start #:mb-block-count
-   #:mb-blk-occupied #:mb-blk-points-to #:mb-blk-points-to-foreign #:mb-blk-points-forward
-   #:mb-blk-dirty-gen
+   #:mb-blk-occupied #:mb-blk-dirty
+   #:mb-blk-points-to #:mb-blk-points-to-foreign #:mb-blk-points-forward
    #:claimore-superblock #:sb-index #:sb-mb-start #:sb-mb-count
-   #:sb-mb-occupied #:sb-fine-metablocks #:sb-mb-points-to #:sb-mb-points-to-foreign
+   #:sb-mb-occupied #:sb-fine-metablocks #:sb-mb-stale
+   #:sb-mb-points-to #:sb-mb-points-to-foreign
    #:superblock-space #:make-superblock-space
    #:sb-space-block-size #:sb-space-block-shift #:sb-space-line-size #:sb-space-line-shift
    #:sb-space-grain #:sb-space-grain-shift #:sb-space-large-threshold
@@ -38,8 +39,10 @@
    #:claimore-compact-metablock #:claimore-move-compact-block
    #:claimore-verify-invariants
    ;; Stats & Observability (for Gate 6 proofs)
+   #:claimore-stale-threshold
    #:claimore-payload-blocks-scanned #:claimore-map-remapped-blocks
    #:claimore-copy-compacted-blocks #:claimore-move-compacted-blocks
-   #:claimore-self-healed-foreign-bits #:claimore-dead-mbs-reclaimed
-   #:claimore-dead-blocks-reclaimed #:claimore-last-learned-edges))
+   #:claimore-self-healed-foreign-bits #:claimore-stale-refreshes
+   #:claimore-dead-mbs-reclaimed #:claimore-dead-blocks-reclaimed
+   #:claimore-last-learned-edges))
 (in-package #:clamsara.claimore)

@@ -1,6 +1,6 @@
 ;;; Data-driven Snowgrave closed-unit verification & nanosecond benchmark for
-;;; all 7 modern Clamsara v21 composable collectors (G1, Iso+G1, Iso+DLG-r,
-;;; Real Claimore v21, Claimore+DLG-r, C4, LXR).
+;;; Clamsara v21 composable collectors (G1, Iso+G1, Iso+DLG-r, Claimore,
+;;; Claimore+DLG-r, C4, LXR).
 ;;; Uses ONLY public Snowgrave APIs (zero internal Snowgrave pokes), poisons ALL
 ;;; closed selectors, verifies 0.0 B host consing and closed heap integrity.
 (require :asdf)
@@ -43,132 +43,61 @@
     (nreverse forms)))
 
 (defparameter *v21-runtime-files*
-  (mapcar (lambda (p) (asdf:system-relative-pathname :clamsara p))
-          '("memory/protocol.lisp" "memory/flat-memory.lisp"
-            "strata/protocol.lisp" "strata/indexers.lisp" "strata/backings.lisp" "strata/summaries.lisp"
-            "engine/admission.lisp" "engine/requests.lisp" "engine/protocol.lisp"
-            "engine/barrier-protocol.lisp" "engine/allocators.lisp" "engine/pending.lisp"
-            "engine/tracing-work.lisp" "engine/marks.lisp" "engine/spaces.lisp"
-            "engine/immix.lisp" "engine/geometry.lisp" "engine/forwarding.lisp"
-            "engine/classic.lisp"
-            "engine/raw-metadata.lisp"
-            "engine/concurrency/conditions.lisp" "engine/concurrency/protection.lisp"
-            "engine/concurrency/satb.lisp" "engine/concurrency/work-packets.lisp"
-            "engine/concurrency/mark-coordinator.lisp" "engine/concurrency/conditionals.lisp"
-            "engine/concurrency/tlab.lisp"
-            "engine/regions.lisp" "engine/publication.lisp"
-            "engine/g1.lisp" "engine/iso.lisp"
-            "engine/claimore/space.lisp" "engine/claimore/barrier.lisp"
-            "engine/claimore/nursery.lisp" "engine/claimore/mature.lisp"
-            "engine/c4.lisp" "engine/lxr.lisp"
-            "examples/raw-word-model.lisp"
-            "tools/closed-collectors-entry.lisp")))
+  (append (snowgrave:asdf-source-files
+           '(:clamsara/memory-protocol :clamsara/memory-sim
+             :clamsara/strata-protocol :clamsara/strata
+             :clamsara :clamsara/raw-metadata :clamsara/concurrency
+             :clamsara/regions :clamsara/publication
+             :clamsara/g1 :clamsara/iso :clamsara/claimore
+             :clamsara/c4 :clamsara/lxr :clamsara/raw-word-model)
+           :exclude '("memory/package" "memory/host-atomics" "memory/admission" "memory/simulator"
+                      "strata/protocol-package" "strata/package"
+                      "engine/package" "engine/regions-package" "engine/publication-package"
+                      "engine/g1-package" "engine/iso-package" "engine/claimore-package"
+                      "engine/c4-package" "engine/lxr-package"))
+          (list (asdf:system-relative-pathname :clamsara "tools/closed-collectors-entry.lisp"))))
 
+;;; Only mutable/paired/cross-class-mutated/vector roles need explicit declaration —
+;;; ~170 immutable record & typed-array :reader slots across all 7 collectors are auto-inferred!
 (defparameter *v21-roles*
-  '((clamsara.closed-collectors-entry:collector-bench-state
-     clamsara.closed-collectors-entry::plan
-     clamsara.closed-collectors-entry::roots
-     clamsara.closed-collectors-entry::aux
-     clamsara.closed-collectors-entry::extra)
-    (clamsara:collector clamsara::domain)
-    (clamsara:precise-collector clamsara::model)
-    (clamsara:collector-plan clamsara::nursery clamsara::mature clamsara::large
-                             clamsara::barriers clamsara::coordination
-                             clamsara::forwarding clamsara::conditionals
-                             clamsara::policy clamsara::stats)
-    (clamsara:allocator clamsara::model clamsara::requests clamsara::indexer)
+  '((clamsara:collector clamsara::domain)
     (clamsara:object-model clamsara::domain)
+    (clamsara:allocator clamsara::indexer)
+    (clamsara:off-heap-forwarding-table clamsara::indexer)
+    (clamsara:vector-roots clamsara::domain)
     (clamsara:remembering-model clamsara::cards clamsara:read-barrier)
-    (clamsara:write-barrier clamsara:allocator clamsara:collector)
-    (clamsara:read-barrier clamsara:allocator clamsara:collector)
+    (clamsara:write-barrier clamsara:collector)
+    (clamsara:read-barrier clamsara:collector)
     (clamsara:barrier-pipeline clamsara::stages)
-    (clamsara:read-barrier-pipeline clamsara::stages)
-    (clamsara:in-header-forwarding clamsara::model)
-    (clamsara:off-heap-forwarding-table clamsara::model clamsara::indexer
-                                        clamsara.strata-protocol:stratum)
-    (clamsara.raw-word-model:raw-word-model space)
-    (clamsara.concurrency:concurrent-mark-coordinator clamsara.concurrency::pool
-                                                      clamsara.concurrency::termination
-                                                      clamsara.concurrency::satb)
-    (clamsara.concurrency:termination-coordinator clamsara.concurrency::pool)
-    (clamsara.concurrency:work-packet-pool clamsara.concurrency::packets)
-    ;; Strata & Immix
-    (clamsara.strata:radix-summary-stratum clamsara.strata::backing
-                                           clamsara.strata::leaf
-                                           clamsara.strata::root)
-    (clamsara.strata:bounded-active-stratum clamsara.strata::backing)
-    (clamsara.strata:count-summary-stratum clamsara.strata::backing)
     (clamsara.strata:double-buffered-stratum-pair (clamsara.strata::front clamsara.strata::back))
-    (clamsara.strata:two-tier-rset-stratum clamsara.strata::coarse)
-    (clamsara:immix-allocator clamsara::alloc-state
-                              clamsara::starts-stratum clamsara::lines-stratum
-                              clamsara::live-lines-stratum clamsara::candidates-stratum
-                              clamsara::line-counts)
-    ;; Regions / G1 / Iso / Publication
-    (clamsara.regions:region-space clamsara.regions::geometry clamsara.regions::free-pool
-                                   clamsara.regions::regions clamsara.regions::region-indexer
-                                   clamsara.regions::card-indexer clamsara.regions::grain-indexer
-                                   clamsara.regions::mark-pair)
-    (clamsara.regions::region-free-pool clamsara.regions::in-free-stack)
+    (clamsara.concurrency:work-packet-pool clamsara.concurrency::packets)
+    (clamsara.concurrency:termination-coordinator clamsara.concurrency::satb-buffers)
+    (clamsara.regions:region-space clamsara.regions::regions)
     (clamsara.regions:heap-region clamsara.regions::starts clamsara.regions::public-bits
                                   clamsara.regions::rset)
-    (clamsara.g1:g1-barrier space clamsara.g1::dirty-cards clamsara.g1::dirty-queue clamsara.g1::coord)
     (clamsara.g1:g1-policy clamsara.g1::evac-failed clamsara.g1::humongous-ref
                            clamsara.g1::evac-work)
     (clamsara.iso:iso-actor clamsara.iso::cset-bits clamsara.iso::evac-failed
                             clamsara.iso::evac-work)
-    (clamsara.iso:iso-policy clamsara.iso::published-roots clamsara:read-barrier)
-    (clamsara.publication:strong-dlg-barrier space)
-    (clamsara.publication:dlg-r-published-roots clamsara.publication::active)
-    (clamsara.publication:dlg-r-guard-barrier space clamsara.publication::roots)
-    (clamsara.publication:dlg-r-read-barrier space clamsara.publication::roots
-                                             clamsara.publication::domain)
-    ;; Claimore v21 (Lock-Free, Per-SB Sharded, STW-Free)
-    (clamsara.claimore:superblock-space clamsara.claimore::geometry clamsara.claimore::free-pool
-                                        clamsara.claimore::superblocks
+    (clamsara.claimore:superblock-space clamsara.claimore::superblocks
                                         clamsara.claimore::metablocks
                                         clamsara.claimore::blocks
-                                        clamsara.claimore::sb-rc
                                         clamsara.claimore::nursery-matrices)
     (clamsara.claimore::claimore-free-pool clamsara.claimore::bm-pool
-                                           clamsara.claimore::bm-in-use
                                            clamsara.claimore::active-policy)
-    (clamsara.claimore:claimore-superblock clamsara.claimore::mb-occupied
-                                           clamsara.claimore::fine-metablocks
-                                           clamsara.claimore::mb-points-to
-                                           clamsara.claimore::mb-points-to-foreign
-                                           clamsara.claimore::free-blocks)
-    (clamsara.claimore:claimore-metablock clamsara.claimore::blk-occupied
-                                          clamsara.claimore::blk-points-to
-                                          clamsara.claimore::blk-points-to-foreign
-                                          clamsara.claimore::blk-points-forward
-                                          clamsara.claimore::blk-dirty-gen)
-    (clamsara.claimore:claimore-block clamsara.claimore::starts
-                                      clamsara.claimore::lines
-                                      clamsara.claimore::public-bits)
-    (clamsara.claimore:claimore-source-barrier space)
     (clamsara.claimore:claimore-nursery clamsara.claimore::owned-blocks
                                         clamsara.claimore::mgc-out
                                         clamsara.claimore::mgc-scratch
                                         clamsara.claimore::mgc-roots
-                                        clamsara.claimore::ovc-cset)
-    (clamsara.claimore:claimore-policy clamsara.claimore::published-roots
-                                       clamsara:read-barrier
-                                       clamsara.claimore::coord
-                                       clamsara.claimore::live-mbs
+                                        clamsara.claimore::ovc-cset
+                                        clamsara.claimore::ovc-dsts)
+    (clamsara.claimore:claimore-policy clamsara.claimore::live-mbs
                                        clamsara.claimore::live-blks
                                        clamsara.claimore::scanned-blks
-                                       clamsara.claimore::born-live-blks)
-    ;; C4
-    (clamsara.c4:c4-policy clamsara.c4::mark-bits clamsara.c4::relocating-regions
-                           clamsara.c4::dead-regions clamsara.c4::pinned-regions
-                           clamsara.regions:region-live-bytes)
-    (clamsara.c4:c4-lvb-barrier space clamsara.c4::plan)
-    ;; LXR
-    (clamsara.lxr:lxr-coalescing-barrier space clamsara.lxr::logged-bits
-                                         clamsara.lxr::coord)
-    (clamsara.lxr:lxr-policy clamsara.lxr::rc-stratum clamsara.lxr::root-pins
-                             clamsara.lxr::mark-bits clamsara.lxr::born-bits)))
+                                       clamsara.claimore::cycle-occupied
+                                       clamsara.claimore::cycle-dirty
+                                       clamsara.claimore::shaded-blks)
+    (clamsara.c4:c4-lvb-barrier clamsara.c4::plan)))
 
 (defparameter *bench-specs*
   '((:name "G1 Young Evac"

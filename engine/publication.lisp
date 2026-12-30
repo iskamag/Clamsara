@@ -170,17 +170,14 @@
   (let* ((addrs (%dlgr-addrs table))
          (active (%dlgr-active table))
          (cap (length addrs))
-         (cursor 0))
-    (declare (type (simple-array (unsigned-byte 64) (*)) addrs) (type fixnum cap cursor))
-    (loop for cand = (stratum-next-clear active cursor cap) while cand do
-      (if (stratum-test-and-set! active (the fixnum cand))
-          (progn
-            (setf (aref addrs (the fixnum cand)) addr)
-            (memory-fence-primitive :release)
-            (%dlgr-raise-hwm table (1+ (the fixnum cand)))
-            (atomic-inc-u64 (%dlgr-state table) 1)
-            (return-from dlg-r-roots-register (the fixnum cand)))
-          (setf cursor (1+ (the fixnum cand)))))
+         (cand (stratum-claim-clear-bit active 0 cap)))
+    (declare (type (simple-array (unsigned-byte 64) (*)) addrs) (type fixnum cap))
+    (when cand
+      (setf (aref addrs (the fixnum cand)) addr)
+      (memory-fence-primitive :release)
+      (%dlgr-raise-hwm table (1+ (the fixnum cand)))
+      (atomic-inc-u64 (%dlgr-state table) 1)
+      (return-from dlg-r-roots-register (the fixnum cand)))
     (error 'clamsara-error :message "DLG-r published roots capacity exhausted")))
 
 (defun dlg-r-roots-remove (table addr)

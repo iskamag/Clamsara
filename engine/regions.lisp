@@ -236,7 +236,7 @@
   region)
 
 (defun region-acquire-free (space &key (role :eden) owner-actor)
-  "Lock-free region acquisition via atomic bitmap claim (zero spin-locks, zero ABA)."
+  "Lock-free region acquisition via STRATUM-CLAIM-SET-BIT (zero spin-locks, zero ABA)."
   (let* ((pool (%rspace-pool space))
          (st (%rfp-state pool))
          (in-st (%rfp-in-stack pool))
@@ -246,29 +246,20 @@
              (type simple-vector regs) (type fixnum rcount))
     (when (zerop rcount) (return-from region-acquire-free nil))
     (let* ((start (let ((h (aref st 1))) (if (< h rcount) (the fixnum h) 0)))
-           (wrapped nil)
-           (pos start))
-      (declare (type fixnum start pos))
-      (loop
-        (let ((hit (stratum-next-set in-st pos)))
-          (cond
-            ((and hit (or (not wrapped) (< (the fixnum hit) start)))
-             (let ((idx (the fixnum hit)))
-               (if (nth-value 1 (stratum-cas in-st idx 1 0))
-                   (progn
-                     (atomic-dec-u64 st 0)
-                     (setf (aref st 1) (if (< (1+ idx) rcount) (1+ idx) 0))
-                     (let ((r (region-at regs idx)))
-                       (%reset-region-unlocked r)
-                       (setf (region-owner-actor r) owner-actor)
-                       (memory-fence-primitive :release)
-                       (setf (region-role r) role)
-                       (memory-fence-primitive :release)
-                       (return r)))
-                   (setf pos (1+ idx)))))
-            ((not wrapped)
-             (setf wrapped t pos 0))
-            (t (return nil))))))))
+           (idx (or (stratum-claim-set-bit in-st start rcount)
+                    (when (plusp start) (stratum-claim-set-bit in-st 0 start)))))
+      (declare (type fixnum start))
+      (when idx
+        (let ((i (the fixnum idx)))
+          (atomic-dec-u64 st 0)
+          (setf (aref st 1) (if (< (1+ i) rcount) (1+ i) 0))
+          (let ((r (region-at regs i)))
+            (%reset-region-unlocked r)
+            (setf (region-owner-actor r) owner-actor)
+            (memory-fence-primitive :release)
+            (setf (region-role r) role)
+            (memory-fence-primitive :release)
+            r))))))
 
 (defun region-acquire-humongous (space bytes &key owner-actor)
   "Lock-free contiguous multi-region humongous reservation with atomic CAS rollback."

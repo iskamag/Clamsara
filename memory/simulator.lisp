@@ -142,12 +142,6 @@
 (defun sim-page-number (space address)
   (ash address (- (page-shift space))))
 
-(defun sim-get-pte (space address)
-  (%sim-vm-lock space)
-  (unwind-protect
-       (gethash (sim-page-number space address) (slot-value space 'ptes))
-    (%sim-vm-unlock space)))
-
 (defun sim-resolve-page (space address access-kind)
   "Resolve ADDRESS to its physical SIM-FRAME for ACCESS-KIND (:READ or :WRITE).
 Captures the frame under %SIM-VM-LOCK and releases the lock BEFORE invoking

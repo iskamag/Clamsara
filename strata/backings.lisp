@@ -1887,6 +1887,12 @@ Returns the previous bit value (0 or 1)."
   (let ((rem (logand n 63)))
     (if (zerop rem) +u64-all-ones+ (%u64-low-bits-mask rem))))
 
+(defgeneric host-bit-stratum-p (stratum)
+  (:documentation "Pure CLOS predicate true iff STRATUM is a HOST-BIT-STRATUM (avoids runtime TYPEP)."))
+(defmethod host-bit-stratum-p (stratum)
+  (declare (ignore stratum)) nil)
+(defmethod host-bit-stratum-p ((stratum host-bit-stratum)) t)
+
 (defun bitmatrix-peel-live-set! (matrix initial-bits root-bits out-bits scratch-bits
                                  &key (max-passes 256) (mask-diagonal t) slice-view)
   "True descending greatest-fixed-point (GFP) peel over any square BITMATRIX-STRATUM:
@@ -1921,9 +1927,9 @@ Stops at fixed point L_{k+1} = L_k or MAX-PASSES. Zero dynamic allocation."
     (require-stratum-readable root-bits)
     (require-stratum-writable out-bits)
     (require-stratum-writable scratch-bits)
-    ;; Fast zero-boxing direct-word path when all 4 masks are HOST-BIT-STRATUM.
-    (when (and (typep initial-bits 'host-bit-stratum) (typep root-bits 'host-bit-stratum)
-               (typep out-bits 'host-bit-stratum) (typep scratch-bits 'host-bit-stratum))
+    ;; Fast zero-boxing direct-word path when all 4 masks are HOST-BIT-STRATUM (pure CLOS, 0 runtime TYPEP!).
+    (when (and (host-bit-stratum-p initial-bits) (host-bit-stratum-p root-bits)
+               (host-bit-stratum-p out-bits) (host-bit-stratum-p scratch-bits))
       (let ((iw (%bit-words initial-bits)) (rwv (%bit-words root-bits))
             (ow (%bit-words out-bits)) (sw (%bit-words scratch-bits)))
         (declare (optimize (speed 3) (safety 1))
@@ -2047,12 +2053,12 @@ only within INITIAL-BITS (when supplied). Zero heap allocation for N <= 256."
     (require-stratum-readable root-bits)
     (require-stratum-writable out-bits)
     (require-stratum-writable scratch-bits)
-    ;; Fast zero-boxing direct-word path when all masks are HOST-BIT-STRATUM and N <= 256.
+    ;; Fast zero-boxing direct-word path when all masks are HOST-BIT-STRATUM and N <= 256 (pure CLOS, 0 runtime TYPEP!).
     (when (and (<= rw 4)
-               (or (null initial-bits) (typep initial-bits 'host-bit-stratum))
-               (typep root-bits 'host-bit-stratum)
-               (typep out-bits 'host-bit-stratum)
-               (typep scratch-bits 'host-bit-stratum))
+               (or (null initial-bits) (host-bit-stratum-p initial-bits))
+               (host-bit-stratum-p root-bits)
+               (host-bit-stratum-p out-bits)
+               (host-bit-stratum-p scratch-bits))
       (let ((iw (when initial-bits (%bit-words initial-bits)))
             (rwv (%bit-words root-bits)) (ow (%bit-words out-bits)) (sw (%bit-words scratch-bits)))
         (declare (optimize (speed 3) (safety 1))
@@ -2428,3 +2434,239 @@ only within INITIAL-BITS (when supplied). Zero heap allocation for N <= 256."
       (setf (header-bit-ref model (indexer-index->address indexer i) pos) 0)))
   (setf (stratum-phase s) :open)
   s)
+
+;;; ---------------------------------------------------------------------------
+;;; 10. Composable Line-Hole Allocation Stratum (Lock-Free Immix Block Storage)
+;;;     6 Slots — owns starts + lines + packed active-hole span + allocated count.
+;;;     Any block-based space (Claimore, Immix, etc.) delegates byte reservation
+;;;     directly to STRATUM-RESERVE-BYTES instead of hand-rolling hole carving!
+;;; ---------------------------------------------------------------------------
+(defclass line-hole-stratum (stratum exact-stratum nondestructive-stratum atomic-stratum)
+  ((base        :type (unsigned-byte 64) :initarg :base :reader line-hole-base)
+   (grain-shift :type (integer 0 16) :initarg :grain-shift :reader %lhs-grain-shift)
+   (line-shift  :type (integer 0 20) :initarg :line-shift :reader %lhs-line-shift)
+   (starts      :type shared-host-bit-stratum :initarg :starts :reader line-hole-starts)
+   (lines       :type shared-host-bit-stratum :initarg :lines :reader line-hole-lines)
+   ;; span-words[0] = (cur-off << 32) | hole-limit-off ; span-words[1] = allocated-count
+   (span-words  :type (simple-array (unsigned-byte 64) (2)) :initarg :span-words
+                :reader %lhs-span-words)))
+
+(defun make-line-hole-stratum (base block-size grain-shift line-shift &key (phase :open))
+  (declare (type (unsigned-byte 64) base) (type fixnum block-size grain-shift line-shift))
+  (make-instance 'line-hole-stratum
+                 :base base :grain-shift grain-shift :line-shift line-shift :phase phase
+                 :starts (make-host-bit-stratum (ash block-size (- grain-shift)) :shared-p t)
+                 :lines (make-host-bit-stratum (ash block-size (- line-shift)) :shared-p t)
+                 :span-words (make-array 2 :element-type '(unsigned-byte 64) :initial-element 0)))
+
+(declaim (inline %lhs-pack-span line-hole-cursor (setf line-hole-cursor)
+                 line-hole-allocated-count (setf line-hole-allocated-count)
+                 line-hole-reset-span!))
+
+(defun %lhs-pack-span (cur-off hlim-off)
+  (declare (type fixnum cur-off hlim-off))
+  (logior (ash (the (unsigned-byte 32) cur-off) 32)
+          (the (unsigned-byte 32) hlim-off)))
+
+(defun line-hole-cursor (s)
+  (+ (line-hole-base s) (ash (aref (%lhs-span-words s) 0) -32)))
+
+(defun (setf line-hole-cursor) (addr s)
+  (let* ((words (%lhs-span-words s))
+         (cur-off (the fixnum (- addr (line-hole-base s)))))
+    (loop
+      (let* ((old (aref words 0))
+             (new (%lhs-pack-span cur-off (logand old #xffffffff))))
+        (when (= old (cas-u64-vector words 0 old new))
+          (return addr))))))
+
+(defun line-hole-allocated-count (s)
+  (the fixnum (aref (%lhs-span-words s) 1)))
+
+(defun (setf line-hole-allocated-count) (val s)
+  (setf (aref (%lhs-span-words s) 1) (the (unsigned-byte 64) val)))
+
+(defun line-hole-adjust-allocated! (s delta)
+  (declare (type fixnum delta))
+  (atomic-add-u64 (%lhs-span-words s) 1 delta))
+
+(defun line-hole-reset-span! (s)
+  (setf (aref (%lhs-span-words s) 0) 0)
+  s)
+
+(defun line-hole-mark-full! (s block-size)
+  "Mark entire line-hole stratum occupied by a single large object at offset 0."
+  (declare (type fixnum block-size))
+  (let ((words (%lhs-span-words s))
+        (lines (line-hole-lines s)))
+    (stratum-atomic-or (line-hole-starts s) 0 1)
+    (dotimes (l (stratum-cell-count lines))
+      (stratum-atomic-or lines l 1))
+    (setf (aref words 0) (%lhs-pack-span block-size block-size)
+          (aref words 1) 1)
+    s))
+
+(defun line-hole-peel-live-lines! (s live-lines)
+  "Thread-local zero-atomic MGC peel on LINE-HOLE-STRATUM S using LIVE-LINES:
+copies LIVE-LINES directly into S's lines bitmap, masks dead grains out of S's
+starts bitmap word-by-word using U64-LOGCOUNT, resets active hole span, and
+decrements allocated count in one plain store. Returns count of reclaimed objects."
+  (declare (optimize (speed 3) (safety 1)))
+  (let* ((words (%lhs-span-words s))
+         (sw-arr (%bit-words (line-hole-starts s)))
+         (lw-arr (%bit-words (line-hole-lines s)))
+         (out-arr (%bit-words live-lines))
+         (sw-count (length sw-arr))
+         (lw-count (length lw-arr))
+         (lg-shift (the fixnum (- (%lhs-line-shift s) (%lhs-grain-shift s))))
+         (reclaimed 0))
+    (declare (type (simple-array (unsigned-byte 64) (2)) words)
+             (type (simple-array (unsigned-byte 64) (*)) sw-arr lw-arr out-arr)
+             (type fixnum sw-count lw-count lg-shift reclaimed))
+    ;; 1. Copy exact live-lines bitmap straight into block's lines (0 atomics, 0 header reads).
+    (dotimes (w lw-count)
+      (setf (aref lw-arr w) (aref out-arr w)))
+    ;; 2. Word-wise mask dead grains out of starts and count reclaimed starts via U64-LOGCOUNT.
+    (cond
+      ((zerop lg-shift)
+       (dotimes (sw sw-count)
+         (let ((old (aref sw-arr sw)))
+           (declare (type (unsigned-byte 64) old))
+           (unless (zerop old)
+             (let ((new (logand old (aref out-arr sw))))
+               (declare (type (unsigned-byte 64) new))
+               (unless (= new old)
+                 (setf (aref sw-arr sw) new)
+                 (incf reclaimed (u64-logcount (logxor old new)))))))))
+      ((>= lg-shift 6)
+       (let ((rshift (- lg-shift 6)))
+         (declare (type (integer 0 16) rshift))
+         (dotimes (sw sw-count)
+           (let ((old (aref sw-arr sw)))
+             (declare (type (unsigned-byte 64) old))
+             (unless (zerop old)
+               (let ((lidx (ash sw (- rshift))))
+                 (declare (type fixnum lidx))
+                 (unless (logbitp (logand lidx 63) (aref out-arr (ash lidx -6)))
+                   (setf (aref sw-arr sw) 0)
+                   (incf reclaimed (u64-logcount old)))))))))
+      (t
+       (let* ((gpl (the (integer 2 32) (ash 1 lg-shift)))
+              (lpw-shift (the (integer 1 5) (- 6 lg-shift)))
+              (lpw (the (integer 2 32) (ash 1 lpw-shift)))
+              (gmask (the (unsigned-byte 32) (1- (ash 1 gpl))))
+              (lmask (the (unsigned-byte 32) (1- (ash 1 lpw)))))
+         (declare (type fixnum gpl lpw-shift lpw)
+                  (type (unsigned-byte 32) gmask lmask))
+         (dotimes (sw sw-count)
+           (let ((old (aref sw-arr sw)))
+             (declare (type (unsigned-byte 64) old))
+             (unless (zerop old)
+               (let* ((lbase (ash sw lpw-shift))
+                      (lword (aref out-arr (ash lbase -6)))
+                      (lbit0 (the (integer 0 63) (logand lbase 63)))
+                      (lbits (the (unsigned-byte 32) (logand (ash lword (- lbit0)) lmask))))
+                 (declare (type fixnum lbase) (type (unsigned-byte 64) lword)
+                          (type (unsigned-byte 32) lbits))
+                 (cond
+                   ((= lbits lmask) nil)
+                   ((zerop lbits)
+                    (setf (aref sw-arr sw) 0)
+                    (incf reclaimed (u64-logcount old)))
+                   (t
+                    (let ((keep-lo 0) (keep-hi 0))
+                      (declare (type (unsigned-byte 32) keep-lo keep-hi))
+                      (dotimes (k lpw)
+                        (when (logbitp k lbits)
+                          (let ((bpos (the (integer 0 63) (ash k lg-shift))))
+                            (if (< bpos 32)
+                                (setf keep-lo (logior keep-lo (the (unsigned-byte 32) (ash gmask bpos))))
+                                (setf keep-hi (logior keep-hi (the (unsigned-byte 32) (ash gmask (- bpos 32)))))))))
+                      (let* ((keep (logior keep-lo (ash keep-hi 32)))
+                             (new (logand old keep)))
+                        (declare (type (unsigned-byte 64) keep new))
+                        (unless (= new old)
+                          (setf (aref sw-arr sw) new)
+                          (incf reclaimed (u64-logcount (logxor old new)))))))))))))))
+    ;; 3. Reset active hole span and decrement allocated count with plain stores (0 atomics).
+    (setf (aref words 0) 0)
+    (when (plusp reclaimed)
+      (let ((prev (aref words 1)))
+        (declare (type (unsigned-byte 64) prev))
+        (setf (aref words 1) (if (>= prev (the (unsigned-byte 64) reclaimed))
+                                 (- prev (the (unsigned-byte 64) reclaimed))
+                                 0))))
+    reclaimed))
+
+(defmethod stratum-cell-count ((s line-hole-stratum))
+  (stratum-cell-count (line-hole-starts s)))
+
+(defmethod stratum-charge ((s line-hole-stratum))
+  (+ (stratum-charge (line-hole-starts s))
+     (stratum-charge (line-hole-lines s))))
+
+(defmethod stratum-copy! ((dst line-hole-stratum) (src line-hole-stratum))
+  (stratum-copy! (line-hole-starts dst) (line-hole-starts src))
+  (stratum-copy! (line-hole-lines dst) (line-hole-lines src))
+  (let ((dw (%lhs-span-words dst))
+        (sw (%lhs-span-words src)))
+    (setf (aref dw 0) (aref sw 0)
+          (aref dw 1) (aref sw 1)))
+  dst)
+
+(defmethod stratum-clear ((s line-hole-stratum))
+  (require-stratum-clearable s)
+  (let ((words (%lhs-span-words s)))
+    (setf (aref words 0) 0
+          (aref words 1) 0))
+  (reset-shared-stratum (line-hole-starts s))
+  (reset-shared-stratum (line-hole-lines s))
+  (setf (stratum-phase s) :open)
+  s)
+
+(defmethod stratum-release-range ((s host-bit-stratum) start-index end-index)
+  (declare (type fixnum start-index end-index))
+  (stratum-clear-range s start-index end-index))
+
+(defmethod stratum-reserve-bytes ((s line-hole-stratum) bytes)
+  "100% lock-free bump reservation inside LINE-HOLE-STRATUM, carving free line runs via
+STRATUM-CLAIM-CLEAR-RUN. Returns (VALUES address T) or (VALUES NIL NIL)."
+  (declare (type fixnum bytes))
+  (unless (plusp bytes) (return-from stratum-reserve-bytes (values nil nil)))
+  (let* ((words (%lhs-span-words s))
+         (base (line-hole-base s))
+         (gshift (%lhs-grain-shift s))
+         (lshift (%lhs-line-shift s))
+         (lmask (1- (the fixnum (ash 1 lshift))))
+         (starts (line-hole-starts s))
+         (lines (line-hole-lines s))
+         (total (stratum-cell-count lines)))
+    (declare (type (simple-array (unsigned-byte 64) (2)) words)
+             (type fixnum gshift lshift lmask total))
+    (loop
+      (let* ((w (aref words 0))
+             (cur-off (ash w -32))
+             (hlim-off (logand w #xffffffff))
+             (next-off (+ cur-off bytes)))
+        (declare (type fixnum cur-off hlim-off next-off))
+        (if (<= next-off hlim-off)
+            (when (= w (cas-u64-vector words 0 w (%lhs-pack-span next-off hlim-off)))
+              (stratum-atomic-or starts (ash cur-off (- gshift)) 1)
+              (atomic-inc-u64 words 1)
+              (return (values (+ base cur-off) t)))
+            (let ((needed-lines (ash (+ bytes lmask) (- lshift))))
+              (declare (type fixnum needed-lines))
+              (multiple-value-bind (lo hi)
+                  (stratum-claim-clear-run lines needed-lines 0 total (min 16 total))
+                (unless lo (return (values nil nil)))
+                (let* ((off (ash (the fixnum lo) lshift))
+                       (end-off (ash (the fixnum hi) lshift))
+                       (rem-off (+ off bytes))
+                       (new-w (%lhs-pack-span rem-off end-off)))
+                  (declare (type fixnum off end-off rem-off))
+                  ;; Publish remaining hole; on CAS race, release unused full tail lines!
+                  (unless (= w (cas-u64-vector words 0 w new-w))
+                    (stratum-release-range lines (ash (+ rem-off lmask) (- lshift)) (the fixnum hi)))
+                  (stratum-atomic-or starts (ash off (- gshift)) 1)
+                  (atomic-inc-u64 words 1)
+                  (return (values (+ base off) t))))))))))

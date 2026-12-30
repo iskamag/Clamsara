@@ -1,6 +1,5 @@
-;;; Non-degenerate closed-unit entry capsules for all 7 modern Clamsara v21
-;;; composable collectors (G1, Iso+G1, Iso+DLG-r, Real Claimore v21,
-;;; Claimore+DLG-r, C4, LXR). Uses pure downward closures, zero visitor
+;;; Non-degenerate closed-unit entry capsules for Clamsara v21 composable
+;;; collectors (G1, Iso+G1, Iso+DLG-r, Claimore, Claimore+DLG-r, C4, LXR). Uses pure downward closures, zero visitor
 ;;; singletons, and closed heap-chain verifiers that execute inside poisoned
 ;;; selectors at 0 dynamic dispatch and 0 host bytes.
 (defpackage #:clamsara.closed-collectors-entry

@@ -112,17 +112,10 @@
 (defun %claim-bit-slot-lock-free (active hwm-word cap)
   "Lock-free atomic claim of a clear bit in SHARED-HOST-BIT-STRATUM ACTIVE."
   (declare (type fixnum cap))
-  (loop
-    (let ((cursor 0)
-          (raced nil))
-      (declare (type fixnum cursor))
-      (loop for idx = (stratum-next-clear active cursor cap) while idx do
-        (if (stratum-test-and-set! active (the fixnum idx))
-            (progn (%hwm-raise hwm-word (1+ (the fixnum idx)))
-                   (return-from %claim-bit-slot-lock-free (the fixnum idx)))
-            (setf raced t
-                  cursor (1+ (the fixnum idx)))))
-      (unless raced (return nil)))))
+  (let ((idx (stratum-claim-clear-bit active 0 cap)))
+    (when idx
+      (%hwm-raise hwm-word (1+ (the fixnum idx)))
+      (the fixnum idx))))
 
 (defun %free-weak-slot (reg slot)
   (declare (type fixnum slot))

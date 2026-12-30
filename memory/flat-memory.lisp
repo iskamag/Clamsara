@@ -10,8 +10,6 @@
 (in-package #:clamsara.memory-sim)
 
 (defconstant +u64-mask+ #xffffffffffffffff)
-(defconstant +u32-mask+ #xffffffff)
-(defconstant +u8-mask+  #xff)
 
 (defun check-memory-order (space order)
   (unless (member order '(:relaxed :acquire :release :acq-rel :seq-cst))

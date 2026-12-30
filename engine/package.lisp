@@ -106,6 +106,7 @@
    #:record-reference-post-store #:record-reference-store
    #:record-reference-init-store
    #:barrier-pipeline #:make-barrier-pipeline #:barrier-pipeline-stages
+   #:barrier-stage-count #:barrier-stage
    #:initialize-write-barrier #:bind-write-barrier
    #:dirty-object-barrier #:remember-store #:map-dirty-objects #:clear-dirty-objects
    ;; Immix Space & GenImmix Policy

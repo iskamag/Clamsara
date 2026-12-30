@@ -255,6 +255,8 @@ Never clears bits while :OPEN, eliminating the concurrent set/clear lost-update 
    (size    :type (and fixnum (integer 1 *)) :initarg :size :reader %count-summary-size)
    (tree    :type (simple-array (unsigned-byte 32) (*)) :initarg :tree :reader %count-summary-tree)))
 
+(defclass bit-count-summary-stratum (count-summary-stratum bit-stratum) ())
+
 (defun %count-tree-set-leaf (tree size idx occupied-bit)
   (declare (type (simple-array (unsigned-byte 32) (*)) tree)
            (type fixnum size idx) (type bit occupied-bit))
@@ -298,7 +300,10 @@ already-:SEALED backing) to materialize the exact count tree with zero locks."
         (size 1))
     (loop while (< size n) do (setf size (ash size 1)))
     (let* ((tree (make-array (ash size 1) :element-type '(unsigned-byte 32) :initial-element 0))
-           (s (make-instance 'count-summary-stratum :backing backing :size size :tree tree))
+           (s (make-instance (if (typep backing 'bit-stratum)
+                                 'bit-count-summary-stratum
+                                 'count-summary-stratum)
+                             :backing backing :size size :tree tree))
            (ph (stratum-phase backing)))
       (when (and (not (eq ph :failed))
                  (or (not (stratum-shared-p backing))
@@ -423,6 +428,8 @@ already-:SEALED backing) to materialize the exact count tree with zero locks."
    (positions :type (simple-array (unsigned-byte 32) (*)) :initarg :positions :reader %active-positions)
    (count     :type fixnum :initform 0 :accessor bounded-active-count)))
 
+(defclass bit-bounded-active-stratum (bounded-active-stratum bit-stratum) ())
+
 (defconstant +active-absent+ #xffffffff)
 
 (defun make-bounded-active-stratum (backing &key capacity)
@@ -442,7 +449,9 @@ Cold-rejects shared/concurrent strata because append-only active indices race."
     (let* ((entries (make-array cap :element-type '(unsigned-byte 32) :initial-element 0))
            (positions (make-array n :element-type '(unsigned-byte 32)
                                   :initial-element +active-absent+))
-           (s (make-instance 'bounded-active-stratum
+           (s (make-instance (if (typep backing 'bit-stratum)
+                                 'bit-bounded-active-stratum
+                                 'bounded-active-stratum)
                              :backing backing :entries entries :positions positions))
            (default (stratum-default backing)))
       (dotimes (i n s)
@@ -478,6 +487,49 @@ Cold-rejects shared/concurrent strata because append-only active indices race."
   stratum-cell-count stratum-default stratum-phase
   seal-stratum begin-stratum-use retire-stratum fail-stratum release-stratum
   (stratum-ref idx) (stratum-next-set-cell start-index))
+
+(defmethod stratum-word-count ((s bit-bounded-active-stratum))
+  (stratum-word-count (summary-backing s)))
+(defmethod stratum-word ((s bit-bounded-active-stratum) word-idx)
+  (stratum-word (summary-backing s) word-idx))
+(defmethod stratum-word-count ((s bit-count-summary-stratum))
+  (stratum-word-count (summary-backing s)))
+(defmethod stratum-word ((s bit-count-summary-stratum) word-idx)
+  (stratum-word (summary-backing s) word-idx))
+
+(defmethod stratum-combine! ((destination bit-count-summary-stratum) (source bit-stratum) op)
+  (require-stratum-writable destination)
+  (require-stratum-readable source)
+  (let ((n (stratum-cell-count destination)))
+    (unless (= n (stratum-cell-count source))
+      (error 'stratum-contract-error :stratum destination
+             :message "STRATUM-COMBINE! requires matching cell counts"))
+    (dotimes (i n destination)
+      (let ((a (stratum-ref destination i))
+            (b (stratum-ref source i)))
+        (setf (stratum-ref destination i)
+              (ecase op
+                (:ior (logior a b))
+                (:and (logand a b))
+                (:andc2 (logandc2 a b))
+                (:xor (logxor a b))))))))
+
+(defmethod stratum-combine! ((destination bit-bounded-active-stratum) (source bit-stratum) op)
+  (require-stratum-writable destination)
+  (require-stratum-readable source)
+  (let ((n (stratum-cell-count destination)))
+    (unless (= n (stratum-cell-count source))
+      (error 'stratum-contract-error :stratum destination
+             :message "STRATUM-COMBINE! requires matching cell counts"))
+    (dotimes (i n destination)
+      (let ((a (stratum-ref destination i))
+            (b (stratum-ref source i)))
+        (setf (stratum-ref destination i)
+              (ecase op
+                (:ior (logior a b))
+                (:and (logand a b))
+                (:andc2 (logandc2 a b))
+                (:xor (logxor a b))))))))
 
 (defmethod stratum-charge ((s bounded-active-stratum))
   (+ (stratum-charge (summary-backing s))

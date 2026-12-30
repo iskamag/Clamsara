@@ -39,6 +39,11 @@
    #:double-buffered-stratum-pair #:make-double-buffered-stratum-pair
    #:pair-front #:pair-back
    #:versioned-seal-stratum #:make-versioned-seal-stratum
+   #:line-hole-stratum #:make-line-hole-stratum
+   #:line-hole-starts #:line-hole-lines #:line-hole-base
+   #:line-hole-cursor #:line-hole-allocated-count
+   #:line-hole-adjust-allocated! #:line-hole-reset-span! #:line-hole-mark-full!
+   #:line-hole-peel-live-lines!
    ;; Coarsened Summary & Adaptive Views
    #:radix-summary-stratum #:make-radix-summary-stratum #:summary-backing
    #:count-summary-stratum #:make-count-summary-stratum

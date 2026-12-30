@@ -42,15 +42,7 @@
                (:file "strata/indexers")
                (:file "strata/backings")
                (:file "strata/summaries"))
-  :in-order-to ((asdf:test-op (asdf:test-op #:clamsara/strata/tests))))
-
-(asdf:defsystem #:clamsara/strata/tests
-  :depends-on (#:clamsara/strata #:clamsara/memory-sim #:clamsara/test-harness)
-  :serial t
-  :components ((:file "test/strata"))
-  :perform (asdf:test-op (op system)
-             (declare (ignore op system))
-             (uiop:symbol-call '#:clamsara.strata-tests '#:run)))
+  :in-order-to ((asdf:test-op (asdf:test-op #:clamsara/protocol-pbt))))
 
 (asdf:defsystem #:clamsara/lowering
   :description "Effect-annotated IR, Stratum evaporation, GVN barrier fusion, and Level-1/Level-0 differential validator"
@@ -96,7 +88,7 @@
                (:file "engine/geometry")
                (:file "engine/forwarding")
                (:file "engine/classic"))
-  :in-order-to ((asdf:test-op (asdf:test-op #:clamsara/tests))))
+  :in-order-to ((asdf:test-op (asdf:test-op #:clamsara/protocol-pbt))))
 
 (asdf:defsystem #:clamsara/raw-metadata
   :description "MOP logical-role x physical-storage metadata and barriers over 64-bit memory-space"
@@ -143,15 +135,7 @@
   :serial t
   :components ((:file "engine/iso-package")
                (:file "engine/iso"))
-  :in-order-to ((asdf:test-op (asdf:test-op #:clamsara/iso/tests))))
-
-(asdf:defsystem #:clamsara/iso/tests
-  :depends-on (#:clamsara/iso #:clamsara/families #:clamsara/raw-word-model #:clamsara/memory-sim #:clamsara/test-harness)
-  :serial t
-  :components ((:file "test/iso-g1"))
-  :perform (asdf:test-op (op system)
-             (declare (ignore op system))
-             (uiop:symbol-call '#:clamsara.iso-g1-tests '#:run)))
+  :in-order-to ((asdf:test-op (asdf:test-op #:clamsara/protocol-pbt))))
 
 (asdf:defsystem #:clamsara/claimore
   :description "Real Claimore v21: strictly source-local barrier, 3-level Strata, dynamic cross-SB worklist, Map/Move compaction, + DLG-r"
@@ -162,15 +146,7 @@
                (:file "engine/claimore/barrier")
                (:file "engine/claimore/nursery")
                (:file "engine/claimore/mature"))
-  :in-order-to ((asdf:test-op (asdf:test-op #:clamsara/claimore/tests))))
-
-(asdf:defsystem #:clamsara/claimore/tests
-  :depends-on (#:clamsara/claimore #:clamsara/families #:clamsara/raw-word-model #:clamsara/memory-sim #:clamsara/test-harness)
-  :serial t
-  :components ((:file "test/claimore"))
-  :perform (asdf:test-op (op system)
-             (declare (ignore op system))
-             (uiop:symbol-call '#:clamsara.claimore-tests '#:run)))
+  :in-order-to ((asdf:test-op (asdf:test-op #:clamsara/protocol-pbt))))
 
 (asdf:defsystem #:clamsara/c4
   :description "C4 continuously concurrent compacting collector with 3-state LVB, off-heap forwarding, and CLOS capability dispatch"
@@ -178,15 +154,7 @@
   :serial t
   :components ((:file "engine/c4-package")
                (:file "engine/c4"))
-  :in-order-to ((asdf:test-op (asdf:test-op #:clamsara/c4/tests))))
-
-(asdf:defsystem #:clamsara/c4/tests
-  :depends-on (#:clamsara/c4 #:clamsara/families #:clamsara/raw-word-model #:clamsara/memory-sim #:clamsara/test-harness)
-  :serial t
-  :components ((:file "test/c4"))
-  :perform (asdf:test-op (op system)
-             (declare (ignore op system))
-             (uiop:symbol-call '#:clamsara.c4-tests '#:run)))
+  :in-order-to ((asdf:test-op (asdf:test-op #:clamsara/protocol-pbt))))
 
 (asdf:defsystem #:clamsara/lxr
   :description "LXR low-latency collector: 2-bit saturating coalescing deferred RC + Immix + SATB backup trace"
@@ -194,15 +162,7 @@
   :serial t
   :components ((:file "engine/lxr-package")
                (:file "engine/lxr"))
-  :in-order-to ((asdf:test-op (asdf:test-op #:clamsara/lxr/tests))))
-
-(asdf:defsystem #:clamsara/lxr/tests
-  :depends-on (#:clamsara/lxr #:clamsara/families #:clamsara/raw-word-model #:clamsara/memory-sim #:clamsara/test-harness)
-  :serial t
-  :components ((:file "test/lxr"))
-  :perform (asdf:test-op (op system)
-             (declare (ignore op system))
-             (uiop:symbol-call '#:clamsara.lxr-tests '#:run)))
+  :in-order-to ((asdf:test-op (asdf:test-op #:clamsara/protocol-pbt))))
 
 (asdf:defsystem #:clamsara/families
   :description "Cold AMOP family-class metaclass, axis admission, and 10 composable v21 collector declarations"
@@ -226,18 +186,7 @@
   :depends-on (#:clamsara #:clamsara/memory-protocol #:clamsara/concurrency)
   :serial t
   :components ((:file "examples/raw-word-model"))
-  :in-order-to ((asdf:test-op (asdf:test-op #:clamsara/raw-word-model/tests))))
-
-(asdf:defsystem #:clamsara/raw-word-model/tests
-  :depends-on (#:clamsara/raw-word-model #:clamsara/memory-sim #:clamsara/raw-metadata
-               #:clamsara/concurrency #:clamsara/regions #:clamsara/test-harness)
-  :serial t
-  :components ((:file "test/raw-concurrency")
-               (:file "test/transactions"))
-  :perform (asdf:test-op (op system)
-             (declare (ignore op system))
-             (uiop:symbol-call '#:clamsara.raw-concurrency-tests '#:run)
-             (uiop:symbol-call '#:clamsara.transaction-tests '#:run)))
+  :in-order-to ((asdf:test-op (asdf:test-op #:clamsara/protocol-pbt))))
 
 (asdf:defsystem #:clamsara/word-memory
   :description "Two hosted physical object formats for the Clamsara engine"
@@ -332,21 +281,15 @@
              (declare (ignore op system))
              (uiop:symbol-call '#:clamsara.threst-hosted-allocation-tests '#:run)))
 
-(asdf:defsystem #:clamsara/tests
-  :depends-on (#:clamsara/word-memory #:clamsara/families #:clamsara/test-harness)
+(asdf:defsystem #:clamsara/protocol-pbt
+  :description "Clean-room protocol-only CLOS/MOP law suites, adversarial proxies, and shrinking state-machine PBT across all 10 families"
+  :depends-on (#:clamsara/strata #:clamsara/families #:clamsara/raw-word-model
+               #:clamsara/memory-sim #:clamsara/test-harness)
   :serial t
-  :components ((:file "test/engine") (:file "test/pending")
-               (:file "test/requests") (:file "test/genimmix")
-               (:file "test/stream-roots") (:file "test/slot-types"))
+  :components ((:file "test/protocol-pbt"))
   :perform (asdf:test-op (op system)
              (declare (ignore op system))
-             (uiop:symbol-call '#:clamsara.engine-tests '#:run)
-             (uiop:symbol-call '#:clamsara.engine-tests '#:run-pending)
-             (uiop:symbol-call '#:clamsara.engine-tests '#:run-requests)
-             (uiop:symbol-call '#:clamsara.engine-tests '#:run-genimmix)
-             (uiop:symbol-call '#:clamsara.stream-roots-test '#:run)
-             (uiop:symbol-call '#:clamsara.engine-tests '#:run-slot-types)
-             (format t "~&Clamsara v21 core tests PASS.~%")))
+             (uiop:symbol-call '#:clamsara.protocol-pbt-tests '#:run)))
 
 (asdf:defsystem #:clamsara/storage-audit
   :description "Cold physical-size accounting; SBCL adapter, no runtime dependency"

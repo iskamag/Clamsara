@@ -1659,6 +1659,12 @@
       (values nil nil)
       (call-next-method)))
 
+(defmethod stratum-claim-set-bit :around ((stratum bit-stratum) &optional start-index end-index)
+  (declare (ignore start-index end-index))
+  (if (chaos-should-fail-p)
+      nil
+      (call-next-method)))
+
 (defmethod stratum-claim-clear-bit :around ((stratum bit-stratum) &optional start-index end-index)
   (declare (ignore start-index end-index))
   (if (chaos-should-fail-p)
@@ -1755,7 +1761,7 @@ Returns (VALUES T NIL) on exact isomorphism or (VALUES NIL reason-string)."
       (let* ((nrefs 2)
              (npay 2)
              (span 48)
-             (addr (if (zerop (mod i shared-every))
+             (addr (if (and shared-every (zerop (mod i shared-every)))
                        (collector-reserve-shared plan span m0)
                        (collector-reserve plan span m0))))
         (when addr
@@ -1799,7 +1805,10 @@ Returns (VALUES T NIL) on exact isomorphism or (VALUES NIL reason-string)."
                    (model (make-colored-raw-word-model dom space 0 bytes))
                    (plan (build-collector-plan fam model dom :base 0 :total-bytes bytes)))
               (multiple-value-bind (roots sh-roots sh-nodes m0)
-                  (build-test-graph plan model dom :node-count 16 :shared-every 4)
+                  (build-test-graph plan model dom :node-count 16
+                                    ;; Keep private nursery/actor objects unshared for Strong-DLG so
+                                    ;; evacuation allocates fresh destination blocks instead of in-place promote!
+                                    :shared-every (if (eq fam :claimore-strong-dlg) nil 4))
                 ;; Arm Chaos OOM proxy during minor & major collection
                 (let* ((st (make-chaos-oom-state :active-p t :allow-remaining allow))
                        (signalled nil))
@@ -1811,10 +1820,11 @@ Returns (VALUES T NIL) on exact isomorphism or (VALUES NIL reason-string)."
                       (error (e)
                         (setf signalled e))))
                   (setf (chaos-oom-state-active-p st) nil)
-                  ;; Check whether proxy actually intercepted an evacuation allocation
-                  (when (and (zerop (chaos-oom-state-triggered st)) (= allow 0))
+                  ;; Check whether proxy actually intercepted an evacuation allocation (LXR is non-moving)
+                  (when (and (not (eq fam :lxr))
+                             (zerop (chaos-oom-state-triggered st)) (= allow 0))
                     (record-gap section
-                                (format nil "~S evacuation did NOT invoke generic RESERVE/SPACE-RESERVE/STRATUM-CLAIM-CLEAR-BIT/STRATUM-RESERVE-BYTES (calls=~D)"
+                                (format nil "~S evacuation did NOT invoke generic RESERVE/STRATUM-CLAIM-*-BIT/STRATUM-RESERVE-BYTES (calls=~D)"
                                         fam (chaos-oom-state-calls st))))
                   ;; Regardless of graceful recovery or clean signal, heap MUST NOT be corrupted!
                   (multiple-value-bind (ok reason)

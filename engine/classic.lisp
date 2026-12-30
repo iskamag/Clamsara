@@ -76,6 +76,7 @@
     (setf (cheney-source c) new (cheney-destination c) old)))
 
 (defmethod collect-body ((c cheney) roots)
+  (declare (ignore roots))
   (call-next-method)
   (%stat-inc (plan-stats c) +cstat-minors+))
 
